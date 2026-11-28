@@ -10,7 +10,7 @@ internal static class FleetRecoveryProcessAcceptance
     // Production helper and normal HTTPS transport; no product test bypass.
     internal static async Task RunAsync(string[] args)
     {
-        if (args.Length != 8 || args[0] is not ("prepare" or "recover" or "verify" or "reject-unfenced" or "reject-partition" or "install-client" or "remove-client" or "install-root" or "remove-root"))
+        if (args.Length != 8 || args[0] is not ("prepare" or "recover" or "verify" or "reject-unfenced" or "reject-partition" or "install-client" or "remove-client" or "install-root" or "remove-root" or "l4-plan"))
             throw new ArgumentException("Expected operation, root, cert, key, server cert, two ports and journal path");
         var (mode, root, certPath, keyPath, serverPath, firstPort, secondPort, path) =
             (args[0],args[1],args[2],args[3],args[4],int.Parse(args[5]),int.Parse(args[6]),args[7]);
@@ -88,6 +88,53 @@ internal static class FleetRecoveryProcessAcceptance
         {
             if (!condition) throw new InvalidOperationException("FAIL: "+message);
             Console.WriteLine("PASS: "+message);
+        }
+        if (mode == "l4-plan")
+        {
+            var node = Path.Combine(root,"recovery-node-0");
+            var config = Path.Combine(node,"l4.json");
+            var manifest = Path.Combine(node,"adc-plan.json");
+            var original = File.ReadAllBytes(config);
+            var plan = File.ReadAllBytes(manifest);
+            var candidate = JsonNode.Parse(original)!.AsObject();
+            candidate["Tcp"]![0]!["Backends"]![0]!["Port"] = 8081;
+            const string transaction = "l4_plan_acceptance_001";
+            var revision = Convert.ToHexString(SHA256.HashData(original));
+            var signature = EngineConfigContract.Sign(File.ReadAllText(Path.Combine(root,"fleet-private.pem")),
+                "l4",transaction,revision,candidate,DateTimeOffset.UtcNow.AddMinutes(2).ToUnixTimeSeconds(),1);
+            const string endpoint = "agent/v1/engines/l4/config/";
+            var prepared = await Call("one",endpoint+"prepare",new {TransactionId=transaction,
+                ExpectedRevision=revision,Config=candidate,signature.KeyId,signature.Sequence,
+                signature.ExpiresUnixSeconds,signature.Signature});
+            var activate = new {TransactionId=transaction,PreparedRevision=prepared["preparedRevision"]!.GetValue<string>()};
+            var rollback = new {TransactionId=transaction};
+            var fence = Path.Combine(node,"stage","engines","l4",transaction,"rollback-fence");
+            async Task Reject(string operation,object payload,string reason)
+            {
+                var (origin,client) = Connect("one");
+                using (client)
+                using (var response = await client.PostAsJsonAsync(new Uri(origin,endpoint+operation),payload))
+                {
+                    Must(response.StatusCode == HttpStatusCode.Conflict &&
+                        (await response.Content.ReadAsStringAsync()).Contains(reason,StringComparison.Ordinal),
+                        "authenticated L4 "+operation+" rejected by plan guard");
+                }
+                Must(original.SequenceEqual(File.ReadAllBytes(config)), "rejected "+operation+" preserves active bytes");
+                Must(!File.Exists(fence), "rejected "+operation+" creates no rollback fence");
+            }
+            Must(original.SequenceEqual(File.ReadAllBytes(config)), "signed prepare preserves active bytes");
+            File.Delete(manifest);
+            await Reject("activate",activate,"Host ADC listener plan changed");
+            await Reject("rollback",rollback,"Restore compatible host ADC listener plan");
+            File.WriteAllBytes(manifest,plan);
+            await Call("one",endpoint+"activate",activate);
+            Must(!original.SequenceEqual(File.ReadAllBytes(config)) &&
+                Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(config))) == activate.PreparedRevision,
+                "restored compatible plan permits real activation");
+            await Call("one",endpoint+"rollback",rollback);
+            Must(original.SequenceEqual(File.ReadAllBytes(config)) && File.Exists(fence),
+                "restored compatible plan permits byte-exact rollback and durable fence");
+            return;
         }
         const string tx = "rollout_AAAAAAAAAAAAAAAAAAAAAAAA";
         string NodeDirectory(string id)=>Path.Combine(root,id=="one"?"recovery-node-0":"recovery-node-1");

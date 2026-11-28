@@ -438,6 +438,16 @@ authorityKeyIdentifier = keyid,issuer
                         if key.startswith("Agent__TrustedClientThumbprints__") and key != "Agent__TrustedClientThumbprints__0":
                             del child[key]
                     agent_binary=AGENT
+                    if not commercial and i == 0:
+                        l4_file = node/"l4.json"
+                        plan_file = node/"adc-plan.json"
+                        if not l4_file.exists():
+                            l4_file.write_text('{"AllowNonLoopbackListeners":false,"Tcp":[{"Name":"inbound","ListenHost":"127.0.0.1","ListenPort":18080,"Backends":[{"Host":"127.0.0.1","Port":8080}]}],"Udp":[]}')
+                        if not plan_file.exists():
+                            plan_file.write_text('{"version":1,"listeners":[{"id":"http","ip":"127.0.0.1","port":18081,"protocol":"HTTP"},{"id":"https","ip":"127.0.0.1","port":18443,"protocol":"HTTPS"},{"id":"admin","ip":"127.0.0.2","port":19443,"protocol":"ADMIN"},{"id":"metrics","ip":"127.0.0.2","port":19444,"protocol":"METRICS"},{"id":"inbound","ip":"127.0.0.1","port":18080,"protocol":"TCP"}]}')
+                        child.update(Agent__EnableEngineConfigChanges="true",
+                            Agent__EngineConfigPaths__l4=str(l4_file),
+                            GATEWAYCORE_ADC_LISTENER_PLAN_FILE=str(plan_file))
                     if commercial:
                         agent_binary=commercial_agent
                         child["GATEWAYCORE_ENGINE_LICENSE_DIR"]=str(node/"identity")
@@ -494,6 +504,8 @@ authorityKeyIdentifier = keyid,issuer
                         root_installed=True
                         invoke("install-root")
                     start_node(0);start_node(1)
+                    if not commercial:
+                        invoke("l4-plan")
                     if os.name == "nt":
                         invoke("prepare")
                         stop_node(1)
