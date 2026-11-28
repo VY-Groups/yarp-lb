@@ -192,6 +192,29 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await expect(serviceMap).toContainText('not confirmed listener VIPs');
     await openNav('adcmap');
     await expect(page.locator('#page-title')).toHaveText('ADC service map');
+    const preview = await page.evaluate(async()=>{
+        const session=await (await fetch('/admin/api/session')).json();
+        const before=await (await fetch('/admin/api/state')).json();
+        const listeners=[
+            {id:'gateway-http',ip:'127.0.0.1',port:18080,protocol:'HTTP'},
+            {id:'gateway-https',ip:'127.0.0.1',port:18443,protocol:'HTTPS3'},
+            {id:'gateway-admin',ip:'127.0.0.2',port:19443,protocol:'ADMIN'},
+            {id:'gateway-metrics',ip:'127.0.0.2',port:19444,protocol:'METRICS'}
+        ];
+        const request=rows=>fetch('/admin/api/virtual-servers/preflight',{method:'POST',
+            headers:{'Content-Type':'application/json','X-CSRF-Token':session.csrf},
+            body:JSON.stringify({version:1,listeners:rows})});
+        const response=await request(listeners);
+        const result=await response.json();
+        const rejected=await request([...listeners,{id:'collision',ip:'127.0.0.1',port:18443,protocol:'UDP'}]);
+        const after=await (await fetch('/admin/api/state')).json();
+        return {status:response.status,result,rejected:rejected.status,unchanged:before.revision===after.revision};
+    });
+    expect(preview.status).toBe(200);
+    expect(preview.result.mode).toBe('validation-only');
+    expect(preview.result.runtimeBindingVerified).toBe(false);
+    expect(preview.rejected).toBe(400);
+    expect(preview.unchanged).toBe(true);
     await expect(page.locator('#context-help-text')).toContainText('submit for independent approval');
     await expect(page.locator('#context-help-text')).toContainText('Inspect live health separately');
     await page.locator('#adc-map-search').fill('esign-browser-private-route');
