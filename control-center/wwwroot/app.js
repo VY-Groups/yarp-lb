@@ -265,7 +265,7 @@ async function editListenerCandidate() {
         input.value = JSON.stringify({ version: 1, listeners: rows }, null, 2);
         result.textContent = Array.isArray(current.unifiedPlan) ? 'Candidate initialized from the active host plan.' : 'No active host plan. Enter actual approved IP addresses and ports; blank values are not deployment defaults.';
         input.addEventListener('input', () => { result.textContent = 'Candidate changed; validate again.'; });
-        form.onsubmit = async e => {
+        form.onsubmit = async (e) => {
             if (e.submitter?.getAttribute('value') === 'cancel')
                 return;
             e.preventDefault();
