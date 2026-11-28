@@ -25,3 +25,7 @@ Physical multi-host acceptance and production authorization remain issue #36. Pr
 ## Candidate transition preflight
 
 POST /admin/api/virtual-servers/preflight accepts a version-1 candidate manifest from an Administrator or Operator using the existing authenticated session and CSRF controls. It validates reserved gateway identities, protected base sockets when an active plan exists, transport conflicts and approved HTTP route references. Legacy installations can preview candidate syntax and references but have no active plan comparison. The response records the approved configuration revision and explicitly states that host provisioning is still required and runtime binding has not been verified. It never writes the active configuration or host manifest, provisions addresses/certificates, restarts services, or substitutes for reviewed signed deployment. A successful preview is not authorization to deploy.
+
+### Operator browser workflow
+
+From ADC service map, select Validate listener plan (Administrator or Operator). An existing active manifest initializes the candidate; a legacy deployment shows blank IP and zero port placeholders, which must be replaced with actual approved host values. Edit the JSON, validate, inspect the result and approved revision, then close the editor. Any edit invalidates the previous result. The editor never stores, exports or applies a manifest and cannot authorize deployment. A Viewer cannot open it. Use the approved host provisioning process separately.

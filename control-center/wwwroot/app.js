@@ -235,7 +235,68 @@ function adcServiceMap() {
     const unused = keys(data.clusters).filter(id => !referenced.has(id));
     const unusedRows = unused.map(id => `<li data-adc-row><strong>${esc(id)}</strong> · ${esc(data.clusters[id].LoadBalancingPolicy || 'Default')} · ${members.filter(d => d.cid === id).length} configured members${canEdit ? actionBtn('Edit unreferenced group', 'cluster-edit', id) : ''}</li>`).join('');
     const catalog = `<div class="adc-object-summary"><div><strong>${keys(data.routes).length}</strong><span>HTTP routes</span></div><div><strong>${keys(data.clusters).length}</strong><span>Runtime groups</span></div><div><strong>${members.filter(d => d.enabled).length} / ${members.filter(d => !d.enabled).length}</strong><span>Enabled / disabled members</span></div><div><strong>${keys(data.realServers || {}).length}</strong><span>Real-server templates</span></div><div><strong>${keys(data.serviceGroups || {}).length}</strong><span>Group templates</span></div><div><strong>${keys(data.monitorProfiles || {}).length}</strong><span>Monitor templates</span></div></div>`;
-    return `<section class="card card-spaced" id="adc-service-map"><div class="toolbar"><div><h2 class="section-title">ADC service map</h2><p class="subtle">${dirty ? 'Unsaved draft' : 'Approved configuration snapshot'} · Base revision ${esc(data.revision || 'Unknown')}</p></div>${actionBtn('Feature coverage', 'switch', 'featurematrix')}</div><p class="healthbanner">HTTP routes → service groups → real server destinations. These are configuration objects, not confirmed listener VIPs, live health or physical network bindings. Templates are reusable snapshots, not live assignments. Separate L4 and DNS engines are not represented as HTTP routes.</p>${catalog}<p>${canEdit ? 'Edit configuration in a local draft; submit for independent approval before traffic changes.' : 'Viewer: read-only service map. Configuration changes require an authorized operator.'}</p><label class="adc-search-label" for="adc-map-search">Find a route, host, group or member</label><input id="adc-map-search" type="search" autocomplete="off" placeholder="Search service map"><p class="subtle" id="adc-map-result" role="status"></p><div class="adc-service adc-map-head"><strong>HTTP virtual service (route)</strong><strong>Service group (cluster)</strong><strong>Real server destinations</strong></div>${services.join('') || '<p class="empty">No HTTP services configured.</p>'}<h3>Unreferenced groups</h3><ul class="adc-unused">${unusedRows || '<li>None</li>'}</ul><div class="adc-map-actions">${actionBtn('Manage services', 'switch', 'routes')} ${actionBtn('Manage service groups', 'switch', 'clusters')} ${actionBtn('Manage real servers', 'switch', 'backends')} ${actionBtn('Inspect health', 'switch', 'health')} ${actionBtn('Review change requests', 'switch', 'approvals')}</div></section>`;
+    return `<section class="card card-spaced" id="adc-service-map"><div class="toolbar"><div><h2 class="section-title">ADC service map</h2><p class="subtle">${dirty ? 'Unsaved draft' : 'Approved configuration snapshot'} · Base revision ${esc(data.revision || 'Unknown')}</p></div><div class="adc-map-actions">${actionBtn('Feature coverage', 'switch', 'featurematrix')} ${canEdit ? actionBtn('Validate listener plan', 'listener-preflight', '') : ''}</div></div><p class="healthbanner">HTTP routes → service groups → real server destinations. These are configuration objects, not confirmed listener VIPs, live health or physical network bindings. Templates are reusable snapshots, not live assignments. Separate L4 and DNS engines are not represented as HTTP routes.</p>${catalog}<p>${canEdit ? 'Edit configuration in a local draft; submit for independent approval before traffic changes.' : 'Viewer: read-only service map. Configuration changes require an authorized operator.'}</p><label class="adc-search-label" for="adc-map-search">Find a route, host, group or member</label><input id="adc-map-search" type="search" autocomplete="off" placeholder="Search service map"><p class="subtle" id="adc-map-result" role="status"></p><div class="adc-service adc-map-head"><strong>HTTP virtual service (route)</strong><strong>Service group (cluster)</strong><strong>Real server destinations</strong></div>${services.join('') || '<p class="empty">No HTTP services configured.</p>'}<h3>Unreferenced groups</h3><ul class="adc-unused">${unusedRows || '<li>None</li>'}</ul><div class="adc-map-actions">${actionBtn('Manage services', 'switch', 'routes')} ${actionBtn('Manage service groups', 'switch', 'clusters')} ${actionBtn('Manage real servers', 'switch', 'backends')} ${actionBtn('Inspect health', 'switch', 'health')} ${actionBtn('Review change requests', 'switch', 'approvals')}</div></section>`;
+}
+async function editListenerCandidate() {
+    if (!['Administrator', 'Operator'].includes(currentRole))
+        return show('Operator or Administrator role required', true);
+    const generation = authGeneration;
+    try {
+        const current = await api('/admin/api/virtual-servers');
+        if (generation !== authGeneration || !['Administrator', 'Operator'].includes(currentRole))
+            return;
+        const dlg = $('modal');
+        const form = $('editor');
+        if (dlg.open)
+            return;
+        $('modal-title').textContent = 'Listener plan preflight';
+        $('modal-help').textContent = 'Edit a candidate only. Validation does not deploy listeners or change the approved configuration. Host provisioning and independent approval remain required.';
+        $('confirm').textContent = 'Validate candidate';
+        $('modal-fields').innerHTML = '<label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
+        const input = $('listener-candidate');
+        const result = $('listener-candidate-result');
+        const confirm = $('confirm');
+        const rows = Array.isArray(current.unifiedPlan) ? current.unifiedPlan : [
+            { id: 'gateway-http', ip: '', port: 0, protocol: 'HTTP' },
+            { id: 'gateway-https', ip: '', port: 0, protocol: 'HTTPS' },
+            { id: 'gateway-admin', ip: '', port: 0, protocol: 'ADMIN' },
+            { id: 'gateway-metrics', ip: '', port: 0, protocol: 'METRICS' }
+        ];
+        input.value = JSON.stringify({ version: 1, listeners: rows }, null, 2);
+        result.textContent = Array.isArray(current.unifiedPlan) ? 'Candidate initialized from the active host plan.' : 'No active host plan. Enter actual approved IP addresses and ports; blank values are not deployment defaults.';
+        input.addEventListener('input', () => { result.textContent = 'Candidate changed; validate again.'; });
+        form.onsubmit = async e => {
+            if (e.submitter?.getAttribute('value') === 'cancel')
+                return;
+            e.preventDefault();
+            if (confirm.disabled)
+                return;
+            const value = input.value;
+            confirm.disabled = true;
+            result.textContent = 'Validating candidate…';
+            try {
+                const candidate = JSON.parse(value);
+                const reply = await api('/admin/api/virtual-servers/preflight', 'POST', candidate);
+                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && generation === authGeneration)
+                    result.textContent = reply.valid && reply.mode === 'validation-only' && reply.runtimeBindingVerified === false
+                        ? 'Candidate validated. No configuration changed; runtime binding not verified. Approved revision: ' + String(reply.approvedRevision)
+                        : 'Unexpected validation response; do not deploy.';
+            }
+            catch (error) {
+                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && generation === authGeneration)
+                    result.textContent = 'Candidate rejected: ' + String(error);
+            }
+            finally {
+                if (document.getElementById('listener-candidate') === input)
+                    confirm.disabled = false;
+            }
+        };
+        dlg.addEventListener('close', () => { confirm.disabled = false; }, { once: true });
+        dlg.showModal();
+    }
+    catch (error) {
+        show(String(error), true);
+    }
 }
 function wireAdcMap() {
     const input = document.getElementById('adc-map-search');
@@ -1903,6 +1964,10 @@ async function verifiedHaPolicyExport(reply, proposal) {
     return reply.json;
 }
 function act(type, id) {
+    if (type === 'listener-preflight') {
+        void editListenerCandidate();
+        return;
+    }
     if (currentRole === 'Viewer' && ['route-edit', 'route-bind-socket', 'route-access', 'cluster-edit', 'monitor-edit', 'persistence-edit', 'dest-edit', 'dest-drain', 'dest-toggle'].includes(type))
         return show('Operator or Administrator role required', true);
     if (type === 'ha-policy-export') {
