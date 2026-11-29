@@ -30,7 +30,7 @@ internal static class AdcListenerPlanTests
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("wild","0.0.0.0",19000,"TCP")])),"wildcard refused");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("mapped","::ffff:127.0.0.1",19000,"TCP")])),"mapped address refused");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("GATEWAY-HTTP","127.0.0.1",19000,"TCP")])),"case insensitive identity collision");
-        var web = new AdcListenerPlan.Entry("web","127.0.0.1",18081,"HTTPS");
+        var web = new AdcListenerPlan.Entry("web","127.0.0.1",18081,"HTTPS3");
         var current = AdcListenerPlan.Create(new(1,[..gateway,..l4,web]));
         current.RequireTransitionFrom(current,["web"]);
         Reject(()=>plan.RequireTransitionFrom(current,["web"]),"approved route prevents listener deletion");
@@ -42,6 +42,38 @@ internal static class AdcListenerPlanTests
         var wrongId = AdcListenerPlan.Create(new(1,[gateway[0] with {Id="other-http"},..gateway.Skip(1),..l4]));
         Reject(()=>wrongId.RequireTransitionFrom(null,[]),"migration requires reserved gateway identities");
         plan.RequireTransitionFrom(null,[]);
+        Reject(()=>AdcListenerPlan.Create(new(1,[gateway[0],gateway[1] with {Ip="127.0.0.3"},..gateway.Skip(2)]))
+            .RequireTransitionFrom(null,[]),"different base traffic IPs rejected");
+        Reject(()=>AdcListenerPlan.Create(new(1,[gateway[0],gateway[1],gateway[2] with {Port=18080},gateway[3]]))
+            .RequireTransitionFrom(null,[]),"duplicate base numeric port rejected even on different IP");
+        Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,web with {Protocol="HTTPS"}]))
+            .RequireTransitionFrom(null,[]),"virtual TLS must match gateway HTTP version");
+        Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,..Enumerable.Range(0,33)
+            .Select(i=>new AdcListenerPlan.Entry("web"+i,"127.0.0.1",20000+i,"HTTP"))]))
+            .RequireTransitionFrom(null,[]),"gateway virtual listener limit enforced");
+        var reordered = AdcListenerPlan.Create(new(1,current.Entries.Reverse().ToArray()));
+        var same = reordered.DescribeTransition(current,["web"]);
+        if (same.ActivePlanSha256 != same.CandidatePlanSha256 || !same.RollbackPlanCompatible ||
+            same.RequiresServiceRestart || same.Changes.Length != 0)
+            throw new Exception("FAIL: normalized reordered plan identity");
+        var moved = AdcListenerPlan.Create(new(1,[..gateway,l4[0] with {Port=19001},l4[1],web]));
+        var forward = moved.DescribeTransition(current,["web"]);
+        var reverse = current.DescribeTransition(moved,["web"]);
+        if (!forward.RequiresServiceRestart || !forward.RollbackPlanCompatible ||
+            forward.Changes.Length != 1 || forward.Changes[0].Id != "stream" ||
+            forward.Changes[0].Before?.Port != 19000 || forward.Changes[0].After?.Port != 19001 ||
+            forward.ActivePlanSha256 == forward.CandidatePlanSha256 ||
+            reverse.ActivePlanSha256 != forward.CandidatePlanSha256 ||
+            reverse.CandidatePlanSha256 != forward.ActivePlanSha256 ||
+            reverse.Changes[0].Before != forward.Changes[0].After ||
+            reverse.Changes[0].After != forward.Changes[0].Before)
+            throw new Exception("FAIL: forward and rollback plan receipt");
+        var migration = current.DescribeTransition(null,[]);
+        if (migration.ActivePlanSha256 is not null || migration.RollbackPlanCompatible ||
+            !migration.RequiresServiceRestart || migration.Changes.Length != current.Entries.Count)
+            throw new Exception("FAIL: migration must not claim prior manifest rollback");
+        Reject(()=>current.DescribeTransition(plan,["web"]),"rollback cannot remove approved route listener");
+        Console.WriteLine("PASS: canonical identity, reversible plan comparison, legacy rollback exclusion");
         VerifyTransactionMode(gateway, l4);
         Console.WriteLine("PASS: unified TCP/UDP distinct transport sharing and exact gateway/L4 binding contract");
     }

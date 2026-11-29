@@ -67,6 +67,36 @@ public sealed class AdcListenerPlan
             !observed.ToHashSet().SetEquals(expected))
             throw new InvalidDataException("ADC listener configuration does not match the host-provisioned plan.");
     }
+    public sealed record Change(string Id, Entry? Before, Entry? After);
+    public sealed record TransitionReceipt(string? ActivePlanSha256, string CandidatePlanSha256,
+        bool RollbackPlanCompatible, bool RequiresServiceRestart, Change[] Changes);
+
+    // Stable normalized manifest identity, not an authorization signature.
+    public string Fingerprint()
+    {
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Document(1,
+            entries.OrderBy(x => x.Id, StringComparer.Ordinal).ToArray()),
+            new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes));
+    }
+
+    // Validate both directions against the same approved route references. A
+    // legacy migration has no prior manifest and cannot claim plan rollback.
+    public TransitionReceipt DescribeTransition(AdcListenerPlan? current, IEnumerable<string> routeReferences)
+    {
+        var references = routeReferences.ToArray();
+        RequireTransitionFrom(current, references);
+        current?.RequireTransitionFrom(this, references);
+        var before = current?.entries.ToDictionary(x => x.Id, StringComparer.Ordinal)
+            ?? new Dictionary<string, Entry>(StringComparer.Ordinal);
+        var after = entries.ToDictionary(x => x.Id, StringComparer.Ordinal);
+        var changes = before.Keys.Union(after.Keys, StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal)
+            .Select(id => new Change(id, before.GetValueOrDefault(id), after.GetValueOrDefault(id)))
+            .Where(x => x.Before != x.After).ToArray();
+        return new TransitionReceipt(current?.Fingerprint(), Fingerprint(), current is not null,
+            changes.Length != 0, changes);
+    }
+
     // Preflight never provisions sockets. The protected gateway base remains
     // immutable during a listener transition, and approved routes cannot dangle.
     public void RequireTransitionFrom(AdcListenerPlan? current, IEnumerable<string> routeReferences)
@@ -84,8 +114,18 @@ public sealed class AdcListenerPlan
             if (current is not null && current.entries.SingleOrDefault(x => x.Id == id) != candidate)
                 throw new InvalidDataException("Protected gateway base socket changes require separate host provisioning.");
         }
-        var routable = entries.Where(x => !reserved.ContainsKey(x.Id) &&
-            x.Protocol is "HTTP" or "HTTPS" or "HTTPS3").Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+        // Mirror shipping GatewayListenerIsolation's socket shape. The
+        // manifest may not advertise a preview that cannot be represented by
+        // its single traffic IP, distinct base ports or global HTTP version.
+        var gatewayHttp = entries.Single(x => x.Id == "gateway-http");
+        var gatewayHttps = entries.Single(x => x.Id == "gateway-https");
+        if (gatewayHttp.Ip != gatewayHttps.Ip ||
+            entries.Where(x => reserved.ContainsKey(x.Id)).Select(x => x.Port).Distinct().Count() != 4)
+            throw new InvalidDataException("Gateway base requires a shared traffic IP and four distinct ports.");
+        var virtualRows = entries.Where(x => !reserved.ContainsKey(x.Id) && !IsL4(x)).ToArray();
+        if (virtualRows.Length > 32 || virtualRows.Any(x => x.Protocol is not "HTTP" && x.Protocol != gatewayHttps.Protocol))
+            throw new InvalidDataException("Virtual listener count or HTTPS protocol is incompatible with gateway settings.");
+        var routable = virtualRows.Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
         if (routeReferences.Any(id => !routable.Contains(id)))
             throw new InvalidDataException("Candidate removes or changes a virtual listener referenced by an approved HTTP route.");
     }
