@@ -320,6 +320,7 @@ try
             "active health probe removes down backend from new connection selection");
     Assert(await ValidatePublicBindDenied(), "public listener requires explicit opt-in");
     await ValidatePartialStartupFailure();
+    await ValidateAdmissionProbeRace();
     if (OperatingSystem.IsLinux()) await ValidateGracefulShutdown();
     else if (OperatingSystem.IsWindows()) await ValidateWindowsConsoleShutdown();
     Console.WriteLine("L4 TCP+UDP REAL-SOCKET ACCEPTANCE PASSED");
@@ -338,6 +339,57 @@ finally
     if(errors.Length>0)Console.WriteLine("L4 proxy stderr: "+errors);
 }
 return 0;
+
+async Task<SocketError?> ProbeAdmission(int port, CancellationToken token)
+{
+    using var candidate = new TcpClient(AddressFamily.InterNetwork);
+    try { await candidate.ConnectAsync(IPAddress.Loopback, port, token); return null; }
+    catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset)
+    { return ex.SocketErrorCode; }
+}
+
+async Task<bool> WaitForAdmissionRefusal(Stopwatch elapsed, TimeSpan budget,
+    Func<CancellationToken, Task<SocketError?>> probe, CancellationToken token)
+{
+    // A reset can race listener shutdown on Linux: it is not proof of a
+    // closed listening socket. Keep probing until actual refusal, without
+    // extending the original deadline or masking unrelated socket errors.
+    var remaining = budget - elapsed.Elapsed;
+    if (remaining <= TimeSpan.Zero) return false;
+    using var bounded = CancellationTokenSource.CreateLinkedTokenSource(token);
+    bounded.CancelAfter(remaining);
+    try
+    {
+        while (elapsed.Elapsed < budget)
+        {
+            var outcome = await probe(bounded.Token);
+            if (outcome == SocketError.ConnectionRefused) return elapsed.Elapsed < budget;
+            if (outcome == SocketError.ConnectionReset)
+                Console.WriteLine("L4 shutdown probe observed reset; awaiting actual refusal");
+            else if (outcome is not null)
+                throw new InvalidOperationException($"Unexpected admission probe result: {outcome}");
+            await Task.Delay(25, bounded.Token);
+        }
+    }
+    catch (OperationCanceledException) when (!token.IsCancellationRequested && bounded.IsCancellationRequested)
+    { return false; }
+    return false;
+}
+
+async Task ValidateAdmissionProbeRace()
+{
+    var attempts = 0;
+    Assert(await WaitForAdmissionRefusal(Stopwatch.StartNew(), TimeSpan.FromSeconds(3),
+        _ => Task.FromResult<SocketError?>(++attempts == 1 ? SocketError.ConnectionReset : SocketError.ConnectionRefused),
+        CancellationToken.None) && attempts == 2,
+        "shutdown admission probe waits through reset for actual refusal");
+    Assert(!await WaitForAdmissionRefusal(Stopwatch.StartNew(), TimeSpan.FromMilliseconds(100),
+        _ => Task.FromResult<SocketError?>(SocketError.ConnectionReset), CancellationToken.None),
+        "shutdown admission probe never treats resets alone as refusal");
+    Assert(!await WaitForAdmissionRefusal(Stopwatch.StartNew(), TimeSpan.FromMilliseconds(100),
+        _ => Task.FromResult<SocketError?>(null), CancellationToken.None),
+        "shutdown admission probe never treats successful connects as refusal");
+}
 
 async Task ValidateGracefulShutdown()
 {
@@ -369,16 +421,8 @@ async Task ValidateGracefulShutdown()
 
     // A rejected connect is evidence that admission has actually stopped,
     // not merely that the signal command has returned.
-    var admissionStopped = false;
-    while (elapsed.Elapsed < TimeSpan.FromSeconds(3))
-    {
-        using var candidate = new TcpClient(AddressFamily.InterNetwork);
-        try { await candidate.ConnectAsync(IPAddress.Loopback, 19016, token); }
-        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionRefused)
-        { admissionStopped = true; break; }
-        await Task.Delay(25, token);
-    }
-    Assert(admissionStopped, "SIGTERM stops accepting new TCP connections");
+    Assert(await WaitForAdmissionRefusal(elapsed, TimeSpan.FromSeconds(3),
+        ct => ProbeAdmission(19016, ct), token), "SIGTERM stops accepting new TCP connections");
     Assert(!proxy.HasExited, "process remains alive while established streams drain");
 
     var payload = Encoding.ASCII.GetBytes("finish-during-drain");
@@ -437,16 +481,8 @@ async Task ValidateWindowsConsoleShutdown()
 
     var elapsed = Stopwatch.StartNew();
     WindowsConsoleProcess.SendBreak(child.Id);
-    var admissionStopped = false;
-    while (elapsed.Elapsed < TimeSpan.FromSeconds(3))
-    {
-        using var candidate = new TcpClient(AddressFamily.InterNetwork);
-        try { await candidate.ConnectAsync(IPAddress.Loopback, listenPort, token); }
-        catch (SocketException ex) when (ex.SocketErrorCode == SocketError.ConnectionRefused)
-        { admissionStopped = true; break; }
-        await Task.Delay(25, token);
-    }
-    Assert(admissionStopped, "Windows CTRL+BREAK stops new TCP admission");
+    Assert(await WaitForAdmissionRefusal(elapsed, TimeSpan.FromSeconds(3),
+        ct => ProbeAdmission(listenPort, ct), token), "Windows CTRL+BREAK stops new TCP admission");
     Assert(!child.HasExited, "Windows engine remains alive while established streams drain");
 
     var payload = Encoding.ASCII.GetBytes("finish-during-console-drain");
