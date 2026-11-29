@@ -2582,6 +2582,36 @@ app.MapGet("/admin/api/virtual-servers", () => Results.Ok(new {
     scope = "Locally provisioned data-plane sockets; operating-system VIP ownership is external"
 })).RequireAuthorization();
 
+// Validation only: no host manifest, configuration, approval or service mutation.
+app.MapPost("/admin/api/virtual-servers/preflight", (AdcListenerPlan.Document? candidate) =>
+{
+    try
+    {
+        if (candidate is null) return Results.BadRequest(new { error = "Candidate listener plan required" });
+        var proposed = AdcListenerPlan.Create(candidate);
+        var snapshot = File.ReadAllBytes(configPath);
+        var proxy = ParseConfigSnapshot(snapshot)["ReverseProxy"] as JsonObject;
+        var references = new List<string>();
+        if (proxy?["Routes"] is JsonObject routes)
+            foreach (var route in routes)
+                if (route.Value is JsonObject row && row["Metadata"] is JsonObject metadata &&
+                    metadata.ContainsKey(VirtualServiceBinding.Key))
+                {
+                    if (metadata[VirtualServiceBinding.Key] is not JsonValue value ||
+                        !value.TryGetValue<string>(out var id) || !VirtualServiceBinding.ValidId(id))
+                        return Results.Conflict(new { error = "Approved route has an invalid listener reference" });
+                    references.Add(id!);
+                }
+        var current = isolatedListeners?.UnifiedPlan;
+        proposed.RequireTransitionFrom(current, references);
+        return Results.Ok(new { valid = true, mode = "validation-only", activePlanPresent = current is not null,
+            approvedRevision = Convert.ToHexString(SHA256.HashData(snapshot)), listeners = proposed.Entries,
+            runtimeBindingVerified = false, requiresHostProvisioning = true });
+    }
+    catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
+}).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(65536))
+    .RequireAuthorization(p => p.RequireRole("Administrator", "Operator"));
+
 app.MapGet("/admin/api/audit", async () =>
     Results.Ok(await localAudit.ReadRecentAsync())).RequireAuthorization();
 

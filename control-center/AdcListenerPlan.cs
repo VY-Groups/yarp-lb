@@ -67,6 +67,29 @@ public sealed class AdcListenerPlan
             !observed.ToHashSet().SetEquals(expected))
             throw new InvalidDataException("ADC listener configuration does not match the host-provisioned plan.");
     }
+    // Preflight never provisions sockets. The protected gateway base remains
+    // immutable during a listener transition, and approved routes cannot dangle.
+    public void RequireTransitionFrom(AdcListenerPlan? current, IEnumerable<string> routeReferences)
+    {
+        var reserved = new Dictionary<string, string[]>(StringComparer.Ordinal)
+        {
+            ["gateway-http"] = ["HTTP"], ["gateway-https"] = ["HTTPS", "HTTPS3"],
+            ["gateway-admin"] = ["ADMIN"], ["gateway-metrics"] = ["METRICS"]
+        };
+        foreach (var (id, protocols) in reserved)
+        {
+            var candidate = entries.SingleOrDefault(x => x.Id == id);
+            if (candidate is null || !protocols.Contains(candidate.Protocol))
+                throw new InvalidDataException("Candidate requires the four reserved gateway socket identities.");
+            if (current is not null && current.entries.SingleOrDefault(x => x.Id == id) != candidate)
+                throw new InvalidDataException("Protected gateway base socket changes require separate host provisioning.");
+        }
+        var routable = entries.Where(x => !reserved.ContainsKey(x.Id) &&
+            x.Protocol is "HTTP" or "HTTPS" or "HTTPS3").Select(x => x.Id).ToHashSet(StringComparer.Ordinal);
+        if (routeReferences.Any(id => !routable.Contains(id)))
+            throw new InvalidDataException("Candidate removes or changes a virtual listener referenced by an approved HTTP route.");
+    }
+
     public void RequireL4(JsonObject config)
     {
         var rows = new List<Entry>();

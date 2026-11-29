@@ -30,6 +30,18 @@ internal static class AdcListenerPlanTests
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("wild","0.0.0.0",19000,"TCP")])),"wildcard refused");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("mapped","::ffff:127.0.0.1",19000,"TCP")])),"mapped address refused");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("GATEWAY-HTTP","127.0.0.1",19000,"TCP")])),"case insensitive identity collision");
+        var web = new AdcListenerPlan.Entry("web","127.0.0.1",18081,"HTTPS");
+        var current = AdcListenerPlan.Create(new(1,[..gateway,..l4,web]));
+        current.RequireTransitionFrom(current,["web"]);
+        Reject(()=>plan.RequireTransitionFrom(current,["web"]),"approved route prevents listener deletion");
+        Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,..l4,web with {Protocol="TCP"}]))
+            .RequireTransitionFrom(current,["web"]),"approved HTTP route cannot switch to L4");
+        var changedBase = AdcListenerPlan.Create(new(1,[gateway[0],gateway[1],
+            gateway[2] with {Port=19445},gateway[3],..l4,web]));
+        Reject(()=>changedBase.RequireTransitionFrom(current,["web"]),"protected management socket cannot change");
+        var wrongId = AdcListenerPlan.Create(new(1,[gateway[0] with {Id="other-http"},..gateway.Skip(1),..l4]));
+        Reject(()=>wrongId.RequireTransitionFrom(null,[]),"migration requires reserved gateway identities");
+        plan.RequireTransitionFrom(null,[]);
         VerifyTransactionMode(gateway, l4);
         Console.WriteLine("PASS: unified TCP/UDP distinct transport sharing and exact gateway/L4 binding contract");
     }

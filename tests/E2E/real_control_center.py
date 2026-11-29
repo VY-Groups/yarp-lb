@@ -1019,6 +1019,25 @@ def acceptance(base:str,https_base:str,origin_port:int):
         check(listeners["unifiedPlan"] is None and "not asserted" in listeners["unifiedPlanScope"],
               "legacy deployment does not invent unified plan or L4 readiness")
     anonymous.request("GET","/admin/api/virtual-servers",expect=401)
+    listener_candidate={"version":1,"listeners":[
+        {"id":"gateway-http","ip":"127.0.0.1","port":18080,"protocol":"HTTP"},
+        {"id":"gateway-https","ip":"127.0.0.1","port":18443,"protocol":"HTTPS3"},
+        {"id":"gateway-admin","ip":"127.0.0.2","port":19443,"protocol":"ADMIN"},
+        {"id":"gateway-metrics","ip":"127.0.0.2","port":19444,"protocol":"METRICS"}]}
+    preflight="/admin/api/virtual-servers/preflight"
+    for actor in (admin,operator):
+        preview=actor.request("POST",preflight,listener_candidate)
+        check(preview["valid"] and preview["mode"]=="validation-only" and
+              preview["approvedRevision"]==initial["revision"] and not preview["runtimeBindingVerified"]
+              and preview["requiresHostProvisioning"] and not preview["activePlanPresent"],
+              "listener migration preflight is authenticated and never claims runtime readiness")
+    viewer.request("POST",preflight,listener_candidate,expect=403)
+    operator.request("POST",preflight,listener_candidate,csrf=False,expect=403)
+    collision=json.loads(json.dumps(listener_candidate))
+    collision["listeners"].append({"id":"udp","ip":"127.0.0.1","port":18443,"protocol":"UDP"})
+    admin.request("POST",preflight,collision,expect=400)
+    check(admin.request("GET","/admin/api/state")["revision"]==initial["revision"],
+          "valid and rejected listener preflight preserve approved configuration")
     anonymous.request("GET","/admin/api/capabilities",expect=401)
     for actor in (admin,operator,viewer):
         coverage=actor.request("GET","/admin/api/capabilities")

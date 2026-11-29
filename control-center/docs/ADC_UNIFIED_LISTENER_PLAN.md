@@ -21,3 +21,7 @@ The four reserved gateway IDs must match the isolated base listeners, every conf
 | Unified editable registry, coordinated signed plan distribution, browser editor, migration and cross-process restart/rollback | Further implementation required; no claim of completed Phase 2 | Pending |
 
 Physical multi-host acceptance and production authorization remain issue #36. Preserve the frozen software release baseline separately. No production signing claim.
+
+## Candidate transition preflight
+
+POST /admin/api/virtual-servers/preflight accepts a version-1 candidate manifest from an Administrator or Operator using the existing authenticated session and CSRF controls. It validates reserved gateway identities, protected base sockets when an active plan exists, transport conflicts and approved HTTP route references. Legacy installations can preview candidate syntax and references but have no active plan comparison. The response records the approved configuration revision and explicitly states that host provisioning is still required and runtime binding has not been verified. It never writes the active configuration or host manifest, provisions addresses/certificates, restarts services, or substitutes for reviewed signed deployment. A successful preview is not authorization to deploy.
