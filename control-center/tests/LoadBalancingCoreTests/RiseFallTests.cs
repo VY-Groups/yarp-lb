@@ -7,6 +7,13 @@ public static class RiseFallTests
             if (observed != wanted) throw new Exception("FAIL: " + name);
             Console.WriteLine("PASS: " + name);
         }
+        var ingress = new RiseFallCounter(1, 2);
+        Eq(ingress.Observe(true), true, "ingress healthy after initial positive probe");
+        Eq(ingress.Observe(false), true, "isolated ingress timeout retains prior healthy state");
+        Eq(ingress.Observe(true), true, "positive probe resets ingress failure streak");
+        Eq(ingress.Observe(false), true, "first sustained ingress failure remains eligible");
+        Eq(ingress.Observe(false), false, "second sustained ingress failure ejects");
+        Eq(ingress.Observe(true), true, "ingress recovery requires fresh positive probe");
         var counter = new RiseFallCounter(2, 3);
         Eq(counter.Observe(true), false, "first rise probe stays down");
         Eq(counter.Observe(true), true, "second rise probe marks healthy");
