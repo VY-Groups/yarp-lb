@@ -110,9 +110,18 @@ internal sealed class AdcNativeServiceControl
         if(!exec.StartsWith("{ path=",StringComparison.Ordinal)||split<0)
             throw new InvalidDataException("Unsupported systemd ExecStart representation.");
         var cat=Run(Systemctl,["--no-ask-password","cat",name,"--no-pager"],timeout);
+        // systemd versions may omit the unset EnvironmentFiles property
+        // even with --all. External environment files are not supported by
+        // this pin contract: their contents would not be pinned by unit cat.
+        // Reject directives (including resets) in all fragments/drop-ins.
+        // A missing property is accepted only for this explicit unsupported
+        // feature, never for the remaining required native properties.
+        if ((properties.TryGetValue("EnvironmentFiles",out var files) && !string.IsNullOrWhiteSpace(files)) ||
+            System.Text.RegularExpressions.Regex.IsMatch(cat,@"(?m)^\s*EnvironmentFile\s*="))
+            throw new InvalidDataException("External systemd EnvironmentFile is unsupported by deployment pinning.");
         var definition=JsonSerializer.Serialize(new[]{
             Get("FragmentPath"),Get("DropInPaths"),Get("User"),Get("Group"),exec[..split],
-            Get("Environment"),Get("EnvironmentFiles"),Get("Type"),Get("Restart"),cat});
+            Get("Environment"),"external-environment-files-forbidden",Get("Type"),Get("Restart"),cat});
         if(!int.TryParse(Get("MainPID"),System.Globalization.NumberStyles.None,
             System.Globalization.CultureInfo.InvariantCulture,out int pid)||pid<0)
             throw new InvalidDataException("Invalid systemd PID.");
