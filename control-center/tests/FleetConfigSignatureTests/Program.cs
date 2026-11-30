@@ -7,9 +7,9 @@ static void Must(bool result, string label)
     if (!result) throw new Exception("FAIL: " + label);
     Console.WriteLine("PASS: " + label);
 }
-if(args.Length==1 && args[0]=="--disposable-native-l4")
+if(args.Length==2 && args[0]=="--disposable-native-l4")
 {
-    AdcNativeServiceControlTests.RunDisposableL4();
+    AdcNativeServiceControlTests.RunDisposableL4(args[1]);
     return;
 }
 AdcListenerPlanTests.Run();
@@ -18,6 +18,7 @@ AdcDeploymentCoordinatorTests.Run();
 AdcDeploymentBackupStoreTests.Run();
 AdcFileDeploymentRuntimeTests.Run();
 AdcProtocolReadinessTests.Run();
+AdcSocketOwnershipTests.Run();
 using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 var privatePem = key.ExportPkcs8PrivateKeyPem();
 var publicPem = key.ExportSubjectPublicKeyInfoPem();

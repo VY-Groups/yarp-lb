@@ -38,7 +38,7 @@ internal sealed class AdcNativeServiceControl
         _=>throw new InvalidDataException("Unknown engine.")
     };
     private static string Digest(string value)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
-    private static string Run(string executable,IEnumerable<string> args,TimeSpan timeout)
+    internal static string Run(string executable,IEnumerable<string> args,TimeSpan timeout)
     {
         if(!Path.IsPathFullyQualified(executable)||!File.Exists(executable))
             throw new InvalidOperationException("Native service executable unavailable.");
@@ -64,7 +64,7 @@ internal sealed class AdcNativeServiceControl
             throw new InvalidOperationException("Native service command failed or exceeded output bound.");
         return stdout.Result;
     }
-    private static string Ps()=>Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
+    internal static string Ps()=>Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
     private static string Sc()=>Path.Combine(Environment.SystemDirectory,"sc.exe");
     private const string Systemctl="/usr/bin/systemctl";
 
