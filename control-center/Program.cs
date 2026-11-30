@@ -16,6 +16,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.RateLimiting;
@@ -403,9 +404,12 @@ if (OperatingSystem.IsLinux() && !ec2Lab)
         (File.GetAttributes(applicationConfigPath) & FileAttributes.ReparsePoint) != 0)
         throw new InvalidOperationException("Linux runtime config must exist and must not be a symlink");
 }
+var deploymentConfigDirectory = Path.GetDirectoryName(applicationConfigPath)
+    ?? throw new InvalidOperationException("Gateway config must have a parent directory");
 var deploymentConfigSource = new AdcLoadedConfiguration.Source
 {
-    Path = applicationConfigPath,
+    FileProvider = new PhysicalFileProvider(deploymentConfigDirectory),
+    Path = Path.GetFileName(applicationConfigPath),
     Optional = false,
     ReloadOnChange = true
 };
