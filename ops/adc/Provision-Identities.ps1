@@ -26,8 +26,8 @@ function Assert-Ordinary([string]$Path) {
     }
 }
 function Invoke-ServiceCommand([string[]]$Arguments) {
-    & $sc @Arguments | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Native service registration failed' }
+    $output = & $sc @Arguments 2>&1
+    if ($LASTEXITCODE -ne 0) { throw "Native service operation $($Arguments[0]) failed (exit $LASTEXITCODE): $output" }
 }
 function New-ProtectedDirectory([string]$Path, [hashtable[]]$Readers = @()) {
     Assert-Ordinary $Path
@@ -69,9 +69,25 @@ try {
         @{Name=$names[0]; Binary=('"{0}"' -f $gateway)},
         @{Name=$names[1]; Binary=('"{0}" "{1}"' -f $l4,$config)}
     )) {
-        Invoke-ServiceCommand @('create',$entry.Name,'binPath=',$entry.Binary,'start=','disabled','obj=',('NT SERVICE\'+$entry.Name))
+        # Register disabled first: the virtual account SID is associated
+        # with the installed service name. Use the native API-backed cmdlet
+        # for the image path so legacy PowerShell quoting cannot strip it.
+        New-Service -Name $entry.Name -BinaryPathName $entry.Binary -StartupType Disabled | Out-Null
         $created += $entry.Name
         Invoke-ServiceCommand @('sidtype',$entry.Name,'unrestricted')
+        # Windows PowerShell 5.1 drops empty native arguments. Preserve the
+        # required empty password using a fixed ProcessStartInfo command line.
+        $info = [Diagnostics.ProcessStartInfo]::new()
+        $info.FileName = $sc
+        $info.Arguments = 'config '+$entry.Name+' obj= "NT SERVICE\'+$entry.Name+'" password= ""'
+        $info.UseShellExecute = $false
+        $info.RedirectStandardOutput = $true
+        $process = [Diagnostics.Process]::Start($info)
+        try {
+            $output = $process.StandardOutput.ReadToEnd()
+            $process.WaitForExit()
+            if ($process.ExitCode -ne 0) { throw "Virtual account assignment failed (exit $($process.ExitCode)): $output" }
+        } finally { $process.Dispose() }
     }
     $ids = @{}
     foreach ($name in $names) {
