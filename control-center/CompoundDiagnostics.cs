@@ -101,6 +101,24 @@ public static class CompoundDiagnostics
 }
 
 /// <summary>Pure JSON active-health contract shared by controller and signed agent.</summary>
+// Opt-in connection establishment budget, distinct from forwarding activity
+// timeout. No default change for existing clusters.
+public static class BackendConnectBudget
+{
+    public const string Key="ADC.Transport.ConnectTimeoutMs";
+    public static bool TryParse(string? raw,out TimeSpan timeout)
+    {
+        timeout=Timeout.InfiniteTimeSpan;
+        if(!int.TryParse(raw,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out var ms) ||
+            ms is <100 or >30000)return false;
+        timeout=TimeSpan.FromMilliseconds(ms);
+        return true;
+    }
+    public static bool Validate(JsonObject metadata)=>
+        !metadata.ContainsKey(Key) || metadata[Key] is JsonValue v &&
+        v.TryGetValue<string>(out var raw) && TryParse(raw,out _);
+}
+
 public static class CompoundActiveDraft
 {
     private const string ModeKey = "ADC.Health.CompoundMode";
@@ -108,6 +126,7 @@ public static class CompoundActiveDraft
     public static bool Validate(JsonObject cluster)
     {
         if (cluster["Metadata"] is not JsonObject metadata) return true;
+        if (!BackendConnectBudget.Validate(metadata)) return false;
         if (!metadata.ContainsKey(ModeKey)) return !metadata.ContainsKey(PathKey);
         if (metadata[ModeKey] is not JsonValue mode || !mode.TryGetValue<string>(out var modeText) ||
             metadata[PathKey] is not JsonValue path || !path.TryGetValue<string>(out var pathText) ||
