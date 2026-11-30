@@ -109,8 +109,34 @@ if (otelOverheadMode)
 var gatewayId = Environment.GetEnvironmentVariable("YARP_LAB_GATEWAY_ID") ?? "";
 var lifecycle = new LabLifecycle();
 bool OnLoopback(HttpContext ctx) => ctx.Connection.RemoteIpAddress is { } address && IPAddress.IsLoopback(address);
-app.MapGet("/lab/ping", () => Volatile.Read(ref lifecycle.Draining) != 0
-    ? Results.StatusCode(503) : Results.Ok(new { lab = true }));
+app.MapGet("/lab/ping", async (HttpContext ctx) =>
+{
+    if (Volatile.Read(ref lifecycle.Draining) != 0) return Results.StatusCode(503);
+    // One-shot, loopback-only HA fixture. Delay only a readiness probe;
+    // application requests and the genuine drain/stop path are unchanged.
+    if (Interlocked.Exchange(ref lifecycle.TimeoutNextProbe,0) == 1)
+    {
+        try { await Task.Delay(700,ctx.RequestAborted); }
+        catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+        {
+            Interlocked.Increment(ref lifecycle.CanceledProbes);
+            return Results.StatusCode(503);
+        }
+    }
+    return Volatile.Read(ref lifecycle.Draining) != 0
+        ? Results.StatusCode(503) : Results.Ok(new { lab = true });
+});
+app.MapPost("/lab/timeout-next-probe", (HttpContext ctx) =>
+{
+    if (!OnLoopback(ctx) || string.IsNullOrEmpty(Environment.GetEnvironmentVariable("YARP_HA_HEARTBEAT_FILE")))
+        return Results.StatusCode(403);
+    if (Interlocked.CompareExchange(ref lifecycle.TimeoutNextProbe,1,0) != 0)
+        return Results.Conflict();
+    return Results.Ok();
+});
+app.MapGet("/lab/probe-fault-state", (HttpContext ctx) =>
+    !OnLoopback(ctx) || string.IsNullOrEmpty(Environment.GetEnvironmentVariable("YARP_HA_HEARTBEAT_FILE"))
+        ? Results.StatusCode(403) : Results.Ok(new { canceled = Volatile.Read(ref lifecycle.CanceledProbes) }));
 app.MapPost("/lab/drain", (HttpContext ctx) =>
 {
     if (!OnLoopback(ctx)) return Results.StatusCode(403);
@@ -238,7 +264,7 @@ app.MapReverseProxy(proxyPipeline =>
 });
 app.Run();
 
-sealed class LabLifecycle { internal int Draining; }
+sealed class LabLifecycle { internal int Draining; internal int TimeoutNextProbe; internal int CanceledProbes; }
 
 /// <summary>
 /// A deliberately aggressive TEST-ONLY passive policy. A transport failure

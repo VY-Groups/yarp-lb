@@ -31,3 +31,7 @@ Even with passive ejection, already-in-flight requests on the terminated gateway
 ## Exact Linux SIGTERM acceptance
 
 Linux CI now sends **`/usr/bin/kill -TERM <dotnet-gateway-pid>`** to the real gateway process *after ingress has confirmed readiness withdrawal*. Windows CI retains the `IHostApplicationLifetime.StopApplication` path, which is not a literal SIGTERM. Both assert zero failed requests and preserve distinct shutdown-method labels in the evidence. A raw SIGTERM without readiness withdrawal is outside the zero-failure guarantee.
+
+## Isolated ingress probe timeout regression
+
+Windows repeat 5 in run 46173841777 showed both active probes canceled and both gateways marked Unhealthy at 18:14:14.482 UTC; all 100 post-slow requests returned 503, although the slow upstream request completed successfully. The immediate cause is active health ejection, not established passive ejection or a proven scheduler pause. The HA ingress now opts into the existing RiseFall policy (rise=1, fall=2) with unchanged 250 ms interval and timeout, bounded passive transport ejection, and no panic fallback. A one-shot loopback-only HA fixture delays one probe on each gateway until cancellation while continuous application traffic must remain error-free. Sustained failure, actual drain, abrupt kill, final 2s failover and all-down rejection gates remain unchanged. This policy is a tested lab candidate, not a production tuning recommendation or proof of availability. The underlying cause of the simultaneous scheduling/transport delays remains unproven.

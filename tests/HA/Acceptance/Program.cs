@@ -66,7 +66,7 @@ async Task ConfigAsync(string path, IEnumerable<(string Id, string Address)> des
                         Active = new {
                             Enabled = true, Interval = probe == "/lab/ping" ? "00:00:00.250" : "00:00:01",
                             Timeout = probe == "/lab/ping" ? "00:00:00.250" : "00:00:01",
-                            Policy = "ConsecutiveFailures", Path = probe },
+                            Policy = probe == "/lab/ping" ? "RiseFall" : "ConsecutiveFailures", Path = probe },
                         Passive = new {
                             Enabled = probe == "/lab/ping",
                             Policy = "BoundedTransportFailure",
@@ -75,6 +75,10 @@ async Task ConfigAsync(string path, IEnumerable<(string Id, string Address)> des
                     },
                     Metadata = new Dictionary<string,string> {
                         ["ConsecutiveFailuresHealthPolicy.Threshold"] = "1",
+                        // Two consecutive missed ingress probes tolerate an isolated
+                        // false timeout, without relaxing the measured 2s kill gate.
+                        ["RiseFall.Rise"] = "1",
+                        ["RiseFall.Fall"] = "2",
                         ["BoundedTransportFailure.MaxEjectedPercent"] = "50",
                         ["BoundedTransportFailure.MinHealthyRemaining"] = "1"
                     },
@@ -249,6 +253,53 @@ try
     }
     Require((await Sample(100,"post-slow-healthy")).Ok==100,
         "healthy edge remains routable after slow upstream response");
+
+    // Reproduce the observed simultaneous one-probe timeout while both
+    // data planes remain healthy. Exercise real ingress requests before,
+    // during and after the injection; keep all original HA gates unchanged.
+    using (var probeFaultCancel = new CancellationTokenSource())
+    {
+        var successful = 0;
+        var failures = 0;
+        var traffic = Task.Run(async () =>
+        {
+            while (!probeFaultCancel.IsCancellationRequested)
+            {
+                var sample = await Sample(100,"single-probe-timeout");
+                successful += sample.Ok;
+                failures += sample.Fail;
+                await Task.Delay(20);
+            }
+        });
+        try
+        {
+            var origins = new[] {"http://127.0.0.1:18080", "http://127.0.0.1:18083"};
+            await Task.WhenAll(origins.Select(async origin =>
+            {
+                using var armed = await client.PostAsync(origin+"/lab/timeout-next-probe",null);
+                armed.EnsureSuccessStatusCode();
+            }));
+            await WaitFor("both injected readiness probes actually canceled",async () =>
+            {
+                foreach (var origin in origins)
+                {
+                    using var state = await client.GetAsync(origin+"/lab/probe-fault-state");
+                    state.EnsureSuccessStatusCode();
+                    var row = JsonNode.Parse(await state.Content.ReadAsStringAsync());
+                    if (row?["canceled"]?.GetValue<int>() != 1) return false;
+                }
+                return true;
+            },10);
+            await Task.Delay(750);
+        }
+        finally
+        {
+            probeFaultCancel.Cancel();
+            await traffic;
+        }
+        Require(successful>=100 && failures==0,
+            $"both isolated readiness probe timeouts preserve healthy traffic, ok={successful} fail={failures}");
+    }
 
     // A production-like MAINTENANCE stop is a two-step sequence: mark gateway
     // unready -> wait until ingress routes solely to the survivor -> gracefully
