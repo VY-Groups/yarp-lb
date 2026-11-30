@@ -6,8 +6,9 @@ using System.Runtime.InteropServices;
 using Identity=AdcNativeServiceControl.ProcessIdentity;
 
 /// <summary>Check required explicit listener bindings against the operating
-/// system, not against desired config or process name. A foreign or wildcard
-/// overlapping listener is not accepted. No claim about unrelated extra ports.</summary>
+/// system, not against desired config or process name. Native TCP/L4 UDP
+/// requires explicit bindings. MsQuic UDP uses kernel wildcard sockets and
+/// separately enforces the logical listener address at QUIC admission.</summary>
 internal static class AdcSocketOwnership
 {
     internal sealed record Binding(IPAddress Address,int Port,bool Udp,bool Owned);
@@ -18,15 +19,14 @@ internal static class AdcSocketOwnership
         var expected=entries.SelectMany(entry=>
         {
             var ip=IPAddress.Parse(entry.Ip);
-            return entry.Protocol=="HTTPS3" ? new[]{(entry.Id,ip,entry.Port,false),(entry.Id,ip,entry.Port,true)} :
-                new[]{(entry.Id,ip,entry.Port,entry.Protocol=="UDP")};
+            return entry.Protocol=="HTTPS3" ? new[]{(entry.Id,ip,entry.Port,false,false),(entry.Id,ip,entry.Port,true,true)} :
+                new[]{(entry.Id,ip,entry.Port,entry.Protocol=="UDP",false)};
         }).ToArray();
         if(expected.Length==0) throw new InvalidDataException("No expected engine sockets.");
         var actual=OperatingSystem.IsWindows()?Windows(identity.Pid):Linux(identity.Pid);
-        foreach(var (id,ip,port,udp) in expected)
+        foreach(var (id,ip,port,udp,quic) in expected)
         {
-            var overlapping=actual.Where(x=>x.Port==port&&x.Udp==udp&&Overlaps(x.Address,ip)).ToArray();
-            if(overlapping.Length==0 || overlapping.Any(x=>!x.Owned||!Canonical(x.Address).Equals(ip)))
+            if(!BindingConfirmed(actual,ip,port,udp,quic))
             {
                 var seen=string.Join(", ",actual.Where(x=>x.Port==port&&x.Udp==udp)
                     .Take(12).Select(x=>x.Address+" owned="+x.Owned));
@@ -36,6 +36,23 @@ internal static class AdcSocketOwnership
         }
         if(AdcNativeServiceControl.Identify(identity.Pid)!=identity)
             throw new InvalidOperationException("Process changed during socket inspection.");
+    }
+    internal static bool BindingConfirmed(IEnumerable<Binding> actual,IPAddress ip,int port,bool udp,bool quic)
+    {
+        if(quic)
+        {
+            if(!udp)return false;
+            // MsQuic's documented dual-stack wildcard datapath reserves UDP
+            // across addresses. Require every UDP row on this port to be
+            // owned by the pinned process, even on non-overlapping IPs.
+            // This alone is NOT proof of logical address admission: the
+            // native lifecycle also requires exact H3 and negative QUIC probes.
+            var all=actual.Where(x=>x.Port==port&&x.Udp).ToArray();
+            return all.Length!=0&&all.All(x=>x.Owned)&&
+                all.Any(x=>Overlaps(x.Address,ip));
+        }
+        var overlapping=actual.Where(x=>x.Port==port&&x.Udp==udp&&Overlaps(x.Address,ip)).ToArray();
+        return overlapping.Length!=0&&overlapping.All(x=>x.Owned&&Canonical(x.Address).Equals(ip));
     }
     internal static IPAddress Canonical(IPAddress address)=>address.IsIPv4MappedToIPv6?address.MapToIPv4():address;
     private static bool Overlaps(IPAddress observed,IPAddress expected)

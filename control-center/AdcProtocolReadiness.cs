@@ -137,6 +137,59 @@ internal sealed class AdcProtocolReadiness
         { diagnostic?.Invoke(entry.Id+": "+e.GetType().Name+" / "+e.InnerException?.GetType().Name); return false; }
     }
 
+    // Do not treat an HTTP status or a certificate-name mismatch as
+    // proof of QUIC address filtering. Attempt an actual h3 TLS handshake
+    // to the independently verified management IP with the approved
+    // traffic certificate's original target name and normal trust.
+    internal async Task<bool> VerifyQuicManagementIsolationAsync(AdcListenerPlan plan,CancellationToken cancel)
+    {
+        var https=plan.Entries.Where(x=>x.Protocol=="HTTPS3").ToArray();
+        if(https.Length==0)return true;
+        if(!System.Net.Quic.QuicConnection.IsSupported)return false;
+        RequireCoverage(plan);
+        var management=IPAddress.Parse(plan.Entries.Single(x=>x.Protocol=="ADMIN").Ip);
+        var results=await Task.WhenAll(https.GroupBy(x=>x.Port).Select(async group=>
+        {
+            var entry=group.First();
+            var p=probes[entry.Id];
+            using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            deadline.CancelAfter(timeout);
+            var tls=new System.Net.Security.SslClientAuthenticationOptions
+            {
+                TargetHost=entry.Ip,
+                ApplicationProtocols=[System.Net.Security.SslApplicationProtocol.Http3],
+                RemoteCertificateValidationCallback=(_,cert,_,errors)=>CertificateMatches(cert,errors,p)
+            };
+            if(p.CustomRoot is not null)
+            {
+                var chain=new X509ChainPolicy{TrustMode=X509ChainTrustMode.CustomRootTrust,
+                    RevocationMode=X509RevocationMode.NoCheck};
+                chain.CustomTrustStore.Add(p.CustomRoot);
+                chain.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
+                tls.CertificateChainPolicy=chain;
+            }
+            try
+            {
+                await using var connection=await System.Net.Quic.QuicConnection.ConnectAsync(
+                    new System.Net.Quic.QuicClientConnectionOptions
+                    {
+                        RemoteEndPoint=new IPEndPoint(management,entry.Port),
+                        ClientAuthenticationOptions=tls,DefaultStreamErrorCode=0x100,DefaultCloseErrorCode=0x100
+                    },deadline.Token);
+                diagnostic?.Invoke(entry.Id+": unexpected QUIC connection on management address");
+                return false;
+            }
+            catch(OperationCanceledException) when(!cancel.IsCancellationRequested)
+            {diagnostic?.Invoke(entry.Id+": management QUIC connection denied (deadline)");return true;}
+            catch(System.Net.Quic.QuicException ex) when(ex.QuicError is
+                System.Net.Quic.QuicError.ConnectionRefused or System.Net.Quic.QuicError.ConnectionTimeout)
+            {diagnostic?.Invoke(entry.Id+": management QUIC connection denied ("+ex.QuicError+")");return true;}
+            // Authentication failure, platform errors or ambiguous transport
+            // errors are NOT evidence that address admission is isolated.
+        }));
+        return results.All(x=>x);
+    }
+
     internal async Task<(bool GatewayReady,bool L4Ready)> VerifyAsync(AdcListenerPlan plan,CancellationToken cancel)
     {
         RequireCoverage(plan);

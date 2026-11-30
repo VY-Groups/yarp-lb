@@ -84,15 +84,19 @@ internal sealed class AdcNativeHostLifecycle : IAdcHostLifecycle
         AdcSocketOwnership.Require(g,gatewayRows);
         AdcSocketOwnership.Require(l,l4Rows);
         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var result=policy.ReadinessFor(observed).VerifyAsync(observed.Plan,deadline.Token).GetAwaiter().GetResult();
+        var probes=policy.ReadinessFor(observed);
+        var result=probes.VerifyAsync(observed.Plan,deadline.Token).GetAwaiter().GetResult();
         var management=policy.VerifyManagement(observed);
+        using var isolationDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var isolation=result.GatewayReady&&management&&
+            probes.VerifyQuicManagementIsolationAsync(observed.Plan,isolationDeadline.Token).GetAwaiter().GetResult();
         RequireAuthority();
         if(gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l)
             throw new InvalidOperationException("Engine process changed during application probes.");
         AdcSocketOwnership.Require(g,gatewayRows);
         AdcSocketOwnership.Require(l,l4Rows);
         RequireAuthority();
-        return(result.GatewayReady&&management,result.L4Ready);
+        return(result.GatewayReady&&management&&isolation,result.L4Ready);
     }
 }
 
