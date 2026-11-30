@@ -1,3 +1,6 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
+
 internal static class AdcDeploymentJournalTests
 {
     public static void Run()
@@ -15,7 +18,12 @@ internal static class AdcDeploymentJournalTests
             throw new Exception("FAIL: " + label);
         }
         var dir = Path.Combine(Path.GetTempPath(), "adc-journal-" + Guid.NewGuid().ToString("N"));
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
+        var root = dir;
+        if (OperatingSystem.IsWindows())
+        {
+            dir=Path.Combine(root,"ControlPlane");
+            WindowsStateProtection.InitializeStateDirectory(root,dir);
+        }
         else Directory.CreateDirectory(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         try
         {
@@ -74,10 +82,37 @@ internal static class AdcDeploymentJournalTests
             Reject(()=>j.Advance(id2,2,c,r),"terminal state cannot be rewritten");
             using(var competing = new FileStream(Path.Combine(dir,"adc-deployment.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None))
                 Reject(()=>j.Read(),"concurrent journal owner blocks read/modify/write");
+            if (OperatingSystem.IsWindows())
+            {
+                var world=new SecurityIdentifier(WellKnownSidType.WorldSid,null);
+                var directory=new DirectoryInfo(dir);
+                var original=directory.GetAccessControl(AccessControlSections.Access);
+                var modified=directory.GetAccessControl(AccessControlSections.Access);
+                modified.AddAccessRule(new FileSystemAccessRule(world,FileSystemRights.Modify,AccessControlType.Allow));
+                directory.SetAccessControl(modified);
+                try { Reject(()=>new AdcDeploymentJournal(dir),"permissive Windows directory rejected"); }
+                finally { directory.SetAccessControl(original); }
+                foreach (var filename in new[]{"adc-deployment.json","adc-deployment.lock"})
+                {
+                    var file=new FileInfo(Path.Combine(dir,filename));
+                    var saved=file.GetAccessControl(AccessControlSections.Access);
+                    var insecure=file.GetAccessControl(AccessControlSections.Access);
+                    insecure.AddAccessRule(new FileSystemAccessRule(world,FileSystemRights.Modify,AccessControlType.Allow));
+                    file.SetAccessControl(insecure);
+                    try
+                    {
+                        Reject(()=>j.Read(),"permissive Windows "+filename+" rejected");
+                        Reject(()=>j.Begin("rollout_2123456789ABCDEF01234567",3,beforePlan,afterPlan,[],before,after),
+                            "permissive Windows "+filename+" blocks mutation");
+                    }
+                    finally { file.SetAccessControl(saved); }
+                }
+                Must(j.Read()?.Phase==c,"original protected Windows journal remains readable");
+            }
             File.WriteAllText(Path.Combine(dir,"adc-deployment.json"),"{broken");
             Reject(()=>j.Read(),"corrupt state fails closed");
             Reject(()=>j.Begin("rollout_2123456789ABCDEF01234567",3,beforePlan,afterPlan,[],before,after),"corrupt journal not overwritten");
         }
-        finally { Directory.Delete(dir,true); }
+        finally { Directory.Delete(root,true); }
     }
 }

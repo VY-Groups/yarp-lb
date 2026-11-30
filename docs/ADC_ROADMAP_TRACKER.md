@@ -50,3 +50,6 @@ P2-07 is a validation contract increment; signed distribution, durable deploymen
 
 
 P2-08 proposed: local durable deployment intent and exact snapshot evidence state machine, private file and exclusive writer, restart/reopen and negative tests. No privileged caller, signed distribution, real service restart or runtime rollback yet. CI and independent review pending.
+
+
+P2-08 reviewer correction: Windows private-state directory, file ACL and owner enforcement with real permissive directory/journal/lock rejection tests. Reconciled to #598 merged baseline; fresh exact-head CI and independent review required.
