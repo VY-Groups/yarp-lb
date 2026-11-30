@@ -29,7 +29,7 @@ internal static class AdcHostApprovalTests
                 Encoding.UTF8.GetBytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":"+port+"}],\"Udp\":[]}"),revision);
             var before=Make(19000);var after=Make(19001);
             const string tx="rollout_0123456789ABCDEF01234567";
-            var approval=new AdcHostApproval.Document(1,"node1",tx,1,123,revision,before.Identity,after.Identity,[]);
+            var approval=new AdcHostApproval.Document(2,"node1",tx,1,123,revision,before.Identity,after.Identity,[]);
             var bytes=JsonSerializer.SerializeToUtf8Bytes(approval,new JsonSerializerOptions(JsonSerializerDefaults.Web));
             File.WriteAllBytes(path,bytes);
             if(OperatingSystem.IsLinux())File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite);

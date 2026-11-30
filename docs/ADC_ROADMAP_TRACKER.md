@@ -77,3 +77,6 @@ P2-16 proposed: authenticated isolated management readiness route and bounded mT
 
 
 P2-17 proposed: concrete protected host approval, exact transaction and snapshot allowlist, local exclusive lock and existing authenticated persistent FleetQuorum.Assert integration, shipping L4 config validation and authenticated management probe. Explicit privileged composition entry point; external quorum acquisition/release, trusted gateway validator/probe provisioning, shipping registration and actual dual-service acceptance remain pending.
+
+
+P2-18 proposed: durable acquisition intent and actual existing FleetQuorum acquire/assert/recover/release adapter; approval schema 2 minimum epoch, signature before acquisition, exact terminal journal required for immutable completion, lost response and unresolved-state tests. No live Raft fault or real dual-engine acceptance claim. Single-node transaction scope only; shipping registration remains pending.
