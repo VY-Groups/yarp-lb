@@ -1,4 +1,7 @@
 using System.Globalization;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using GatewayCore.Gslb.Contracts;
@@ -54,7 +57,7 @@ internal sealed class AdcDeploymentBackupStore
             }
             // No overwrite: even an interrupted transaction retains its original backup.
             CheckDirectory();
-            File.Move(temporary,path,overwrite:false);
+            AdcDurablePublication.Publish(temporary,path,overwrite:false);
             _ = Load(transaction,sequence,bundle.Identity);
         }
         finally
@@ -84,5 +87,47 @@ internal sealed class AdcDeploymentBackupStore
         }
         catch (JsonException ex) { throw new InvalidDataException("Invalid rollback archive JSON.",ex); }
         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
+    }
+}
+
+ 
+/// <summary>Publish already disk-flushed private files within a provisioned
+/// directory. An unsuccessful metadata barrier is an unresolved write, not
+/// success. Never remove an already-published archive on barrier failure.</summary>
+internal static class AdcDurablePublication
+{
+    private const int OpenDirectoryFlags=0x80000|0x10000|0x20000; // CLOEXEC|DIRECTORY|NOFOLLOW
+    private const uint MoveWriteThrough=0x8, MoveReplaceExisting=0x1;
+    [DllImport("libc",EntryPoint="open",SetLastError=true)]
+    private static extern int OpenDirectory(string path,int flags,uint mode);
+    [DllImport("libc",EntryPoint="fsync",SetLastError=true)]
+    private static extern int Fsync(int fd);
+    [DllImport("kernel32.dll",EntryPoint="MoveFileExW",CharSet=CharSet.Unicode,ExactSpelling=true,SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    private static extern bool MoveFileEx(string source,string destination,uint flags);
+
+    internal static void Publish(string source,string destination,bool overwrite)
+    {
+        string parent=Path.GetDirectoryName(Path.GetFullPath(destination))!;
+        if(!string.Equals(parent,Path.GetDirectoryName(Path.GetFullPath(source)),
+            OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
+            throw new InvalidDataException("Durable publication requires the same containing directory.");
+        if(OperatingSystem.IsWindows())
+        {
+            // Same-volume move only; COPY_ALLOWED is deliberately absent.
+            // Require write-through and preserve the no-replace archive rule.
+            if(!MoveFileEx(source,destination,MoveWriteThrough|(overwrite?MoveReplaceExisting:0u)))
+                throw new IOException("Windows durable publication failed.",new Win32Exception(Marshal.GetLastWin32Error()));
+            return;
+        }
+        if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
+        int fd=OpenDirectory(parent,OpenDirectoryFlags,0);
+        if(fd<0)throw new IOException("Cannot open publication directory.",new Win32Exception(Marshal.GetLastWin32Error()));
+        using var handle=new SafeFileHandle((IntPtr)fd,ownsHandle:true);
+        File.Move(source,destination,overwrite);
+        // fsync the containing directory after rename/link publication.
+        // Failure propagates before any caller can advance deployment intent.
+        if(Fsync(fd)!=0)
+            throw new IOException("Publication directory fsync failed.",new Win32Exception(Marshal.GetLastWin32Error()));
     }
 }
