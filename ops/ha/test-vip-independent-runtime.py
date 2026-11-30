@@ -4,6 +4,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -77,10 +78,55 @@ def start(name,check=True):
         print(result.stdout,flush=True)
         raise AssertionError("Service start failed: "+name)
 def stop(name):
-    run(*(("sc.exe","stop",name) if WIN else ("systemctl","stop",name+".service")),check=False)
-    until=time.monotonic()+40
-    while not stopped(name) and time.monotonic()<until: time.sleep(.25)
-    if not stopped(name): raise AssertionError("Service stop not confirmed: "+name)
+    # SCM STOPPED can be published before the service executable releases its
+    # loaded runtime DLLs. Retain a synchronization handle to this exact
+    # service process before requesting stop; never kill or wait by image name.
+    handle=None
+    if WIN:
+        import ctypes
+        from ctypes import wintypes
+        kernel=ctypes.WinDLL("kernel32",use_last_error=True)
+        kernel.OpenProcess.argtypes=(wintypes.DWORD,wintypes.BOOL,wintypes.DWORD)
+        kernel.OpenProcess.restype=wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes=(wintypes.HANDLE,wintypes.DWORD)
+        kernel.WaitForSingleObject.restype=wintypes.DWORD
+        kernel.CloseHandle.argtypes=(wintypes.HANDLE,)
+        kernel.CloseHandle.restype=wintypes.BOOL
+        observed=run("sc.exe","queryex",name).stdout
+        pid_match=re.search(r"(?m)^\s*PID\s*:\s*(\d+)\s*$",observed)
+        if not pid_match: raise AssertionError("SCM process ID unavailable: "+name)
+        pid=int(pid_match.group(1))
+        if pid:
+            handle=kernel.OpenProcess(0x00100000,False,pid) # SYNCHRONIZE only
+            if not handle and ctypes.get_last_error()!=87:
+                raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        run(*(("sc.exe","stop",name) if WIN else ("systemctl","stop",name+".service")),check=False)
+        until=time.monotonic()+40
+        while not stopped(name) and time.monotonic()<until: time.sleep(.25)
+        if not stopped(name): raise AssertionError("Service stop not confirmed: "+name)
+        if handle and kernel.WaitForSingleObject(handle,30000)!=0:
+            raise AssertionError("Stopped service process did not exit: "+name)
+    finally:
+        if handle: kernel.CloseHandle(handle)
+
+def remove_fixture(directory):
+    # Antivirus/image-section release may briefly retain a DLL after process
+    # exit. Retry only transient Windows access/sharing errors, never ignore
+    # deletion failure or change ACLs to force it. All directories are exact
+    # roots created by this hosted-only fixture.
+    deadline=time.monotonic()+30
+    while True:
+        try:
+            shutil.rmtree(directory)
+            return
+        except FileNotFoundError:
+            if not directory.exists(): return
+            raise
+        except OSError as error:
+            if not WIN or getattr(error,"winerror",None) not in (5,32,33) or time.monotonic()>=deadline:
+                raise
+            time.sleep(.25)
 def wait(predicate,label,seconds=45):
     until=time.monotonic()+seconds
     while time.monotonic()<until:
@@ -293,4 +339,4 @@ finally:
     if not WIN:
         run("systemctl","daemon-reload")
         for user in reversed(users): run("userdel",user)
-    for directory in reversed(roots): shutil.rmtree(directory)
+    for directory in reversed(roots): remove_fixture(directory)
