@@ -6,6 +6,9 @@
     <Compile Include="../../AdcListenerPlan.cs" Link="AdcListenerPlan.cs" />
     <Compile Include="../../AdcDeploymentJournal.cs" Link="AdcDeploymentJournal.cs" />
     <Compile Include="../../AdcDeploymentCoordinator.cs" Link="AdcDeploymentCoordinator.cs" />
+    <Compile Include="../../AdcDeploymentBackupStore.cs" Link="AdcDeploymentBackupStore.cs" />
+    <Compile Include="../../WindowsStateProtection.cs" Link="WindowsStateProtection.cs" />
+    <Compile Include="../../../engines/GslbHealthContracts/PrivateKeyFileSecurity.cs" Link="PrivateKeyFileSecurity.cs" />
     <Compile Include="../../FleetAdcContract.cs" Link="FleetAdcContract.cs" />
     <Compile Include="../../MonitorProfileRegistry.cs" Link="MonitorProfileRegistry.cs" />
     <Compile Include="../../RealServerCatalog.cs" Link="RealServerCatalog.cs" />

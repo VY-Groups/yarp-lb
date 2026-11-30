@@ -53,3 +53,6 @@ P2-08 proposed: local durable deployment intent and exact snapshot evidence stat
 
 
 P2-09 proposed: target-bound signed exact-byte deployment bundle, authority-scoped coordinator, backup readback, verified commit and compensation/recovery contract. Fault injection tests use a deterministic runtime adapter; actual protected backup implementation, signed transport, Windows/Linux service adapters, runtime socket verification and integrated acceptance remain pending.
+
+
+P2-10 proposed: schema-2 journal persists exact raw manifest digest; immutable transaction archive with protected ACL/no-follow storage, flushed non-overwrite publication and exact-byte readback. Real filesystem regression tests. No live service file restoration or process restart claim; CI and review pending.
