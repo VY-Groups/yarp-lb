@@ -71,3 +71,6 @@ P2-13 proposed: complete per-data-listener protocol probe coverage, bounded actu
 
 
 P2-14 proposed: fixed-name native SCM/systemd controller with locally pinned service definition, authority checks, bounded native commands and stable process identity. Actual disposable L4 controller smoke wired into hosted service workflow; not yet executed on this head. Full dual-engine/fenced adapter, socket ownership, shipping runtime rollback remain pending.
+
+
+P2-15 proposed: single native deployment composition root, explicit trusted policy boundary, per-engine process/socket ownership checks before and after actual protocol probes; real local TCP/UDP ownership negatives and native L4 owned socket smoke. No shipping policy registration or actual dual-engine rollback claim. Fresh CI/review required.

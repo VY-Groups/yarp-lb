@@ -145,7 +145,7 @@ with tempfile.TemporaryDirectory(prefix="adc-l4-svc-") as temp, sock(socket.SOCK
         print("PASS: actual native service runs and forwards TCP/UDP",flush=True)
         controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
         if not controller.is_file(): raise RuntimeError("native controller fixture missing")
-        args=[dotnet,str(controller),"--disposable-native-l4"]
+        args=[dotnet,str(controller),"--disposable-native-l4",str(manifest)]
         if not windows:
             args=["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT"]+args
         result=run(args)

@@ -1,0 +1,90 @@
+using System.Security.Cryptography.X509Certificates;
+using Engine=AdcNativeServiceControl.Engine;
+using Pin=AdcNativeServiceControl.Pin;
+
+/// <summary>Integration boundary for a privileged, independently provisioned
+/// host. There is intentionally no default authority, validator, management
+/// probe or probe catalog. These must be provided by the trusted host, never
+/// by a deployment request. Losing authority must refuse further mutations.</summary>
+internal interface IAdcDeploymentHostPolicy
+{
+    IDisposable AcquireAuthority();
+    void RequireAuthority();
+    string ReadApprovedRevision();
+    void ValidateShippingConfigurations(AdcDeploymentBundle bundle);
+    AdcProtocolReadiness ReadinessFor(AdcDeploymentBundle bundle);
+    bool VerifyManagement(AdcDeploymentBundle bundle);
+}
+
+internal sealed class AdcNativeHostLifecycle : IAdcHostLifecycle
+{
+    private readonly IAdcDeploymentHostPolicy policy;
+    private readonly AdcNativeServiceControl gateway,l4;
+    internal AdcNativeHostLifecycle(IAdcDeploymentHostPolicy policy,Pin gatewayPin,Pin l4Pin,TimeSpan nativeTimeout)
+    {
+        this.policy=policy??throw new ArgumentNullException(nameof(policy));
+        gateway=new(Engine.Gateway,gatewayPin,policy.RequireAuthority,nativeTimeout);
+        l4=new(Engine.L4,l4Pin,policy.RequireAuthority,nativeTimeout);
+    }
+    public IDisposable AcquireAuthority()=>policy.AcquireAuthority();
+    public void RequireAuthority()=>policy.RequireAuthority();
+    public string ReadApprovedRevision(){RequireAuthority();return policy.ReadApprovedRevision();}
+    public void ValidateShippingConfigurations(AdcDeploymentBundle bundle)
+    {
+        RequireAuthority();
+        policy.ValidateShippingConfigurations(bundle);
+        policy.ReadinessFor(bundle).RequireCoverage(bundle.Plan);
+        RequireAuthority();
+    }
+    public bool GatewayStopped()=>gateway.IsStopped();
+    public bool L4Stopped()=>l4.IsStopped();
+    public void StopGateway()=>gateway.Stop();
+    public void StopL4()=>l4.Stop();
+    public void StartL4()=>l4.Start();
+    public void StartGateway()=>gateway.Start();
+
+    public (bool GatewayReady,bool L4Ready) Probe(AdcDeploymentBundle observed)
+    {
+        RequireAuthority();
+        if(gateway.IsStopped()||l4.IsStopped())return(false,false);
+        var g=gateway.RunningIdentity();
+        var l=l4.RunningIdentity();
+        if(g.Pid==l.Pid)throw new InvalidOperationException("Independent engine processes required.");
+        var gatewayRows=observed.Plan.Entries.Where(x=>!AdcListenerPlan.IsL4(x)).ToArray();
+        var l4Rows=observed.Plan.Entries.Where(AdcListenerPlan.IsL4).ToArray();
+        AdcSocketOwnership.Require(g,gatewayRows);
+        AdcSocketOwnership.Require(l,l4Rows);
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var result=policy.ReadinessFor(observed).VerifyAsync(observed.Plan,deadline.Token).GetAwaiter().GetResult();
+        var management=policy.VerifyManagement(observed);
+        RequireAuthority();
+        if(gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l)
+            throw new InvalidOperationException("Engine process changed during application probes.");
+        AdcSocketOwnership.Require(g,gatewayRows);
+        AdcSocketOwnership.Require(l,l4Rows);
+        RequireAuthority();
+        return(result.GatewayReady&&management,result.L4Ready);
+    }
+}
+
+/// <summary>Single composition root for native file deployment and recovery.
+/// Requires protected paths, independently pinned services and an explicit
+/// trusted policy. Not automatically registered in the shipping web host.</summary>
+internal sealed class AdcNativeDeployment
+{
+    private readonly AdcDeploymentCoordinator coordinator;
+    internal AdcNativeDeployment(string journalDirectory,string backupDirectory,
+        string manifestPath,string gatewayPath,string l4Path,string localNode,
+        IReadOnlyDictionary<string,string> pinnedKeys,IAdcDeploymentHostPolicy policy,
+        Pin gatewayPin,Pin l4Pin,TimeSpan nativeTimeout)
+    {
+        var host=new AdcNativeHostLifecycle(policy,gatewayPin,l4Pin,nativeTimeout);
+        var files=new AdcFileDeploymentRuntime(host,manifestPath,gatewayPath,l4Path);
+        coordinator=new(new AdcDeploymentJournal(journalDirectory),new AdcDeploymentBackupStore(backupDirectory),
+            files,localNode,new Dictionary<string,string>(pinnedKeys,StringComparer.Ordinal));
+    }
+    internal AdcDeploymentJournal.State Deploy(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
+        IEnumerable<string> approvedRouteReferences,FleetConfigSignature.SignedV2 grant)=>
+        coordinator.Deploy(transaction,before,after,approvedRouteReferences,grant);
+    internal AdcDeploymentJournal.State Recover(string transaction,long sequence)=>coordinator.Recover(transaction,sequence);
+}

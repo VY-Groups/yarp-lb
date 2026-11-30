@@ -2,7 +2,7 @@ internal static class AdcNativeServiceControlTests
 {
     // Explicit disposable CI entry point: the surrounding service fixture
     // has just created GatewayCoreL4 and asserts the actual protocol traffic.
-    internal static void RunDisposableL4()
+    internal static void RunDisposableL4(string manifestPath)
     {
         if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
             Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
@@ -30,6 +30,10 @@ internal static class AdcNativeServiceControlTests
         try{wrongImage.Stop();}catch(InvalidOperationException){rejected=true;}
         if(!rejected||native.RunningIdentity()!=identity)
             throw new Exception("FAIL: mismatched executable pin changed the running service");
+        var plan=AdcListenerPlan.Create(System.Text.Json.JsonSerializer.Deserialize<AdcListenerPlan.Document>(
+            File.ReadAllBytes(manifestPath),new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!);
+        var rows=plan.Entries.Where(AdcListenerPlan.IsL4).ToArray();
+        AdcSocketOwnership.Require(identity,rows);
         held=false;rejected=false;
         try{native.Stop();}catch(InvalidOperationException){rejected=true;}
         if(!rejected)throw new Exception("FAIL: missing authority allowed stop");
@@ -43,6 +47,13 @@ internal static class AdcNativeServiceControlTests
         native.Start();
         var next=native.RunningIdentity();
         if(next==identity)throw new Exception("FAIL: no actual new native process");
-        Console.WriteLine("PASS: pinned native L4 service identity, refused wrong pin/no authority, real stop/start and new process");
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        while(true)
+        {
+            try { AdcSocketOwnership.Require(next,rows); break; }
+            catch(InvalidOperationException) when(watch.Elapsed<TimeSpan.FromSeconds(10))
+            { Thread.Sleep(150); }
+        }
+        Console.WriteLine("PASS: pinned native L4 service identity, refused wrong pin/no authority, real stop/start and new process/socket ownership");
     }
 }
