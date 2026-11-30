@@ -41,7 +41,12 @@ internal static class AdcProtocolReadinessTests
         leafReq.CertificateExtensions.Add(new X509BasicConstraintsExtension(false,false,0,true));
         leafReq.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension(new OidCollection{new Oid("1.3.6.1.5.5.7.3.1")},true));
         using var signedLeaf=leafReq.Create(root,DateTimeOffset.UtcNow.AddMinutes(-1),DateTimeOffset.UtcNow.AddHours(1),[1,2,3,4]);
-        using var leaf=signedLeaf.CopyWithPrivateKey(leafKey);
+        using var withKey=signedLeaf.CopyWithPrivateKey(leafKey);
+        // Schannel requires a usable certificate key container. Import a
+        // disposable PFX rather than passing the generated CNG key directly.
+        var pfx=withKey.Export(X509ContentType.Pfx);
+        using var leaf=X509CertificateLoader.LoadPkcs12(pfx,null,X509KeyStorageFlags.DefaultKeySet);
+        CryptographicOperations.ZeroMemory(pfx);
         var payload=Encoding.ASCII.GetBytes("ready");
         async Task ServeHttp(TcpListener listener,bool tls)
         {
@@ -60,7 +65,8 @@ internal static class AdcProtocolReadinessTests
                     do { line=await reader.ReadLineAsync(token); } while(!string.IsNullOrEmpty(line));
                     await stream.WriteAsync(Encoding.ASCII.GetBytes("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nready"),token);
                 }
-                catch(Exception e) when(e is IOException or System.Security.Authentication.AuthenticationException){}
+                catch(Exception e) when(e is IOException or System.Security.Authentication.AuthenticationException)
+                { Console.WriteLine("fixture "+(tls?"HTTPS":"HTTP")+": "+e.GetType().Name+" "+e.Message); }
             }
         }
         async Task ServeTcp()
@@ -100,14 +106,14 @@ internal static class AdcProtocolReadinessTests
                 new("gateway-https","/health",[],payload,Convert.ToHexString(SHA256.HashData(leaf.RawData)),root),
                 new("tcp","",payload,payload),
                 new("udp","",payload,payload)};
-            var probe=new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(3));
+            var probe=new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(3),Console.WriteLine);
             Must(await probe.VerifyAsync(plan,token)==(true,true),"actual HTTP HTTPS TCP UDP application responses verified");
             rows[1]=rows[1] with {CertificateSha256=new string('A',64)};
-            Must(await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(3)).VerifyAsync(plan,token)==(false,true),
+            Must(await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(3),Console.WriteLine).VerifyAsync(plan,token)==(false,true),
                 "wrong TLS pin prevents gateway readiness");
             rows[1]=rows[1] with {CertificateSha256=Convert.ToHexString(SHA256.HashData(leaf.RawData))};
             rows[3]=rows[3] with {Expected=Encoding.ASCII.GetBytes("wrong")};
-            Must(await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(3)).VerifyAsync(plan,token)==(true,false),
+            Must(await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(3),Console.WriteLine).VerifyAsync(plan,token)==(true,false),
                 "wrong UDP application response prevents L4 readiness");
             bool missing=false;
             try{new AdcProtocolReadiness(rows.Take(3),TimeSpan.FromSeconds(3)).RequireCoverage(plan);}

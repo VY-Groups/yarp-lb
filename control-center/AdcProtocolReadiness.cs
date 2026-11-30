@@ -14,12 +14,14 @@ internal sealed class AdcProtocolReadiness
         string? CertificateSha256 = null, X509Certificate2? CustomRoot = null);
     private readonly Dictionary<string,Probe> probes;
     private readonly TimeSpan timeout;
+    private readonly Action<string>? diagnostic;
 
-    internal AdcProtocolReadiness(IEnumerable<Probe> configured,TimeSpan timeout)
+    internal AdcProtocolReadiness(IEnumerable<Probe> configured,TimeSpan timeout,Action<string>? diagnostic=null)
     {
         if(timeout<=TimeSpan.Zero || timeout>TimeSpan.FromSeconds(5))
             throw new ArgumentOutOfRangeException(nameof(timeout));
         this.timeout=timeout;
+        this.diagnostic=diagnostic;
         probes=new(StringComparer.Ordinal);
         foreach(var probe in configured)
         {
@@ -56,17 +58,12 @@ internal sealed class AdcProtocolReadiness
         }
     }
 
-    private static bool CertificateMatches(X509Certificate2? cert,System.Net.Security.SslPolicyErrors errors,Probe probe)
+    private bool CertificateMatches(X509Certificate? cert,System.Net.Security.SslPolicyErrors errors,Probe probe)
     {
-        if(cert is null || probe.CertificateSha256!=Convert.ToHexString(SHA256.HashData(cert.RawData))) return false;
-        if(errors==System.Net.Security.SslPolicyErrors.None) return true;
-        if(probe.CustomRoot is null || errors!=System.Net.Security.SslPolicyErrors.RemoteCertificateChainErrors) return false;
-        using var chain=new X509Chain();
-        chain.ChainPolicy.TrustMode=X509ChainTrustMode.CustomRootTrust;
-        chain.ChainPolicy.CustomTrustStore.Add(probe.CustomRoot);
-        chain.ChainPolicy.RevocationMode=X509RevocationMode.NoCheck;
-        chain.ChainPolicy.ApplicationPolicy.Add(new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.1"));
-        return chain.Build(cert);
+        var match=cert is not null && probe.CertificateSha256==Convert.ToHexString(SHA256.HashData(cert.GetRawCertData()));
+        if(errors!=System.Net.Security.SslPolicyErrors.None || !match)
+            diagnostic?.Invoke(probe.Id+": TLS validation "+errors+", pinMatch="+match);
+        return errors==System.Net.Security.SslPolicyErrors.None && match;
     }
 
     private async Task<bool> Check(AdcListenerPlan.Entry entry,Probe p,CancellationToken cancel)
@@ -79,9 +76,25 @@ internal sealed class AdcProtocolReadiness
         {
             if(entry.Protocol is "HTTP" or "HTTPS" or "HTTPS3")
             {
-                using var handler=new HttpClientHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false};
+                using var handler=new SocketsHttpHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false};
                 if(entry.Protocol!="HTTP")
-                    handler.ServerCertificateCustomValidationCallback=(_,cert,_,errors)=>CertificateMatches(cert,errors,p);
+                {
+                    // Set private trust before the TLS handshake so platform
+                    // chain construction uses the intended root. Still require
+                    // the TLS stack's name validation and exact leaf pin.
+                    if(p.CustomRoot is not null)
+                    {
+                        var chain=new X509ChainPolicy
+                        {
+                            TrustMode=X509ChainTrustMode.CustomRootTrust,
+                            RevocationMode=X509RevocationMode.NoCheck
+                        };
+                        chain.CustomTrustStore.Add(p.CustomRoot);
+                        chain.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
+                        handler.SslOptions.CertificateChainPolicy=chain;
+                    }
+                    handler.SslOptions.RemoteCertificateValidationCallback=(_,cert,_,errors)=>CertificateMatches(cert,errors,p);
+                }
                 using var client=new HttpClient(handler){Timeout=Timeout.InfiniteTimeSpan};
                 var uri=new UriBuilder(entry.Protocol=="HTTP"?"http":"https",address.ToString(),entry.Port).Uri;
                 var target=new Uri(uri,p.Path);
@@ -117,9 +130,11 @@ internal sealed class AdcProtocolReadiness
             return datagram.RemoteEndPoint.Equals(new IPEndPoint(address,entry.Port)) &&
                 datagram.Buffer.AsSpan().SequenceEqual(p.Expected);
         }
-        catch(OperationCanceledException) when(!cancel.IsCancellationRequested){return false;}
+        catch(OperationCanceledException) when(!cancel.IsCancellationRequested)
+        { diagnostic?.Invoke(entry.Id+": deadline expired"); return false; }
         catch(Exception e) when(e is IOException or SocketException or HttpRequestException or
-            System.Security.Authentication.AuthenticationException or PlatformNotSupportedException){return false;}
+            System.Security.Authentication.AuthenticationException or PlatformNotSupportedException)
+        { diagnostic?.Invoke(entry.Id+": "+e.GetType().Name+" / "+e.InnerException?.GetType().Name); return false; }
     }
 
     internal async Task<(bool GatewayReady,bool L4Ready)> VerifyAsync(AdcListenerPlan plan,CancellationToken cancel)
@@ -129,7 +144,11 @@ internal sealed class AdcProtocolReadiness
         // and no unbounded response buffering. Failure of any required probe
         // prevents that engine from being marked ready.
         var results=await Task.WhenAll(plan.Entries.Where(x=>probes.ContainsKey(x.Id)).Select(async entry=>
-            (L4:AdcListenerPlan.IsL4(entry),Ok:await Check(entry,probes[entry.Id],cancel))));
+        {
+            var ok=await Check(entry,probes[entry.Id],cancel);
+            diagnostic?.Invoke(entry.Id+" "+entry.Protocol+": "+(ok?"ready":"not ready"));
+            return (L4:AdcListenerPlan.IsL4(entry),Ok:ok);
+        }));
         return (results.Where(x=>!x.L4).All(x=>x.Ok),results.Any(x=>x.L4)&&results.Where(x=>x.L4).All(x=>x.Ok));
     }
 }
