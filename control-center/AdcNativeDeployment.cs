@@ -45,6 +45,35 @@ internal sealed class AdcNativeHostLifecycle : IAdcHostLifecycle
 
     public (bool GatewayReady,bool L4Ready) Probe(AdcDeploymentBundle observed)
     {
+        // SCM running / systemd Type=exec does not mean that Kestrel,
+        // QUIC, L4 and active health have finished starting. Observe the
+        // same exact snapshot and pinned identities on each bounded attempt.
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        Exception? last=null;
+        do
+        {
+            RequireAuthority();
+            try
+            {
+                var result=ProbeOnce(observed);
+                if(result.GatewayReady&&result.L4Ready)return result;
+                last=null;
+            }
+            catch(Exception ex) when(ex is InvalidOperationException or IOException or
+                System.ComponentModel.Win32Exception or ArgumentException)
+            {
+                last=ex;
+            }
+            // Authority loss is never converted into a readiness retry.
+            RequireAuthority();
+            if(watch.Elapsed>=TimeSpan.FromSeconds(30))break;
+            Thread.Sleep(250);
+        }while(watch.Elapsed<TimeSpan.FromSeconds(30));
+        if(last is not null)throw new InvalidOperationException("Native readiness not confirmed before startup deadline.",last);
+        return(false,false);
+    }
+    private (bool GatewayReady,bool L4Ready) ProbeOnce(AdcDeploymentBundle observed)
+    {
         RequireAuthority();
         if(gateway.IsStopped()||l4.IsStopped())return(false,false);
         var g=gateway.RunningIdentity();
