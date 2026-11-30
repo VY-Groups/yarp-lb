@@ -1,0 +1,108 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Observation = AdcDeploymentJournal.Observation;
+using Phase = AdcDeploymentJournal.Phase;
+
+internal static class AdcDeploymentCoordinatorTests
+{
+    private sealed class Fixture(AdcDeploymentBundle initial) : IAdcDeploymentRuntime
+    {
+        internal AdcDeploymentBundle Active = initial;
+        internal AdcDeploymentBundle? Backup;
+        internal int Restarts, Stores;
+        internal bool FailCandidate, FailRollback, Ready = true, Held;
+        private sealed class Lease(Fixture owner) : IDisposable { public void Dispose() => owner.Held=false; }
+        public IDisposable AcquireAuthority()
+        {
+            if (Held) throw new InvalidOperationException("authority already held");
+            Held=true; return new Lease(this);
+        }
+        private void RequireAuthority() { if (!Held) throw new InvalidOperationException("missing authority"); }
+        public void Validate(AdcDeploymentBundle bundle) => RequireAuthority();
+        public Observation Observe() { RequireAuthority(); return new(Active.Identity,Ready,Ready); }
+        public void StoreRollback(string transaction,long sequence,AdcDeploymentBundle before)
+        { RequireAuthority(); Stores++; Backup=before; }
+        public AdcDeploymentBundle LoadRollback(string transaction,long sequence)
+        { RequireAuthority(); return Backup ?? throw new InvalidOperationException("missing backup"); }
+        public void ReplaceAndRestart(AdcDeploymentBundle bundle)
+        {
+            RequireAuthority(); Restarts++; Active=bundle; Ready=false;
+            if (bundle.Identity == initial.Identity ? FailRollback : FailCandidate)
+                throw new InvalidOperationException("injected restart failure after file replacement");
+            Ready=true;
+        }
+    }
+
+    internal static void Run()
+    {
+        static void Must(bool ok,string label)
+        {
+            if (!ok) throw new Exception("FAIL: "+label);
+            Console.WriteLine("PASS: "+label);
+        }
+        static void Reject(Action action,string label)
+        {
+            try { action(); }
+            catch (Exception e) when (e is InvalidOperationException or InvalidDataException or AggregateException)
+            { Console.WriteLine("PASS: "+label); return; }
+            throw new Exception("FAIL: "+label);
+        }
+        var gateway = new AdcListenerPlan.Entry[] {
+            new("gateway-http","127.0.0.1",18080,"HTTP"),
+            new("gateway-https","127.0.0.1",18443,"HTTPS"),
+            new("gateway-admin","127.0.0.2",19443,"ADMIN"),
+            new("gateway-metrics","127.0.0.2",19444,"METRICS") };
+        var revision = new string('A',64);
+        AdcDeploymentBundle Bundle(int port,string gatewayJson="{}") => new(
+            JsonSerializer.SerializeToUtf8Bytes(new AdcListenerPlan.Document(1,[..gateway,new("tcp","127.0.0.1",port,"TCP")]),
+                new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+            Encoding.UTF8.GetBytes(gatewayJson),
+            Encoding.UTF8.GetBytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":"+port+"}],\"Udp\":[]}"),revision);
+        var before=Bundle(19000); var after=Bundle(19001);
+        using var key=ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var privatePem=key.ExportPkcs8PrivateKeyPem(); var publicPem=key.ExportSubjectPublicKeyInfoPem();
+        var pinned=new Dictionary<string,string>{{FleetConfigSignature.KeyIdFromPublicKey(publicPem),publicPem}};
+        const string id="rollout_0123456789ABCDEF01234567";
+        const string node="gateway-1";
+        long now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var signed=AdcDeploymentAuthorization.Sign(privatePem,id,node,before,after,1,now+120);
+        Must(AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now),"target-bound signature valid");
+        Must(!AdcDeploymentAuthorization.Verify(pinned,id,"gateway-2",before,after,signed,now),"wrong target rejected");
+        Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,Bundle(19001,"{ }"),signed,now),"exact gateway byte tamper rejected");
+        Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed with {Sequence=2},now),"sequence tamper rejected");
+        Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now+121),"expired authorization rejected");
+        var clone=after.GatewayBytes(); clone[0]=0;
+        Must(AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now),"bundle bytes cannot be mutated via accessor");
+        var dir=Path.Combine(Path.GetTempPath(),"adc-coordinator-"+Guid.NewGuid().ToString("N"));
+        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
+        else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+        try
+        {
+            var runtime=new Fixture(before);
+            var journal=new AdcDeploymentJournal(dir);
+            var coordinator=new AdcDeploymentCoordinator(journal,runtime,node,pinned);
+            Reject(()=>coordinator.Deploy(id,before,after,[],signed with {Sequence=2}),"invalid signature refuses mutation");
+            Must(runtime.Restarts==0 && runtime.Stores==0 && journal.Read() is null,"invalid grant leaves no side effects");
+            runtime.FailCandidate=true;
+            Reject(()=>coordinator.Deploy(id,before,after,[],signed),"candidate failure reported despite successful rollback");
+            Must(journal.Read()?.Phase==Phase.RolledBack && runtime.Active.Identity==before.Identity &&
+                runtime.Ready && runtime.Restarts==2,"partial apply compensated to exact prior state");
+            var second="rollout_1123456789ABCDEF01234567";
+            var signed2=AdcDeploymentAuthorization.Sign(privatePem,second,node,before,after,2,now+120);
+            runtime.FailRollback=true;
+            Reject(()=>coordinator.Deploy(second,before,after,[],signed2),"rollback failure reported");
+            Must(journal.Read()?.Phase==Phase.RollingBack && !runtime.Ready,"failed rollback remains unresolved");
+            runtime.FailRollback=false; runtime.FailCandidate=false;
+            coordinator=new AdcDeploymentCoordinator(new AdcDeploymentJournal(dir),runtime,node,pinned);
+            Must(coordinator.Recover(second,2).Phase==Phase.RolledBack && runtime.Ready,"reopened coordinator recovers incomplete intent");
+            var third="rollout_2123456789ABCDEF01234567";
+            var signed3=AdcDeploymentAuthorization.Sign(privatePem,third,node,before,after,3,now+120);
+            Must(coordinator.Deploy(third,before,after,[],signed3).Phase==Phase.Committed &&
+                runtime.Active.Identity==after.Identity && runtime.Ready,"verified new snapshot commits");
+            Reject(()=>coordinator.Deploy(third,before,after,[],signed3),"replayed or stale deployment refused");
+            Must(!runtime.Held,"authority released on all paths");
+        }
+        finally { Directory.Delete(dir,true); }
+    }
+}

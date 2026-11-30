@@ -1,0 +1,172 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Snapshot = AdcDeploymentJournal.Snapshot;
+using Observation = AdcDeploymentJournal.Observation;
+using State = AdcDeploymentJournal.State;
+using Phase = AdcDeploymentJournal.Phase;
+
+/// <summary>Immutable exact-byte input; no file or service mutation.</summary>
+internal sealed class AdcDeploymentBundle
+{
+    private readonly byte[] planBytes, gatewayBytes, l4Bytes;
+    internal AdcListenerPlan Plan { get; }
+    internal Snapshot Identity { get; }
+    internal byte[] PlanBytes() => (byte[])planBytes.Clone();
+    internal byte[] GatewayBytes() => (byte[])gatewayBytes.Clone();
+    internal byte[] L4Bytes() => (byte[])l4Bytes.Clone();
+    private static byte[] Copy(byte[] bytes, int max)
+    {
+        if (bytes is null || bytes.Length < 1 || bytes.Length > max)
+            throw new InvalidDataException("Deployment input exceeds its size bound.");
+        return (byte[])bytes.Clone();
+    }
+    private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
+
+    internal AdcDeploymentBundle(byte[] plan, byte[] gateway, byte[] l4, string approvedRevision)
+    {
+        planBytes = Copy(plan, 65536);
+        gatewayBytes = Copy(gateway, 262144);
+        l4Bytes = Copy(l4, 262144);
+        if (!FleetRolloutJournal.IsDigest(approvedRevision))
+            throw new InvalidDataException("Invalid approved revision.");
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+        Plan = AdcListenerPlan.Create(JsonSerializer.Deserialize<AdcListenerPlan.Document>(planBytes, options)
+            ?? throw new InvalidDataException("Missing listener manifest."));
+        if (JsonNode.Parse(gatewayBytes) is not JsonObject || JsonNode.Parse(l4Bytes) is not JsonObject l4Config)
+            throw new InvalidDataException("Both engine configurations must be JSON objects.");
+        Plan.RequireL4(l4Config);
+        Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision);
+    }
+}
+
+/// <summary>
+/// Separate signing purpose and transaction namespace; binds node, both
+/// complete snapshots and exact manifest bytes to the existing V2 envelope.
+/// The privileged caller must supply its locally pinned keys and node identity,
+/// never values selected by the request.
+/// </summary>
+internal static class AdcDeploymentAuthorization
+{
+    private const string Purpose = "gatewaycore-adc-listener-deployment-v1";
+    private static bool ValidNode(string node) => node is not null &&
+        Regex.IsMatch(node, @"\A[A-Za-z0-9_-]{1,64}\z");
+    private static JsonObject Payload(string node, AdcDeploymentBundle before, AdcDeploymentBundle after) =>
+        new() { ["purpose"] = Purpose, ["node"] = node,
+            ["before"] = JsonSerializer.SerializeToNode(before.Identity),
+            ["after"] = JsonSerializer.SerializeToNode(after.Identity),
+            ["beforeManifestBytesSha256"] = Convert.ToHexString(SHA256.HashData(before.PlanBytes())),
+            ["afterManifestBytesSha256"] = Convert.ToHexString(SHA256.HashData(after.PlanBytes())) };
+    internal static FleetConfigSignature.SignedV2 Sign(string privatePem, string transaction, string node,
+        AdcDeploymentBundle before, AdcDeploymentBundle after, long sequence, long expires)
+    {
+        if (!FleetRolloutJournal.IsTransaction(transaction) || !ValidNode(node))
+            throw new InvalidDataException("Invalid deployment identity.");
+        return FleetConfigSignature.SignV2(privatePem, Purpose + ":" + transaction,
+            before.Identity.ApprovedRevision, Payload(node,before,after), expires, sequence);
+    }
+    internal static bool Verify(IReadOnlyDictionary<string,string> trusted, string transaction, string node,
+        AdcDeploymentBundle before, AdcDeploymentBundle after, FleetConfigSignature.SignedV2 envelope, long now) =>
+        FleetRolloutJournal.IsTransaction(transaction) && ValidNode(node) &&
+        before.Identity.ApprovedRevision == after.Identity.ApprovedRevision &&
+        FleetConfigSignature.VerifyV2(trusted, Purpose + ":" + transaction,
+            before.Identity.ApprovedRevision, Payload(node,before,after), envelope, now);
+}
+
+/// <summary>
+/// Trusted host adapter boundary. Lease must exclude other local writers AND
+/// establish required fleet/VIP authority for the operation lifetime. All
+/// methods must be bounded. Validate must use actual shipping configuration
+/// validators; Observe must independently read actual configuration and
+/// verify process/socket/application readiness, not echo a desired snapshot.
+/// StoreRollback must durably persist an immutable transaction-scoped backup
+/// before returning. ReplaceAndRestart must stop both engines before changes,
+/// restore all three files, start in safe order, and fail on any partial step.
+/// No implementation is registered by this increment.
+/// </summary>
+internal interface IAdcDeploymentRuntime
+{
+    IDisposable AcquireAuthority();
+    void Validate(AdcDeploymentBundle bundle);
+    Observation Observe();
+    void StoreRollback(string transaction, long sequence, AdcDeploymentBundle before);
+    AdcDeploymentBundle LoadRollback(string transaction, long sequence);
+    void ReplaceAndRestart(AdcDeploymentBundle bundle);
+}
+
+internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, IAdcDeploymentRuntime runtime,
+    string localNode, IReadOnlyDictionary<string,string> pinnedKeys)
+{
+    private static bool Ready(Observation value, Snapshot expected) =>
+        value is { GatewayReady:true, L4Ready:true } && value.Snapshot == expected;
+    private State Move(State state, Phase next, Observation? evidence = null) =>
+        journal.Advance(state.Transaction,state.Sequence,state.Phase,next,evidence);
+
+    internal State Deploy(string transaction, AdcDeploymentBundle before, AdcDeploymentBundle after,
+        IEnumerable<string> approvedRouteReferences, FleetConfigSignature.SignedV2 envelope)
+    {
+        using var authority = runtime.AcquireAuthority();
+        if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+            throw new InvalidOperationException("Invalid, expired or wrong-target deployment signature.");
+        runtime.Validate(before);
+        runtime.Validate(after);
+        if (!Ready(runtime.Observe(),before.Identity))
+            throw new InvalidOperationException("Actual deployment baseline is not verified.");
+        var state = journal.Begin(transaction,envelope.Sequence,before.Plan,after.Plan,
+            approvedRouteReferences,before.Identity,after.Identity);
+        try
+        {
+            runtime.StoreRollback(transaction,envelope.Sequence,before);
+            // Read back before any side effects and require identical bytes.
+            var backup = runtime.LoadRollback(transaction,envelope.Sequence);
+            if (backup.Identity != before.Identity || !backup.PlanBytes().AsSpan().SequenceEqual(before.PlanBytes()))
+                throw new InvalidDataException("Rollback backup identity mismatch.");
+            if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                throw new InvalidOperationException("Deployment authorization expired before dispatch.");
+            if (!Ready(runtime.Observe(),before.Identity))
+                throw new InvalidOperationException("Deployment baseline changed before dispatch.");
+            state = Move(state,Phase.Applying);
+            runtime.ReplaceAndRestart(after);
+            state = Move(state,Phase.Verifying);
+            return Move(state,Phase.Committed,runtime.Observe());
+        }
+        catch (Exception failure)
+        {
+            try { RecoverUnderAuthority(transaction,envelope.Sequence); }
+            catch (Exception recovery) { throw new AggregateException("Deployment failed; rollback unresolved.",failure,recovery); }
+            throw new InvalidOperationException("Deployment failed; inspect journal for verified recovery.",failure);
+        }
+    }
+
+    // Recovery only compensates a previously persisted intent. It never
+    // applies a new candidate or bypasses the runtime's authority requirement.
+    internal State Recover(string transaction, long sequence)
+    {
+        using var authority = runtime.AcquireAuthority();
+        return RecoverUnderAuthority(transaction,sequence);
+    }
+
+    private State RecoverUnderAuthority(string transaction, long sequence)
+    {
+        var state = journal.Read() ?? throw new InvalidOperationException("No deployment intent.");
+        if (state.Transaction != transaction || state.Sequence != sequence)
+            throw new InvalidOperationException("Recovery transaction mismatch.");
+        if (state.Phase is Phase.Committed or Phase.RolledBack) return state;
+        if (state.Phase != Phase.RollingBack) state = Move(state,Phase.RollingBack);
+        // If both engines are already verified at the original snapshot, no
+        // destructive restart is needed (including failure before backup).
+        var actual = runtime.Observe();
+        if (Ready(actual,state.Before)) return Move(state,Phase.RolledBack,actual);
+        var backup = runtime.LoadRollback(transaction,sequence);
+        if (backup.Identity != state.Before)
+            throw new InvalidDataException("Rollback backup does not match original journal snapshot.");
+        runtime.Validate(backup);
+        runtime.ReplaceAndRestart(backup);
+        return Move(state,Phase.RolledBack,runtime.Observe());
+    }
+}

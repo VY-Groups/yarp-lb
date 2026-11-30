@@ -50,3 +50,6 @@ P2-07 is a validation contract increment; signed distribution, durable deploymen
 
 
 P2-08 proposed: local durable deployment intent and exact snapshot evidence state machine, private file and exclusive writer, restart/reopen and negative tests. No privileged caller, signed distribution, real service restart or runtime rollback yet. CI and independent review pending.
+
+
+P2-09 proposed: target-bound signed exact-byte deployment bundle, authority-scoped coordinator, backup readback, verified commit and compensation/recovery contract. Fault injection tests use a deterministic runtime adapter; actual protected backup implementation, signed transport, Windows/Linux service adapters, runtime socket verification and integrated acceptance remain pending.
