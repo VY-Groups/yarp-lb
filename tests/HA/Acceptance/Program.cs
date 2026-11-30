@@ -83,7 +83,11 @@ async Task ConfigAsync(string path, IEnumerable<(string Id, string Address)> des
                         ["RiseFall.Rise"] = "1",
                         ["RiseFall.Fall"] = "2",
                         ["BoundedTransportFailure.MaxEjectedPercent"] = "50",
-                        ["BoundedTransportFailure.MinHealthyRemaining"] = "1"
+                        ["BoundedTransportFailure.MinHealthyRemaining"] = "1",
+                        // Local lab edges: bound new TCP connection establishment
+                        // independently of the 1.5s request activity deadline.
+                        // Keep both health-probe hysteresis and the 2s measured gate.
+                        ["ADC.Transport.ConnectTimeoutMs"] = "300"
                     },
                     Destinations = dict
                 }
