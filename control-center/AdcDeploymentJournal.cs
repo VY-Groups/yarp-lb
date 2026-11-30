@@ -1,5 +1,8 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Runtime.Versioning;
 
 /// <summary>
 /// Local, protected deployment intent journal. No OS mutation, signature
@@ -34,6 +37,14 @@ internal sealed class AdcDeploymentJournal
 
     private void CheckDirectory()
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // Reuse the existing private-state policy, including rejection
+            // of reparse ancestors and unapproved inherited/explicit rules.
+            WindowsStateProtection.ValidateOfflineKeyRingDirectory(directory);
+            ValidateWindowsOwner(new DirectoryInfo(directory).GetAccessControl(AccessControlSections.Owner));
+            return;
+        }
         if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
             throw new InvalidDataException("Deployment directory cannot be a reparse point.");
         if (!OperatingSystem.IsWindows() &&
@@ -42,12 +53,47 @@ internal sealed class AdcDeploymentJournal
             throw new InvalidDataException("Deployment directory must be private.");
     }
 
+    [SupportedOSPlatform("windows")]
+    private static void ValidateWindowsOwner(FileSystemSecurity security)
+    {
+        var owner = security.GetOwner(typeof(SecurityIdentifier));
+        if (owner is not SecurityIdentifier sid ||
+            !(sid.Equals(WindowsIdentity.GetCurrent().User) ||
+              sid.IsWellKnown(WellKnownSidType.LocalSystemSid) ||
+              sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid)))
+            throw new InvalidDataException("Deployment state has an unapproved Windows owner.");
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void ValidateWindowsFile(string path)
+    {
+        var security = new FileInfo(path).GetAccessControl(AccessControlSections.Access | AccessControlSections.Owner);
+        ValidateWindowsOwner(security);
+        var allowed = new HashSet<SecurityIdentifier>
+        {
+            WindowsIdentity.GetCurrent().User ?? throw new InvalidOperationException("Missing Windows identity."),
+            new(WellKnownSidType.LocalSystemSid,null),
+            new(WellKnownSidType.BuiltinAdministratorsSid,null)
+        };
+        foreach (FileSystemAccessRule rule in security.GetAccessRules(true,true,typeof(SecurityIdentifier)))
+            if (rule.AccessControlType == AccessControlType.Allow &&
+                !allowed.Contains((SecurityIdentifier)rule.IdentityReference))
+                throw new InvalidDataException("Deployment file has an unapproved Windows ACL.");
+    }
+
     private static void CheckFile(string file)
     {
+        if (new FileInfo(file).LinkTarget is not null)
+            throw new InvalidDataException("Deployment state cannot be a symbolic link.");
         if (!Path.Exists(file)) return;
         var attributes = File.GetAttributes(file);
         if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
             throw new InvalidDataException("Deployment state must be a regular file.");
+        if (OperatingSystem.IsWindows())
+        {
+            ValidateWindowsFile(file);
+            return;
+        }
         if (!OperatingSystem.IsWindows() &&
             (File.GetUnixFileMode(file) & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
                 UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
@@ -60,7 +106,16 @@ internal sealed class AdcDeploymentJournal
         CheckFile(lockPath);
         var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        return new FileStream(lockPath, options);
+        var stream = new FileStream(lockPath, options);
+        try
+        {
+            // The directory was validated before creation; verify the
+            // security inherited by the newly created file on its handle.
+            if (OperatingSystem.IsWindows())
+                ValidateWindowsOwner(stream.GetAccessControl());
+            return stream;
+        }
+        catch { stream.Dispose(); throw; }
     }
 
     private static bool Valid(Snapshot? value) => value is not null &&
@@ -117,7 +172,9 @@ internal sealed class AdcDeploymentJournal
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
+            CheckFile(tmp);
             File.Move(tmp, path, true);
+            CheckFile(path);
         }
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
