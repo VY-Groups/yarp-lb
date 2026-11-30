@@ -36,8 +36,8 @@ internal static class AdcDeploymentJournalTests
             };
             var beforePlan = AdcListenerPlan.Create(new(1,[..gateway,new("tcp","127.0.0.1",19000,"TCP")]));
             var afterPlan = AdcListenerPlan.Create(new(1,[..gateway,new("tcp","127.0.0.1",19001,"TCP")]));
-            var before = new AdcDeploymentJournal.Snapshot(beforePlan.Fingerprint(),new string('A',64),new string('B',64),new string('C',64));
-            var after = before with { PlanSha256=afterPlan.Fingerprint(), L4ConfigSha256=new string('D',64) };
+            var before = new AdcDeploymentJournal.Snapshot(beforePlan.Fingerprint(),new string('A',64),new string('B',64),new string('C',64),new string('D',64));
+            var after = before with { PlanSha256=afterPlan.Fingerprint(), L4ConfigSha256=new string('E',64), ManifestBytesSha256=new string('F',64) };
             var j = new AdcDeploymentJournal(dir);
             const string id = "rollout_0123456789ABCDEF01234567";
             const string id2 = "rollout_1123456789ABCDEF01234567";

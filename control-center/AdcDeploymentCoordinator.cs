@@ -39,7 +39,7 @@ internal sealed class AdcDeploymentBundle
         if (JsonNode.Parse(gatewayBytes) is not JsonObject || JsonNode.Parse(l4Bytes) is not JsonObject l4Config)
             throw new InvalidDataException("Both engine configurations must be JSON objects.");
         Plan.RequireL4(l4Config);
-        Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision);
+        Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision, Digest(planBytes));
     }
 }
 
