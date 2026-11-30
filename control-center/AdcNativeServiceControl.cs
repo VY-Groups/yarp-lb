@@ -89,7 +89,7 @@ internal sealed class AdcNativeServiceControl
                 row.GetProperty("pid").GetInt32());
         }
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
-        var output=Run(Systemctl,["--no-ask-password","show",name,"--no-pager",
+        var output=Run(Systemctl,["--no-ask-password","show",name,"--no-pager","--all",
             "--property=LoadState,ActiveState,SubState,MainPID,NeedDaemonReload,FragmentPath,DropInPaths,User,Group,ExecStart,Environment,EnvironmentFiles,Type,Restart"],timeout);
         var properties=new Dictionary<string,string>(StringComparer.Ordinal);
         foreach(var line in output.Split('\n',StringSplitOptions.RemoveEmptyEntries))
