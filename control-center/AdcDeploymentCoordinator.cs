@@ -82,8 +82,7 @@ internal static class AdcDeploymentAuthorization
 /// methods must be bounded. Validate must use actual shipping configuration
 /// validators; Observe must independently read actual configuration and
 /// verify process/socket/application readiness, not echo a desired snapshot.
-/// StoreRollback must durably persist an immutable transaction-scoped backup
-/// before returning. ReplaceAndRestart must stop both engines before changes,
+/// ReplaceAndRestart must stop both engines before changes,
 /// restore all three files, start in safe order, and fail on any partial step.
 /// No implementation is registered by this increment.
 /// </summary>
@@ -92,13 +91,11 @@ internal interface IAdcDeploymentRuntime
     IDisposable AcquireAuthority();
     void Validate(AdcDeploymentBundle bundle);
     Observation Observe();
-    void StoreRollback(string transaction, long sequence, AdcDeploymentBundle before);
-    AdcDeploymentBundle LoadRollback(string transaction, long sequence);
     void ReplaceAndRestart(AdcDeploymentBundle bundle);
 }
 
-internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, IAdcDeploymentRuntime runtime,
-    string localNode, IReadOnlyDictionary<string,string> pinnedKeys)
+internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, AdcDeploymentBackupStore backups,
+    IAdcDeploymentRuntime runtime, string localNode, IReadOnlyDictionary<string,string> pinnedKeys)
 {
     private static bool Ready(Observation value, Snapshot expected) =>
         value is { GatewayReady:true, L4Ready:true } && value.Snapshot == expected;
@@ -120,9 +117,9 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, IAd
             approvedRouteReferences,before.Identity,after.Identity);
         try
         {
-            runtime.StoreRollback(transaction,envelope.Sequence,before);
+            backups.Store(transaction,envelope.Sequence,before);
             // Read back before any side effects and require identical bytes.
-            var backup = runtime.LoadRollback(transaction,envelope.Sequence);
+            var backup = backups.Load(transaction,envelope.Sequence,before.Identity);
             if (backup.Identity != before.Identity || !backup.PlanBytes().AsSpan().SequenceEqual(before.PlanBytes()))
                 throw new InvalidDataException("Rollback backup identity mismatch.");
             if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
@@ -157,14 +154,24 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, IAd
         if (state.Transaction != transaction || state.Sequence != sequence)
             throw new InvalidOperationException("Recovery transaction mismatch.");
         if (state.Phase is Phase.Committed or Phase.RolledBack) return state;
+        // Prepared means no dispatch was journaled. Do not overwrite external
+        // drift in this phase, including a failed initial backup write.
+        if (state.Phase == Phase.Prepared)
+        {
+            var prior = runtime.Observe();
+            if (!Ready(prior,state.Before))
+                throw new InvalidOperationException("Undispatched baseline changed; manual investigation required.");
+            // Record terminal evidence directly from Prepared; otherwise a
+            // crash between intent and terminal write could authorize restore.
+            return Move(state,Phase.RolledBack,prior);
+        }
         if (state.Phase != Phase.RollingBack) state = Move(state,Phase.RollingBack);
-        // If both engines are already verified at the original snapshot, no
-        // destructive restart is needed (including failure before backup).
-        var actual = runtime.Observe();
-        if (Ready(actual,state.Before)) return Move(state,Phase.RolledBack,actual);
-        var backup = runtime.LoadRollback(transaction,sequence);
-        if (backup.Identity != state.Before)
-            throw new InvalidDataException("Rollback backup does not match original journal snapshot.");
+        Observation? actual = null;
+        try { actual = runtime.Observe(); }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException)
+        { /* Partial application can leave unreadable or incompatible files. */ }
+        if (actual is not null && Ready(actual,state.Before)) return Move(state,Phase.RolledBack,actual);
+        var backup = backups.Load(transaction,sequence,state.Before);
         runtime.Validate(backup);
         runtime.ReplaceAndRestart(backup);
         return Move(state,Phase.RolledBack,runtime.Observe());

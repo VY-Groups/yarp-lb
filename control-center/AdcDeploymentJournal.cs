@@ -215,8 +215,9 @@ internal sealed class AdcDeploymentJournal
         var allowed = (expected, next) switch
         {
             (Phase.Prepared, Phase.Applying) or (Phase.Applying, Phase.Verifying) or
-            (Phase.Prepared or Phase.Applying or Phase.Verifying, Phase.RollingBack) or
-            (Phase.Verifying, Phase.Committed) or (Phase.RollingBack, Phase.RolledBack) => true,
+            (Phase.Applying or Phase.Verifying, Phase.RollingBack) or
+            (Phase.Verifying, Phase.Committed) or (Phase.RollingBack, Phase.RolledBack) or
+            (Phase.Prepared, Phase.RolledBack) => true,
             _ => false
         };
         if (!allowed) throw new InvalidOperationException("Invalid deployment phase transition.");

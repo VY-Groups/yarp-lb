@@ -62,3 +62,6 @@ P2-10 proposed: schema-2 journal persists exact raw manifest digest; immutable t
 
 
 P2-11 proposed: native L4 Windows SCM service host and isolated Linux systemd template; real hosted SCM/systemd TCP/UDP start/stop/bind-conflict/exact-byte restoration fixture. No cross-engine coordinator wiring or production installation claim. Fresh CI and review pending.
+
+
+P2-12 proposed: coordinator directly uses protected backup archive; fixed-file runtime verifies private files, preserves security metadata, orders dual-engine stop/write/start and compensates unreadable partial configuration. Real filesystem automatic rollback test with service fault double; native owned service adapters and real protocol probes remain pending. Fresh CI/review required.
