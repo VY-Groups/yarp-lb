@@ -21,9 +21,23 @@ try {
         $actual=@($rules | ForEach-Object {$_.IdentityReference.Value} | Sort-Object -Unique)
         $expected=@(@('S-1-5-18','S-1-5-32-544')+$allowed | Sort-Object -Unique)
         if (@(Compare-Object $actual $expected).Count) { throw 'Unexpected directory principal' }
-        foreach ($rule in $rules) {
-            if ($readonly -contains $rule.IdentityReference.Value -and
-                ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData)) { throw 'Readonly principal can write' }
+        $writeMask = [Security.AccessControl.FileSystemRights]::WriteData -bor
+            [Security.AccessControl.FileSystemRights]::AppendData -bor
+            [Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor
+            [Security.AccessControl.FileSystemRights]::WriteAttributes -bor
+            [Security.AccessControl.FileSystemRights]::Delete -bor
+            [Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor
+            [Security.AccessControl.FileSystemRights]::ChangePermissions -bor
+            [Security.AccessControl.FileSystemRights]::TakeOwnership
+        $readMask = [Security.AccessControl.FileSystemRights]::ReadAndExecute -bor
+            [Security.AccessControl.FileSystemRights]::Synchronize
+        foreach ($sid in $readonly) {
+            $serviceRules=@($rules | Where-Object {$_.IdentityReference.Value -eq $sid})
+            if ($serviceRules.Count -eq 0) { throw 'Readonly service SID missing from DACL' }
+            foreach ($rule in $serviceRules) {
+                if (($rule.FileSystemRights -band $writeMask) -ne 0) { throw 'Readonly principal has write/delete/control rights' }
+                if (($rule.FileSystemRights -band (-bnot $readMask)) -ne 0) { throw 'Readonly principal has unexpected rights' }
+            }
         }
     }
     Assert-Rules "$root\shared" @($g,$l) @($g,$l)
