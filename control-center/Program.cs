@@ -409,7 +409,7 @@ var deploymentConfigSource = new AdcLoadedConfiguration.Source
     Optional = false,
     ReloadOnChange = true
 };
-builder.Configuration.Add(deploymentConfigSource);
+builder.Configuration.Sources.Add(deploymentConfigSource);
 builder.Services.AddSingleton<ExpiringAffinityTokens>();
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
     new ExpiringCookieAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(), TimeProvider.System));
