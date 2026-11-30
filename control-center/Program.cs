@@ -426,7 +426,17 @@ if (OperatingSystem.IsLinux() && !ec2Lab)
         (File.GetAttributes(applicationConfigPath) & FileAttributes.ReparsePoint) != 0)
         throw new InvalidOperationException("Linux runtime config must exist and must not be a symlink");
 }
-builder.Configuration.AddJsonFile(applicationConfigPath, optional: false, reloadOnChange: true);
+AdcLoadedConfiguration.Source? deploymentConfigSource=null;
+if(isolatedListeners?.UnifiedPlan is not null)
+{
+    // Record the bytes actually parsed by the configuration provider, not a
+    // second file read which could race the provider's startup load.
+    deploymentConfigSource=new AdcLoadedConfiguration.Source
+    {Path=applicationConfigPath,Optional=false,ReloadOnChange=true};
+    deploymentConfigSource.ResolveFileProvider();
+    ((IConfigurationBuilder)builder.Configuration).Add(deploymentConfigSource);
+}
+else builder.Configuration.AddJsonFile(applicationConfigPath, optional: false, reloadOnChange: true);
 builder.Services.AddSingleton<ExpiringAffinityTokens>();
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
     new ExpiringCookieAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(), TimeProvider.System));
@@ -582,6 +592,12 @@ if (peerSyncSettings is not null)
         sp.GetRequiredService<PeerSyncPublisherDiagnostics>()));
 }
 var app = builder.Build();
+// This is deployment-startup evidence, not a claim that YARP accepted a
+// later hot reload. Any configuration reload invalidates it until restart.
+using var deploymentReload=deploymentConfigSource is null?null:
+    Microsoft.Extensions.Primitives.ChangeToken.OnChange(
+        () => builder.Configuration.GetReloadToken(),
+        () => deploymentConfigSource.Provider!.Invalidate());
 // Count config reload notifications as an operational signal, not proof that new routing was applied.
 var configurationReloadTelemetry = GatewayOpenTelemetry.WatchConfigurationReloads(builder.Configuration);
 app.Lifetime.ApplicationStopping.Register(configurationReloadTelemetry.Dispose);
@@ -2578,13 +2594,17 @@ app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateL
     if (isolatedListeners?.UnifiedPlan is not { } loadedPlan || !isolatedListeners.OnAdmin(ctx))
         return Results.StatusCode(503);
     ctx.Response.Headers.CacheControl = "no-store";
-    var bytes = File.ReadAllBytes(configPath);
-    if (bytes.Length is < 1 or > 262144) return Results.StatusCode(503);
+    byte[] bytes;
+    try { bytes=File.ReadAllBytes(configPath); }
+    catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
+    { return Results.StatusCode(503); }
+    var loadedHash=deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,bytes);
+    if(loadedHash is null) return Results.StatusCode(503);
     return Results.Ok(new {
         ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
             GatewayListenerIsolation.AnyDestinationHealthy(proxy),
         planSha256 = loadedPlan.Fingerprint(),
-        gatewayConfigSha256 = Convert.ToHexString(SHA256.HashData(bytes)),
+        gatewayConfigSha256 = loadedHash,
         gatewayListenerSettingsSha256 = isolatedListeners.SettingsSha256
     });
 }).RequireAuthorization(policy => policy.RequireRole("Administrator", "Operator"));

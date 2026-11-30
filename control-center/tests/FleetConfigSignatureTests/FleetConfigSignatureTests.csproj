@@ -13,6 +13,7 @@
     <Compile Include="../../AdcSocketOwnership.cs" Link="AdcSocketOwnership.cs" />
     <Compile Include="../../AdcNativeDeployment.cs" Link="AdcNativeDeployment.cs" />
     <Compile Include="../../AdcManagementReadiness.cs" Link="AdcManagementReadiness.cs" />
+    <Compile Include="../../AdcLoadedConfiguration.cs" Link="AdcLoadedConfiguration.cs" />
     <Compile Include="../../AdcProtectedHostPolicy.cs" Link="AdcProtectedHostPolicy.cs" />
     <Compile Include="../../AdcFenceLifecycle.cs" Link="AdcFenceLifecycle.cs" />
     <Compile Include="../../FleetQuorum.cs" Link="FleetQuorum.cs" />
@@ -28,4 +29,5 @@
     <Compile Include="../../SecureAffinityDraft.cs" Link="SecureAffinityDraft.cs" />
   </ItemGroup>
   <ItemGroup><Compile Include="../../ApplicationAccessPolicy.cs" Link="ApplicationAccessPolicy.cs" /></ItemGroup>
+  <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /></ItemGroup>
 </Project>
