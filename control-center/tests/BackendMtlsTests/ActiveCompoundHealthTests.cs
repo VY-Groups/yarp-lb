@@ -15,6 +15,20 @@ internal static class ActiveCompoundHealthTests
             if (!ok) throw new Exception("Active compound health: " + name);
             Console.WriteLine("PASS: " + name);
         }
+        using(var transport=new SocketsHttpHandler())
+        {
+            var original=transport.ConnectTimeout;
+            CompoundForwarderFactory.ApplyConnectBudget(null,transport);
+            Check(transport.ConnectTimeout==original,"absent connection budget preserves existing handler default");
+            CompoundForwarderFactory.ApplyConnectBudget(new Dictionary<string,string>{{BackendConnectBudget.Key,"300"}},transport);
+            Check(transport.ConnectTimeout==TimeSpan.FromMilliseconds(300),"explicit budget bounds establishment not response activity");
+            foreach(var invalid in new[]{"0","99","30001","-1","abc"," 300"})
+            {
+                Check(!BackendConnectBudget.TryParse(invalid,out _),"invalid connection budget rejected: "+invalid);
+                Check(!CompoundActiveDraft.Validate(new JsonObject{["Metadata"]=new JsonObject{[BackendConnectBudget.Key]=invalid}}),
+                    "reviewed configuration rejects invalid connection budget");
+            }
+        }
         var services = new ServiceCollection();
         services.AddLogging();
         services.AddReverseProxy();
