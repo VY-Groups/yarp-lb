@@ -1,0 +1,33 @@
+[Unit]
+Description=GatewayCore independent L4 TCP/UDP engine
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=gateway-l4
+Group=gateway-l4
+WorkingDirectory=/opt/gatewaycore-l4/current
+ExecStart=/usr/bin/dotnet /opt/gatewaycore-l4/current/L4Proxy.dll /etc/gatewaycore-l4/l4.json
+Environment=GATEWAYCORE_ADC_LISTENER_PLAN_FILE=/etc/gatewaycore-l4/adc-listeners.json
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
