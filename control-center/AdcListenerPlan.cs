@@ -55,7 +55,7 @@ public sealed class AdcListenerPlan
         // engine cannot safely share that port on another address.
         var quicPorts=rows.Where(x=>x.Protocol=="HTTPS3").Select(x=>x.Port).ToHashSet();
         if(rows.Any(x=>x.Protocol=="UDP"&&quicPorts.Contains(x.Port)))
-            throw new InvalidDataException("HTTPS3 reserves UDP port across addresses for MsQuic.");
+            throw new InvalidDataException("ADC listener transport conflict (HTTPS3 reserves UDP port across addresses for MsQuic).");
         var bindings = new HashSet<(string, int, string)>();
         foreach (var row in rows)
         {
