@@ -41,3 +41,9 @@ Phase 1 merged after independent approval at 560bf023031e3145ef1df05c82fa72d48b1
 | P2-05 | Authenticated validation-only listener transition preflight; reserved gateway identities, protected base, approved route deletion/protocol guards, transport conflict checks, unchanged approved config; legacy migration preview makes no runtime claim. | AdcListenerPlan, preflight API, FleetConfigSignatureTests, real API and Chromium | Implementation proposed; exact-head CI and independent review pending |
 
 The linked HTTP group increment does not create a unified L4/L7 registry or claim Phase 2 complete. No runtime mutation without reviewed materialization; physical #36 unchanged.
+
+| P2-07 | Reversible transition receipt with normalized plan identity, forward/reverse static route compatibility and shipping gateway socket-shape checks; legacy migration cannot claim rollback. | AdcListenerPlan, authenticated preflight, FleetConfigSignatureTests and real Chromium | Proposed, fresh CI and independent review pending |
+
+P2-07 is a validation contract increment; signed distribution, durable deployment journal, real process restart, rollback and full cross-engine lifecycle remain pending.
+
+#598 regression candidate: repeat 6 artifact shows isolated 1023ms survivor heartbeat gap overlapping two canceled probes. Lab ingress timeout 600ms, interval 250ms, fall=2 unchanged; new 1050ms readiness-only sole-survivor regression. Existing measured 2s kill, 400/400, graceful, non-replay and all-down gates remain. No production-default or root-cause claim; fresh CI required.

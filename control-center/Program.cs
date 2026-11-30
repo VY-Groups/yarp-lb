@@ -2603,10 +2603,10 @@ app.MapPost("/admin/api/virtual-servers/preflight", (AdcListenerPlan.Document? c
                     references.Add(id!);
                 }
         var current = isolatedListeners?.UnifiedPlan;
-        proposed.RequireTransitionFrom(current, references);
+        var transition = proposed.DescribeTransition(current, references);
         return Results.Ok(new { valid = true, mode = "validation-only", activePlanPresent = current is not null,
             approvedRevision = Convert.ToHexString(SHA256.HashData(snapshot)), listeners = proposed.Entries,
-            runtimeBindingVerified = false, requiresHostProvisioning = true });
+            transition, runtimeBindingVerified = false, requiresHostProvisioning = true });
     }
     catch (InvalidDataException ex) { return Results.BadRequest(new { error = ex.Message }); }
 }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(65536))

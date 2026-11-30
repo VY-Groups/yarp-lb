@@ -207,12 +207,22 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
         const response=await request(listeners);
         const result=await response.json();
         const rejected=await request([...listeners,{id:'collision',ip:'127.0.0.1',port:18443,protocol:'UDP'}]);
+        const reordered=await (await request([...listeners].reverse())).json();
+        const mismatched=await request([...listeners,{id:'virtual-tls',ip:'127.0.0.1',port:18445,protocol:'HTTPS'}]);
         const after=await (await fetch('/admin/api/state')).json();
-        return {status:response.status,result,rejected:rejected.status,unchanged:before.revision===after.revision};
+        return {status:response.status,result,rejected:rejected.status,mismatched:mismatched.status,
+            reorderedHash:reordered.transition?.candidatePlanSha256,unchanged:before.revision===after.revision};
     });
     expect(preview.status).toBe(200);
     expect(preview.result.mode).toBe('validation-only');
     expect(preview.result.runtimeBindingVerified).toBe(false);
+    expect(preview.result.transition.candidatePlanSha256).toMatch(/^[0-9A-F]{64}$/);
+    expect(preview.result.transition.candidatePlanSha256).toBe(preview.reorderedHash);
+    expect(preview.result.transition.activePlanSha256).toBeNull();
+    expect(preview.result.transition.rollbackPlanCompatible).toBe(false);
+    expect(preview.result.transition.requiresServiceRestart).toBe(true);
+    expect(preview.result.transition.changes).toHaveLength(4);
+    expect(preview.mismatched).toBe(400);
     expect(preview.rejected).toBe(400);
     expect(preview.unchanged).toBe(true);
     await page.getByRole('button',{name:'Validate listener plan',exact:true}).click();
