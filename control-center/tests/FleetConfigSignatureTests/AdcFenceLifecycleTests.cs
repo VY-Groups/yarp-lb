@@ -45,7 +45,15 @@ internal static class AdcFenceLifecycleTests
             static void Reject(Action action)
             {try{action();}catch(Exception e) when(e is IOException or InvalidOperationException){return;}throw new Exception("FAIL: expected refusal");}
             static void Must(bool ok,string label){if(!ok)throw new Exception("FAIL: "+label);Console.WriteLine("PASS: "+label);}
+            // The original receipt must be present even when the CAS
+            // reply is lost; reopen through the production reader below.
             Reject(()=>Open().Acquire());
+            var receiptPath=Path.Combine(dir,"adc-fence-"+tx+".json");
+            using(var receipt=JsonDocument.Parse(File.ReadAllBytes(receiptPath)))
+                Must(receipt.RootElement.GetProperty("epoch").GetInt64()==0 &&
+                    receipt.RootElement.GetProperty("outcome").ValueKind==JsonValueKind.Null,
+                    "durably published acquisition intent precedes ambiguous CAS");
+
             var lifecycle=Open();lifecycle.Acquire();lifecycle.Assert();
             Must(transport.Acquires==1,"lost acquisition response recovered exact original owner, no duplicate CAS");
             transport.Partition=true;Reject(()=>lifecycle.Assert());transport.Partition=false;
