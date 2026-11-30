@@ -20,6 +20,7 @@ AdcFileDeploymentRuntimeTests.Run();
 AdcProtocolReadinessTests.Run();
 AdcSocketOwnershipTests.Run();
 AdcManagementReadinessTests.Run();
+AdcLoadedConfigurationTests.Run();
 AdcHostApprovalTests.Run();
 using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 var privatePem = key.ExportPkcs8PrivateKeyPem();
