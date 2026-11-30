@@ -62,3 +62,6 @@ P2-11 proposed: native L4 Windows SCM service host and isolated Linux systemd te
 
 
 P2-12 proposed: coordinator directly uses protected backup archive; fixed-file runtime verifies private files, preserves security metadata, orders dual-engine stop/write/start and compensates unreadable partial configuration. Real filesystem automatic rollback test with service fault double; native owned service adapters and real protocol probes remain pending. Fresh CI/review required.
+
+
+P2-13 proposed: complete per-data-listener protocol probe coverage, bounded actual HTTP/TLS/TCP/UDP application checks, certificate pin/chain/name verification, exact HTTP/3 version and fail-closed missing/wrong response. Real loopback protocol fixture tests, not shipping engine integration. Native owned dual-engine control, management readiness, HTTP/3 positive and automatic real-service rollback remain pending.
