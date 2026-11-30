@@ -179,7 +179,17 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
         paused=[]
         try:
             docker("pause",containers[-1]);paused.append(containers[-1])
-            adc("assert")
+            # The paused member may be leader. Allow only bounded read-only
+            # convergence on the two surviving members; no mutation retry.
+            deadline=time.monotonic()+30
+            while True:
+                try:
+                    adc("assert")
+                    break
+                except AssertionError as exc:
+                    if "No consistent authenticated Raft majority." not in str(exc) or time.monotonic()>=deadline:
+                        raise
+                    time.sleep(1)
             docker("pause",containers[-2]);paused.append(containers[-2])
             adc("assert",ok=False)
             adc("release",ok=False)
