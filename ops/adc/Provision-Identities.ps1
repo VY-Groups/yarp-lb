@@ -87,7 +87,7 @@ try {
     $g = $ids[$names[0]]; $l = $ids[$names[1]]
     New-ProtectedDirectory $root @(@{Sid=$g;Rights='ReadAndExecute';Inherit=$none},@{Sid=$l;Rights='ReadAndExecute';Inherit=$none})
     New-ProtectedDirectory (Join-Path $root 'controller')
-    foreach ($dir in @('journal','backup','candidate','secrets')) { New-ProtectedDirectory (Join-Path $root "controller\$dir") }
+    foreach ($dir in @('journal','backup','candidate','secrets','import')) { New-ProtectedDirectory (Join-Path $root "controller\$dir") }
     New-ProtectedDirectory (Join-Path $root 'shared') @(@{Sid=$g;Rights='ReadAndExecute';Inherit=$inherit},@{Sid=$l;Rights='ReadAndExecute';Inherit=$inherit})
     foreach ($row in @(@{Name='gateway';Sid=$g},@{Name='l4';Sid=$l})) {
         $base = Join-Path $root $row.Name

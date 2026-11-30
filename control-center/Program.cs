@@ -94,6 +94,14 @@ if(args.Length>0 && args[0]=="--vip-address")
     return;
 }
 
+// Offline bootstrap import occurs before listener or private state startup.
+if(args.Length>0&&args[0]=="--adc-import-bootstrap")
+{
+    try{Environment.ExitCode=AdcCommissioningImport.Run(args);}
+    catch(Exception ex){Console.Error.WriteLine("ADC bootstrap import refused: "+ex.GetType().Name);Environment.ExitCode=78;}
+    return;
+}
+
 // Initial TLS cannot depend on a web dashboard that has not started yet.
 // This local command validates existing host-provisioned credentials and
 // writes only a new configuration file; no listeners or runtime state start.
