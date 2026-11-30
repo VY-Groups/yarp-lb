@@ -33,6 +33,8 @@ if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
 controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
 gateway=repo/"artifacts/adc-native/gateway"
 l4=repo/"artifacts/adc-native/l4"
+for binary in (controller,gateway/("GatewayCoreYarp.exe" if windows else "GatewayCoreYarp.dll"),l4/("L4Proxy.exe" if windows else "L4Proxy.dll")):
+    if not binary.is_file():raise RuntimeError("Required shipping build artifact missing: "+str(binary))
 names=["GatewayCoreYarp","GatewayCoreL4"] if windows else ["gatewaycore-yarp.service","gatewaycore-l4.service"]
 def run(args,check=True,timeout=60):
     r=subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=timeout)

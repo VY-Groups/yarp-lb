@@ -70,7 +70,9 @@ jobs:
             -o Acquire::https::Timeout=20 \
             -o DPkg::Lock::Timeout=30
       - name: Build actual ordinary shipping engines and signed coordinator fixture
+        shell: bash
         run: |
+          set -euo pipefail
           dotnet publish control-center/GatewayCoreYarp.csproj -c Release -p:UseAppHost=true -o artifacts/adc-native/gateway
           dotnet publish engines/L4/L4Proxy.csproj -c Release -p:UseAppHost=true -o artifacts/adc-native/l4
           dotnet build control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj -c Release

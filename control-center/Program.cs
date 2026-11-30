@@ -596,7 +596,7 @@ var app = builder.Build();
 // later hot reload. Any configuration reload invalidates it until restart.
 using var deploymentReload=deploymentConfigSource is null?null:
     Microsoft.Extensions.Primitives.ChangeToken.OnChange(
-        () => builder.Configuration.GetReloadToken(),
+        () => ((Microsoft.Extensions.Configuration.IConfiguration)builder.Configuration).GetReloadToken(),
         () => deploymentConfigSource.Provider!.Invalidate());
 // Count config reload notifications as an operational signal, not proof that new routing was applied.
 var configurationReloadTelemetry = GatewayOpenTelemetry.WatchConfigurationReloads(builder.Configuration);
