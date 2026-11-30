@@ -12,7 +12,7 @@ internal sealed class AdcNativeServiceControl
 {
     internal enum Engine { Gateway, L4 }
     internal sealed record Pin(string DefinitionSha256,string ExecutablePath);
-    internal sealed record Status(string DefinitionSha256,string State,int Pid);
+    internal sealed record Status(string DefinitionSha256,string State,int Pid,string ConfiguredExecutablePath);
     internal sealed record ProcessIdentity(int Pid,long StartUtcTicks,string ExecutablePath);
     private readonly Engine engine;
     private readonly Pin pin;
@@ -80,13 +80,17 @@ internal sealed class AdcNativeServiceControl
                 "$s=Get-CimInstance Win32_Service -Filter \"Name='"+name+"'\"; "+
                 "if($null -eq $s){throw 'Missing service'}; "+
                 "$r=Get-ItemProperty -LiteralPath 'HKLM:\\SYSTEM\\CurrentControlSet\\Services\\"+name+"'; "+
+                "$raw=[Environment]::ExpandEnvironmentVariables([string]$s.PathName); "+
+                "if($raw -match '^\\s*\"([^\"]+)\"'){$exe=$Matches[1]} "+
+                "elseif($raw -match '^\\s*(.+?\\.exe)(?:\\s|$)'){$exe=$Matches[1]} "+
+                "else{throw 'Unsupported service executable path'}; "+
                 "$d=[ordered]@{path=$s.PathName;account=$s.StartName;type=$s.ServiceType;"+
                 "start=$s.StartMode;environment=@($r.Environment);dependencies=@($r.DependOnService)}; "+
-                "[ordered]@{definition=($d|ConvertTo-Json -Compress -Depth 5);state=$s.State;pid=[int]$s.ProcessId}|ConvertTo-Json -Compress";
+                "[ordered]@{definition=($d|ConvertTo-Json -Compress -Depth 5);state=$s.State;pid=[int]$s.ProcessId;executable=$exe}|ConvertTo-Json -Compress";
             using var json=JsonDocument.Parse(Run(Ps(),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],timeout));
             var row=json.RootElement;
             return new(Digest(row.GetProperty("definition").GetString()!),row.GetProperty("state").GetString()!,
-                row.GetProperty("pid").GetInt32());
+                row.GetProperty("pid").GetInt32(),row.GetProperty("executable").GetString()!);
         }
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
         var output=Run(Systemctl,["--no-ask-password","show",name,"--no-pager","--all",
@@ -119,21 +123,36 @@ internal sealed class AdcNativeServiceControl
         if ((properties.TryGetValue("EnvironmentFiles",out var files) && !string.IsNullOrWhiteSpace(files)) ||
             System.Text.RegularExpressions.Regex.IsMatch(cat,@"(?m)^\s*EnvironmentFile\s*="))
             throw new InvalidDataException("External systemd EnvironmentFile is unsupported by deployment pinning.");
+        var pathEnd=exec.IndexOf(" ; argv[]=",StringComparison.Ordinal);
+        if(pathEnd<0||pathEnd>=split)throw new InvalidDataException("Missing systemd executable path.");
+        var configuredExecutable=exec["{ path=".Length..pathEnd].Trim();
+        configuredExecutable=System.Text.RegularExpressions.Regex.Replace(configuredExecutable,
+            @"\\x([0-9A-Fa-f]{2})",m=>((char)Convert.ToInt32(m.Groups[1].Value,16)).ToString());
         var definition=JsonSerializer.Serialize(new[]{
             Get("FragmentPath"),Get("DropInPaths"),Get("User"),Get("Group"),exec[..split],
             Get("Environment"),"external-environment-files-forbidden",Get("Type"),Get("Restart"),cat});
         if(!int.TryParse(Get("MainPID"),System.Globalization.NumberStyles.None,
             System.Globalization.CultureInfo.InvariantCulture,out int pid)||pid<0)
             throw new InvalidDataException("Invalid systemd PID.");
-        return new(Digest(definition),Get("ActiveState")+"/"+Get("SubState"),pid);
+        return new(Digest(definition),Get("ActiveState")+"/"+Get("SubState"),pid,configuredExecutable);
     }
 
+    private static string CanonicalExecutablePath(string path)
+    {
+        var full=Path.GetFullPath(path);
+        try{return Path.GetFullPath(new FileInfo(full).ResolveLinkTarget(true)?.FullName??full);}
+        catch(IOException){return full;}
+    }
     private Status Read()
     {
         requireAuthority();
         var state=Inspect(engine,timeout);
         if(state.DefinitionSha256!=pin.DefinitionSha256)
             throw new InvalidOperationException("Native service definition differs from locally approved pin.");
+        var expected=CanonicalExecutablePath(pin.ExecutablePath);
+        var configured=CanonicalExecutablePath(state.ConfiguredExecutablePath);
+        if(!string.Equals(expected,configured,Windows?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
+            throw new InvalidOperationException("Native service executable differs from locally approved pin.");
         return state;
     }
 
