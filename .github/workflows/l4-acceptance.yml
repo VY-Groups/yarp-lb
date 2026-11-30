@@ -2,9 +2,9 @@ name: L4 experimental engine socket acceptance
 on:
   push:
     branches: [main, "feature/**"]
-    paths: ["engines/L4/**", "control-center/AdcListenerPlan.cs", "tests/L4Acceptance/**", ".github/workflows/l4-acceptance.yml"]
+    paths: ["engines/L4/**", "control-center/AdcListenerPlan.cs", "control-center/AdcNativeServiceControl.cs", "control-center/tests/FleetConfigSignatureTests/**", "tests/L4Acceptance/**", ".github/workflows/l4-acceptance.yml"]
   pull_request:
-    paths: ["engines/L4/**", "control-center/AdcListenerPlan.cs", "tests/L4Acceptance/**", ".github/workflows/l4-acceptance.yml"]
+    paths: ["engines/L4/**", "control-center/AdcListenerPlan.cs", "control-center/AdcNativeServiceControl.cs", "control-center/tests/FleetConfigSignatureTests/**", "tests/L4Acceptance/**", ".github/workflows/l4-acceptance.yml"]
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,5 +27,7 @@ jobs:
       - name: Test TCP+UDP real socket forwarding, stickiness, public-bind denial
         run: dotnet run --project tests/L4Acceptance/L4Acceptance.csproj -c Release -- "${{ github.workspace }}"
 
+      - name: Build pinned native service controller acceptance executable
+        run: dotnet build control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj -c Release
       - name: Test native service start, stop, bind failure and exact-byte restoration
         run: python tests/L4Acceptance/service_lifecycle.py

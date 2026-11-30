@@ -65,3 +65,6 @@ P2-12 proposed: coordinator directly uses protected backup archive; fixed-file r
 
 
 P2-13 proposed: complete per-data-listener protocol probe coverage, bounded actual HTTP/TLS/TCP/UDP application checks, certificate pin/chain/name verification, exact HTTP/3 version and fail-closed missing/wrong response. Real loopback protocol fixture tests, not shipping engine integration. Native owned dual-engine control, management readiness, HTTP/3 positive and automatic real-service rollback remain pending.
+
+
+P2-14 proposed: fixed-name native SCM/systemd controller with locally pinned service definition, authority checks, bounded native commands and stable process identity. Actual disposable L4 controller smoke wired into hosted service workflow; not yet executed on this head. Full dual-engine/fenced adapter, socket ownership, shipping runtime rollback remain pending.

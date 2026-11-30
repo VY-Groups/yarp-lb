@@ -143,6 +143,14 @@ with tempfile.TemporaryDirectory(prefix="adc-l4-svc-") as temp, sock(socket.SOCK
         if result.returncode: raise RuntimeError(result.stdout+result.stderr)
         wait(lambda:traffic(tcp,udp),"initial native service TCP/UDP")
         print("PASS: actual native service runs and forwards TCP/UDP",flush=True)
+        controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
+        if not controller.is_file(): raise RuntimeError("native controller fixture missing")
+        args=[dotnet,str(controller),"--disposable-native-l4"]
+        if not windows:
+            args=["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT"]+args
+        result=run(args)
+        print(result.stdout,flush=True)
+        wait(lambda:traffic(tcp,udp),"native controller restarted service TCP/UDP")
         stop(); wait(stopped,"service stop"); wait(lambda:released(tcp,udp),"listener release")
         print("PASS: native service stop releases TCP and UDP admission",flush=True)
         # Real bind conflict, with matching manifest and engine config. The
