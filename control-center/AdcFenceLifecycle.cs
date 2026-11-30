@@ -83,7 +83,8 @@ internal sealed class AdcFenceLifecycle
                 JsonSerializer.Serialize(stream,r,Json);
                 stream.Flush(flushToDisk:true);
             }
-            File.Move(tmp,path,!create);
+            // The receipt must survive a crash before the remote CAS is sent.
+            AdcDurablePublication.Publish(tmp,path,overwrite:!create);
             if(Read(a)!=r)throw new InvalidDataException("Fence receipt readback mismatch.");
         }
         finally{if(File.Exists(tmp))File.Delete(tmp);}
