@@ -26,3 +26,6 @@ jobs:
         run: dotnet build engines/L4/L4Proxy.csproj -c Release
       - name: Test TCP+UDP real socket forwarding, stickiness, public-bind denial
         run: dotnet run --project tests/L4Acceptance/L4Acceptance.csproj -c Release -- "${{ github.workspace }}"
+
+      - name: Test native service start, stop, bind failure and exact-byte restoration
+        run: python tests/L4Acceptance/service_lifecycle.py

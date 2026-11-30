@@ -56,3 +56,6 @@ P2-09 proposed: target-bound signed exact-byte deployment bundle, authority-scop
 
 
 P2-10 proposed: schema-2 journal persists exact raw manifest digest; immutable transaction archive with protected ACL/no-follow storage, flushed non-overwrite publication and exact-byte readback. Real filesystem regression tests. No live service file restoration or process restart claim; CI and review pending.
+
+
+P2-11 proposed: native L4 Windows SCM service host and isolated Linux systemd template; real hosted SCM/systemd TCP/UDP start/stop/bind-conflict/exact-byte restoration fixture. No cross-engine coordinator wiring or production installation claim. Fresh CI and review pending.

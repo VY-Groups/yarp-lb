@@ -16,6 +16,8 @@ if (args.Length != 1 || !File.Exists(args[0]))
     Console.Error.WriteLine("Usage: dotnet L4Proxy.dll <absolute path to JSON config>");
     return 64;
 }
+using var stop = new CancellationTokenSource();
+await using var windowsService = await WindowsL4ServiceHost.StartIfServiceAsync(stop);
 var config = JsonSerializer.Deserialize<L4Config>(File.ReadAllText(args[0]), new JsonSerializerOptions
 {
     PropertyNameCaseInsensitive = true
@@ -57,7 +59,6 @@ if (plan is not null)
 using var reserved = new L4SocketReservations();
 foreach (var tcp in config.Tcp) reserved.ReserveTcp(tcp);
 foreach (var udp in config.Udp) reserved.ReserveUdp(udp);
-using var stop = new CancellationTokenSource();
 Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 using var sigterm = OperatingSystem.IsLinux()
     ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, e => { e.Cancel = true; stop.Cancel(); })
