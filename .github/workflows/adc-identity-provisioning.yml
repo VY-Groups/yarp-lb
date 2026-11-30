@@ -1,0 +1,45 @@
+name: ADC independent service account provisioning
+on:
+  pull_request:
+    paths:
+      - 'ops/adc/**'
+      - 'tests/AdcNative/**'
+      - 'control-center/**'
+      - 'engines/L4/**'
+      - '.github/workflows/adc-identity-provisioning.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'ops/adc/**'
+      - 'tests/AdcNative/**'
+      - 'control-center/**'
+      - 'engines/L4/**'
+      - '.github/workflows/adc-identity-provisioning.yml'
+permissions:
+  contents: read
+jobs:
+  linux-identities:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Provision actual service identities and verify OS access
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/AdcNative/provision_identities_linux.sh
+  windows-identities:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build actual service payloads
+        shell: pwsh
+        run: |
+          dotnet publish control-center/GatewayCoreYarp.csproj -c Release -p:UseAppHost=true -o artifacts/adc-provision/gateway
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet publish engines/L4/L4Proxy.csproj -c Release -p:UseAppHost=true -o artifacts/adc-provision/l4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Register actual virtual accounts and verify DACLs
+        shell: powershell
+        run: .\tests\AdcNative\provision_identities_windows.ps1

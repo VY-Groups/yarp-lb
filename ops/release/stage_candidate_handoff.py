@@ -12,6 +12,7 @@ COMMON = {
     "control-center/docs/END_USER_SOP.md": "control-center/docs/END_USER_SOP.md",
     "control-center/docs/DATA_PROTECTION_PLATFORM_SUPPORT.md": "control-center/docs/DATA_PROTECTION_PLATFORM_SUPPORT.md",
     "ops/fleet/LINUX_DP_DISTRIBUTED_RUNTIME.md": "ops/fleet/LINUX_DP_DISTRIBUTED_RUNTIME.md",
+    "ops/adc/README.md": "ops/adc/README.md",
 }
 # Explicit public allowlist: never recursively copy the checkout or follow
 # arbitrary links to configuration, keys, credentials or customer state.
@@ -37,8 +38,9 @@ OPERATOR_REFERENCES = (
 COMMON.update({name:name for name in OPERATOR_REFERENCES})
 HANDOFF_TOP_LEVEL = ("README.md","control-center","ops","engines",".github")
 PLATFORM = {
-    "win-x64": {},
-    "linux-x64": {"ops/systemd/gatewaycore-yarp.service": "ops/systemd/gatewaycore-yarp.service"},
+    "win-x64": {"ops/adc/Provision-Identities.ps1": "ops/adc/Provision-Identities.ps1"},
+    "linux-x64": {"ops/systemd/gatewaycore-yarp.service": "ops/systemd/gatewaycore-yarp.service",
+                  "ops/adc/provision-identities.sh": "ops/adc/provision-identities.sh"},
 }
 
 def mapping(rid):

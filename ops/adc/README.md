@@ -1,0 +1,11 @@
+# ADC fresh-install identity commissioning (development candidate)
+
+This is the account and storage preparation step, not a complete commercial installer or activation command. Do not execute on customer hosts before the integrated commissioning gate is accepted. No keys, certificates, passwords, license material, session tokens or signed customer policy are bundled or generated.
+
+Linux: run `sudo bash ops/adc/provision-identities.sh` on a clean host. It creates locked non-login gateway-gateway and gateway-l4 users, separate primary groups and one shared read group. It creates /var/lib/gatewaycore-adc with controller-only candidate, journal, backup and credentials, root-owned shared and per-engine configuration directories, and separate private service state and secrets directories. The existing Linux service units are not installed or enabled by this step.
+
+Windows: after independently verifying and installing both engine binaries into Program Files/GatewayCore/ADC/gateway and Program Files/GatewayCore/ADC/l4, execute ops/adc/Provision-Identities.ps1 in elevated Windows PowerShell. It registers the two fixed native service names with distinct virtual accounts and disabled startup, and provisions protected ProgramData/GatewayCoreADC directories. The existing ordinary lab installer is not migrated or invoked.
+
+The controller-only storage is never shared with either engine. Shared configuration is intended to be read-only to both engines; per-engine configuration and secrets are separated. Existing accounts, services or state are refused. A partial failure requires reviewed reconciliation: do not delete existing state, broaden ACLs or retry blindly. Windows removes only its newly created service registrations on failure; Linux preserves the incomplete provisioning for review.
+
+The protected active snapshot reader, listener manifest path, engine configuration environment, per-engine licensing stores, credential import, activation and upgrade/rollback still require integration with this layout. Existing private-file validations are unchanged. Actual separate-principal dual-engine deployment and licensed Windows Raft are not claimed by provisioning tests. Do not enable or start the disabled Windows registrations or use this layout for live deployments yet.

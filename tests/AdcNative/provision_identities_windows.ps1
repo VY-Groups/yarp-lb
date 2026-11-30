@@ -1,0 +1,52 @@
+#Requires -Version 5.1
+$ErrorActionPreference='Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner only' }
+$install=Join-Path $env:ProgramFiles 'GatewayCore\ADC'
+$root=Join-Path $env:ProgramData 'GatewayCoreADC'
+if ((Test-Path $install) -or (Test-Path $root)) { throw 'Existing ADC fixture' }
+$names=@('GatewayCoreYarp','GatewayCoreL4')
+foreach ($n in $names) { if (Get-Service $n -ErrorAction SilentlyContinue) { throw 'Existing service' } }
+try {
+    New-Item -ItemType Directory -Path $install | Out-Null
+    Copy-Item -Recurse -LiteralPath 'artifacts/adc-provision/gateway' -Destination $install
+    Copy-Item -Recurse -LiteralPath 'artifacts/adc-provision/l4' -Destination $install
+    & .\ops\adc\Provision-Identities.ps1
+    $g=([Security.Principal.NTAccount]::new('NT SERVICE\GatewayCoreYarp')).Translate([Security.Principal.SecurityIdentifier]).Value
+    $l=([Security.Principal.NTAccount]::new('NT SERVICE\GatewayCoreL4')).Translate([Security.Principal.SecurityIdentifier]).Value
+    if ($g -eq $l) { throw 'Identities not distinct' }
+    function Assert-Rules($path,$allowed,$readonly) {
+        $acl=Get-Acl -LiteralPath $path
+        if (-not $acl.AreAccessRulesProtected) { throw 'Inherited DACL' }
+        $rules=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object AccessControlType -eq Allow)
+        $actual=@($rules | ForEach-Object {$_.IdentityReference.Value} | Sort-Object -Unique)
+        $expected=@(@('S-1-5-18','S-1-5-32-544')+$allowed | Sort-Object -Unique)
+        if (@(Compare-Object $actual $expected).Count) { throw 'Unexpected directory principal' }
+        foreach ($rule in $rules) {
+            if ($readonly -contains $rule.IdentityReference.Value -and
+                ($rule.FileSystemRights -band [Security.AccessControl.FileSystemRights]::WriteData)) { throw 'Readonly principal can write' }
+        }
+    }
+    Assert-Rules "$root\shared" @($g,$l) @($g,$l)
+    Assert-Rules "$root\gateway\config" @($g) @($g)
+    Assert-Rules "$root\l4\config" @($l) @($l)
+    Assert-Rules "$root\gateway\secrets" @($g) @($g)
+    Assert-Rules "$root\l4\secrets" @($l) @($l)
+    Assert-Rules "$root\controller\secrets" @() @()
+    foreach ($n in $names) {
+        $s=Get-CimInstance Win32_Service -Filter "Name='$n'"
+        if ($s.StartName -ne ('NT SERVICE\'+$n) -or $s.State -ne 'Stopped' -or $s.StartMode -ne 'Disabled') { throw 'Unexpected service registration' }
+    }
+    $refused=$false
+    try { & .\ops\adc\Provision-Identities.ps1 } catch { $refused=$true }
+    if (-not $refused) { throw 'Existing installation accepted' }
+    Write-Output 'PASS: real Windows virtual service registration, protected DACL separation, existing-install refusal'
+} finally {
+    foreach ($n in $names) {
+        if (Get-Service $n -ErrorAction SilentlyContinue) {
+            & sc.exe delete $n | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Fixture service cleanup failed' }
+        }
+    }
+    if (Test-Path $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+    if (Test-Path $install) { Remove-Item -LiteralPath $install -Recurse -Force }
+}
