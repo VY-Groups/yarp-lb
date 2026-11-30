@@ -84,7 +84,9 @@ internal static class AdcShippingOperator
             key=ReadPinned(m.ClientKey,65536);
             using var pem=X509Certificate2.CreateFromPem(Encoding.UTF8.GetString(cert),Encoding.UTF8.GetString(key));
             pfx=pem.Export(X509ContentType.Pkcs12);
-            var client=X509CertificateLoader.LoadPkcs12(pfx,null,X509KeyStorageFlags.EphemeralKeySet);
+            // Windows Schannel needs an OS-backed key; avoid PersistKeySet.
+            var flags=OperatingSystem.IsWindows()?X509KeyStorageFlags.UserKeySet:X509KeyStorageFlags.EphemeralKeySet;
+            var client=X509CertificateLoader.LoadPkcs12(pfx,null,flags);
             owned.Add(client);
             return client;
         }

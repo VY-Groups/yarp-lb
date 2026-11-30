@@ -75,6 +75,18 @@ internal static class AdcDeploymentCoordinatorTests
         Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,Bundle(19001,"{ }"),signed,now),"exact gateway byte tamper rejected");
         Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed with {Sequence=2},now),"sequence tamper rejected");
         Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now+121),"expired authorization rejected");
+        var fourBefore=new AdcDeploymentBundle(before.PlanBytes(),before.GatewayBytes(),before.L4Bytes(),revision,
+            Encoding.UTF8.GetBytes("{\"port\":19000}"));
+        var fourAfter=new AdcDeploymentBundle(after.PlanBytes(),after.GatewayBytes(),after.L4Bytes(),revision,
+            Encoding.UTF8.GetBytes("{\"port\":19001}"));
+        var fourSigned=AdcDeploymentAuthorization.Sign(privatePem,id,node,fourBefore,fourAfter,1,now+120);
+        Must(AdcDeploymentAuthorization.Verify(pinned,id,node,fourBefore,fourAfter,fourSigned,now),"four-file exact signed authorization valid");
+        var tampered=new AdcDeploymentBundle(after.PlanBytes(),after.GatewayBytes(),after.L4Bytes(),revision,
+            Encoding.UTF8.GetBytes("{ \"port\":19001}"));
+        Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,fourBefore,tampered,fourSigned,now),
+            "fourth-file exact-byte tamper refused");
+        Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,fourBefore,after,fourSigned,now),
+            "fourth-file omission refused");
         var clone=after.GatewayBytes(); clone[0]=0;
         Must(AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now),"bundle bytes cannot be mutated via accessor");
         var dir=Path.Combine(Path.GetTempPath(),"adc-coordinator-"+Guid.NewGuid().ToString("N"));
