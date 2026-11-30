@@ -104,4 +104,4 @@ The original frozen physical candidate is unchanged. Main verified at `3599f6d00
 | P2-11 native L4 | #602 `7d122daf` | `3599f6d0` | Merged; cross-engine integration pending |
 | P2-12–19 | #603–610 | Not merged | Incomplete; native deployment, independent production identities, licensed authority and full acceptance pending |
 
-[Main push workflow evidence](https://github.com/VY-Groups/yarp-lb/actions?query=branch%3Amain). No Phase 3–7 completion inferred. #36 remains the sole physical/production acceptance gate. Phase 2 must pass actual Windows/Linux integrated acceptance, independent review and merged-main verification before it is marked complete.
+Exact main push workflow evidence: Actions runs `46376787507`, `46376787584`, `46376787498`, `46376787525`, `46376787682`. No Phase 3–7 completion inferred. #36 remains the sole physical/production acceptance gate. Phase 2 must pass actual Windows/Linux integrated acceptance, independent review and merged-main verification before it is marked complete.
