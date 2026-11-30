@@ -53,3 +53,6 @@ P2-08 proposed: local durable deployment intent and exact snapshot evidence stat
 
 
 P2-08 reviewer correction: Windows private-state directory, file ACL and owner enforcement with real permissive directory/journal/lock rejection tests. Reconciled to #598 merged baseline; fresh exact-head CI and independent review required.
+
+
+P2-09 proposed: target-bound signed exact-byte deployment bundle, authority-scoped coordinator, backup readback, verified commit and compensation/recovery contract. Fault injection tests use a deterministic runtime adapter; actual protected backup implementation, signed transport, Windows/Linux service adapters, runtime socket verification and integrated acceptance remain pending.
