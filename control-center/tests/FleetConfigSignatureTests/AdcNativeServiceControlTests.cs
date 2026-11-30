@@ -1,0 +1,48 @@
+internal static class AdcNativeServiceControlTests
+{
+    // Explicit disposable CI entry point: the surrounding service fixture
+    // has just created GatewayCoreL4 and asserts the actual protocol traffic.
+    internal static void RunDisposableL4()
+    {
+        if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+            throw new InvalidOperationException("Native controller smoke is hosted CI only.");
+        var engine=AdcNativeServiceControl.Engine.L4;
+        var timeout=TimeSpan.FromSeconds(30);
+        var observed=AdcNativeServiceControl.Inspect(engine,timeout);
+        if(observed.Pid<=0)throw new InvalidOperationException("Disposable service must already be running.");
+        var identity=AdcNativeServiceControl.Identify(observed.Pid);
+        var pin=new AdcNativeServiceControl.Pin(observed.DefinitionSha256,identity.ExecutablePath);
+        // Only the CI fixture may derive pins from the just-created service.
+        // Shipping deployment must use independently provisioned pins.
+        bool held=true;
+        void Authority(){if(!held)throw new InvalidOperationException("No authority.");}
+        var bad=new AdcNativeServiceControl(engine,pin with {DefinitionSha256=new string('A',64)},Authority,timeout);
+        bool rejected=false;
+        try{bad.Stop();}catch(InvalidOperationException){rejected=true;}
+        if(!rejected)throw new Exception("FAIL: mismatched definition allowed stop");
+        var native=new AdcNativeServiceControl(engine,pin,Authority,timeout);
+        if(native.RunningIdentity()!=identity)throw new Exception("FAIL: service identity changed");
+        var wrongImage=new AdcNativeServiceControl(engine,
+            pin with {ExecutablePath=Path.Combine(Path.GetDirectoryName(identity.ExecutablePath)!,"not-the-pinned-service-image")},
+            Authority,timeout);
+        rejected=false;
+        try{wrongImage.Stop();}catch(InvalidOperationException){rejected=true;}
+        if(!rejected||native.RunningIdentity()!=identity)
+            throw new Exception("FAIL: mismatched executable pin changed the running service");
+        held=false;rejected=false;
+        try{native.Stop();}catch(InvalidOperationException){rejected=true;}
+        if(!rejected)throw new Exception("FAIL: missing authority allowed stop");
+        held=true;
+        native.Stop();
+        if(!native.IsStopped())throw new Exception("FAIL: service not stopped");
+        rejected=false;
+        try{wrongImage.Start();}catch(InvalidOperationException){rejected=true;}
+        if(!rejected||!native.IsStopped())
+            throw new Exception("FAIL: mismatched executable pin started a service");
+        native.Start();
+        var next=native.RunningIdentity();
+        if(next==identity)throw new Exception("FAIL: no actual new native process");
+        Console.WriteLine("PASS: pinned native L4 service identity, refused wrong pin/no authority, real stop/start and new process");
+    }
+}
