@@ -44,6 +44,19 @@ internal static class AdcHostApprovalTests
                 {Console.WriteLine("PASS: "+label);return;}
                 throw new Exception("FAIL: "+label);
             }
+            AdcDeploymentBundle Gateway(string config)=>new(before.PlanBytes(),
+                Encoding.UTF8.GetBytes(config),before.L4Bytes(),revision);
+            const string validGateway="""{"ReverseProxy":{"Routes":{"web":{"ClusterId":"pool"}},"Clusters":{"pool":{"Destinations":{"app":{"Address":"https://app.invalid/"}}}}}}""";
+            _=AdcHostApproval.ValidateGatewaySnapshot(Gateway(validGateway),[]);
+            Console.WriteLine("PASS: native host enforces shared shipping Gateway ADC validator");
+            Reject(()=>AdcHostApproval.ValidateGatewaySnapshot(before,[]),"missing shipping ReverseProxy rejected");
+            Reject(()=>AdcHostApproval.ValidateGatewaySnapshot(Gateway(validGateway.Replace("ClusterId\":\"pool","ClusterId\":\"missing")),[]),
+                "dangling Gateway route cluster rejected");
+            Reject(()=>AdcHostApproval.ValidateGatewaySnapshot(Gateway(validGateway),["unlisted"]),
+                "independent Gateway reference mismatch rejected");
+            var routeBound=validGateway.Replace("\"ClusterId\":\"pool\"","\"ClusterId\":\"pool\",\"Metadata\":{\"ADC.VirtualServer.Id\":\"missing\"}");
+            Reject(()=>AdcHostApproval.ValidateGatewaySnapshot(Gateway(routeBound),["missing"]),
+                "missing approved virtual socket rejected");
             Reject(()=>policy.RequireOperation("node2",tx,1),"wrong node refused");
             Reject(()=>policy.RequireOperation("node1",tx,2),"wrong sequence refused");
             Reject(()=>policy.RequireBundle(Make(19002)),"unapproved configuration refused");

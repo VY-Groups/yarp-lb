@@ -62,6 +62,51 @@ internal sealed class AdcHostApproval
         if(bundle.Identity!=a.Before&&bundle.Identity!=a.After)
             throw new InvalidOperationException("Bundle is not an independently approved exact snapshot.");
     }
+    // Mandatory shared signed ADC validation, in addition to the host's
+    // shipping YARP and listener-settings validation. The approval binds the
+    // exact bytes; independently derive virtual references from those bytes.
+    internal static JsonObject ValidateGatewaySnapshot(AdcDeploymentBundle bundle,
+        IEnumerable<string> approvedReferences)
+    {
+        if(JsonNode.Parse(bundle.GatewayBytes()) is not JsonObject settings ||
+            settings["ReverseProxy"] is not JsonObject proxy ||
+            proxy["Routes"] is not JsonObject routes ||
+            proxy["Clusters"] is not JsonObject clusters)
+            throw new InvalidDataException("Gateway configuration requires ReverseProxy routes and clusters.");
+        if(FleetAdcContract.Validate(proxy,new JsonObject()) is { } error)
+            throw new InvalidDataException("Shipping signed Gateway ADC validator refused snapshot: "+error);
+        var references=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var (_,value) in routes)
+        {
+            if(value is not JsonObject route ||
+                route["ClusterId"] is not JsonValue clusterId ||
+                !clusterId.TryGetValue<string>(out var id) || id is null || !clusters.ContainsKey(id))
+                throw new InvalidDataException("Gateway route references a nonexistent cluster.");
+            if(route["Metadata"] is not JsonObject metadata) continue;
+            foreach(var (key,binding) in metadata)
+            {
+                if(!string.Equals(key,"ADC.VirtualServer.Id",StringComparison.OrdinalIgnoreCase)) continue;
+                if(key!="ADC.VirtualServer.Id" || binding is not JsonValue literal ||
+                    !literal.TryGetValue<string>(out var socket) || socket is null ||
+                    !System.Text.RegularExpressions.Regex.IsMatch(socket,@"\A[A-Za-z0-9_-]{1,64}\z"))
+                    throw new InvalidDataException("Invalid Gateway virtual service binding.");
+                references.Add(socket);
+            }
+        }
+        if(!references.SetEquals(approvedReferences))
+            throw new InvalidDataException("Gateway virtual service references differ from local approval.");
+        bundle.Plan.RequireTransitionFrom(null,references);
+        return proxy;
+    }
+    internal void RequireGatewayTransition(AdcDeploymentBundle before,AdcDeploymentBundle after)
+    {
+        var a=Read();
+        var oldProxy=ValidateGatewaySnapshot(before,a.RouteReferences);
+        var newProxy=ValidateGatewaySnapshot(after,a.RouteReferences);
+        if(FleetAdcContract.Validate(newProxy,oldProxy) is not null ||
+            FleetAdcContract.Validate(oldProxy,newProxy) is not null)
+            throw new InvalidDataException("Gateway ADC catalogs do not permit exact forward and reverse validation.");
+    }
     internal void RequireOperation(string node,string transaction,long sequence)
     {
         var a=Read();
@@ -147,6 +192,7 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
         if(JsonNode.Parse(bundle.L4Bytes()) is not JsonObject l4||
             !EngineConfigContract.Validate("l4",l4,allowPublicL4))
             throw new InvalidDataException("Shipping signed L4 config validator refused bundle.");
+        _=AdcHostApproval.ValidateGatewaySnapshot(bundle,approval.Read().RouteReferences);
         validateGateway(bundle);
         RequireAuthority();
     }
@@ -194,6 +240,7 @@ internal sealed class AdcProtectedDeployment
         if(!AdcDeploymentAuthorization.Verify(keys,transaction,node,before,after,grant,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
             throw new InvalidOperationException("Invalid signed deployment grant before fence acquisition.");
+        approval.RequireGatewayTransition(before,after);
         // Verify the signature again in the underlying coordinator. On failure,
         // complete only if its durable journal proves this exact transaction
         // reached a terminal state. Never release merely because an exception occurred.
