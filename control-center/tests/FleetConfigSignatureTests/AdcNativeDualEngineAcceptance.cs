@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Diagnostics;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
@@ -121,6 +122,82 @@ internal static class AdcNativeDualEngineAcceptance
         var tx="rollout_"+Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
         var grant=AdcDeploymentAuthorization.Sign(signing.ExportPkcs8PrivateKeyPem(),tx,node,before,after,sequence,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300);
+        var commercial=Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT");
+        if(commercial is not null)
+        {
+            if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG") is null)
+                throw new InvalidOperationException("Commercial fixture requires real pinned Linux quorum.");
+            var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            void Write(string path,object value)
+            {
+                using var stream=new FileStream(path,new FileStreamOptions{Mode=FileMode.CreateNew,
+                    Access=FileAccess.Write,Share=FileShare.None,
+                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite});
+                JsonSerializer.Serialize(stream,value,json);stream.Flush(true);
+            }
+            var approvalPath=Path.Combine(secrets,"approval-"+sequence+".json");
+            Write(approvalPath,new AdcHostApproval.Document(3,node,tx,sequence,0,revision,before.Identity,after.Identity,["vip-http"]));
+            var grantPath=Path.Combine(secrets,"grant-"+sequence+".json");
+            Write(grantPath,grant);
+            object PinFile(string path)=>new {path,sha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))};
+            object Files(string dir)=>new {manifest=Path.Combine(dir,"manifest.json"),gateway=Path.Combine(dir,"appsettings.json"),
+                l4=Path.Combine(dir,"l4.json"),listenerSettings=Path.Combine(dir,"listeners.json")};
+            object Probe(string id,string path,byte[] request,byte[] response,string? digest=null)=>
+                new {id,path,request,expected=response,certificateSha256=digest,
+                    root=digest is null?null:PinFile(Path.Combine(secrets,"ca.crt"))};
+            object[] catalog=[Probe("gateway-http","/api/identity",[],expected),
+                Probe("gateway-https","/api/identity",[],expected,Hash(traffic)),
+                Probe("vip-http","/api/identity",[],expected),Probe("tcp","",echo,echo),Probe("udp","",echo,echo)];
+            var sessionPath=Path.Combine(secrets,"shipping-session.json");
+            if(!File.Exists(sessionPath))
+            {
+                using var session=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(secrets,"session.json")));
+                Write(sessionPath,new {sessionToken=session.RootElement.GetProperty("session").GetString(),
+                    privacyToken=session.RootElement.GetProperty("privacy").GetString()});
+            }
+            var lockPath=Path.Combine(journalDir,"adc-host.lock");
+            if(!File.Exists(lockPath))
+                using(var file=new FileStream(lockPath,new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,
+                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite}))file.Flush(true);
+            var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
+            Write(policyPath,new {schema=1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
+                journalDirectory=journalDir,backupDirectory=journalDir,active=Files(config),candidate=Files(candidate),grantFile=grantPath,
+                gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
+                management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
+                    clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
+                    serverSha256=Hash(admin),sessionFile=sessionPath},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false});
+            int Operator(string command)
+            {
+                var info=new ProcessStartInfo("dotnet"){UseShellExecute=false};
+                foreach(var arg in new[]{Path.Combine(commercial,"gateway","GatewayCoreYarp.dll"),"--adc-deploy",
+                    command,policyPath,Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)))})info.ArgumentList.Add(arg);
+                info.Environment["YARP_CONTROL_PLANE_DIR"]=state;
+                info.Environment["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!;
+                using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
+                if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
+                return child.ExitCode;
+            }
+            var exit=Operator("deploy");
+            Must(exit==(operation=="rollback"?78:0),"licensed shipping operator reported correct deployment result");
+            var terminal=new AdcDeploymentJournal(journalDir).Read();
+            var target=operation=="rollback"?before:after;
+            Must(terminal?.Transaction==tx&&terminal.Sequence==sequence&&terminal.Phase==(operation=="rollback"?Phase.RolledBack:Phase.Committed)&&
+                terminal.Evidence is {GatewayReady:true,L4Ready:true}&&terminal.Evidence.Snapshot==target.Identity,
+                "licensed actual native deployment terminal evidence");
+            var receiptPath=Path.Combine(journalDir,"adc-fence-"+tx+".json");
+            using var receipt=JsonDocument.Parse(File.ReadAllBytes(receiptPath));
+            var epoch=receipt.RootElement.GetProperty("epoch").GetInt64();
+            Must(epoch>0&&receipt.RootElement.GetProperty("released").GetBoolean()&&
+                receipt.RootElement.GetProperty("outcome").GetString()==(operation=="rollback"?"rolled-back":"activated"),
+                "real distributed fence released only after exact native terminal evidence");
+            Must(Read(config).Identity==target.Identity&&Identity(Engine.Gateway)!=oldGateway&&Identity(Engine.L4)!=oldL4,
+                "licensed services restarted and all four active files verified");
+            var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
+            Must(Operator("recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
+                "shipping terminal recovery is idempotent without service mutation");
+            Console.WriteLine("ADC_NATIVE_DUAL_"+operation.ToUpperInvariant()+"_PASS");
+            return;
+        }
         var runtime=new AdcNativeDeployment(journalDir,journalDir,Path.Combine(config,"manifest.json"),
             Path.Combine(config,"appsettings.json"),Path.Combine(config,"l4.json"),Path.Combine(config,"listeners.json"),
             node,keys,policy,gatewayPin,l4Pin,timeout);

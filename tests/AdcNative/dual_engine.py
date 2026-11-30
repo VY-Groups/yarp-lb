@@ -31,13 +31,15 @@ dotnet=shutil.which("dotnet")
 openssl=shutil.which("openssl") or (r"C:\Program Files\Git\usr\bin\openssl.exe" if windows else None)
 if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
 controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
-gateway=repo/"artifacts/adc-native/gateway"
-l4=repo/"artifacts/adc-native/l4"
+commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
+if commercial and windows:raise RuntimeError("licensed quorum fixture is Linux-only")
+gateway=pathlib.Path(commercial)/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
+l4=pathlib.Path(commercial)/"l4" if commercial else repo/"artifacts/adc-native/l4"
 for binary in (controller,gateway/("GatewayCoreYarp.exe" if windows else "GatewayCoreYarp.dll"),l4/("L4Proxy.exe" if windows else "L4Proxy.dll")):
     if not binary.is_file():raise RuntimeError("Required shipping build artifact missing: "+str(binary))
 names=["GatewayCoreYarp","GatewayCoreL4"] if windows else ["gatewaycore-yarp.service","gatewaycore-l4.service"]
-def run(args,check=True,timeout=60):
-    r=subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=timeout)
+def run(args,check=True,timeout=60,env=None):
+    r=subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=timeout,env=env)
     if check and r.returncode:
         raise RuntimeError(f"{args[0]} failed ({r.returncode}): {r.stdout[-4000:]} {r.stderr[-4000:]}")
     return r
@@ -166,6 +168,35 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         gw_env={**common,"ASPNETCORE_ENVIRONMENT":"Production","YARP_CONTROL_PLANE_DIR":str(state),
                 "YARP_RUNTIME_CONFIG_PATH":str(cfg/"appsettings.json"),"YARP_LISTENERS_CONFIG_FILE":str(cfg/"listeners.json")}
         if not windows:gw_env.update({"YARP_LINUX_DP_CERT_PFX_PATH":str(sec/"dp.pfx"),"YARP_LINUX_DP_CERT_PASSWORD_FILE":str(sec/"dp.password")})
+        l4_env=dict(common)
+        if commercial:
+            # Copy only the pinned client inventory and credentials into
+            # the root-owned fixture directory; keep runner-owned originals
+            # and private production credential validation unchanged.
+            q=json.loads(pathlib.Path(os.environ["GC_ADC_QUORUM_CONFIG"]).read_text())
+            for field in ("caFile","certFile","keyFile"):
+                dest=sec/("quorum-"+field+".pem")
+                shutil.copyfile(q[field],dest);dest.chmod(0o600);q[field]=str(dest)
+            quorum=sec/"quorum.json";write(quorum,q)
+            os.environ["GC_ADC_QUORUM_CONFIG"]=str(quorum)
+            gw_env["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=str(quorum)
+            commercial_root=pathlib.Path(commercial)
+            agent=commercial_root/"agent/GatewayCoreGatewayAgent.dll"
+            fixture=commercial_root/"fixture/OfflineLicensing.dll"
+            keys=commercial_root/"keys"
+            # Existing offline license implementation, real installation
+            # identity and signed site-bound allocation. No gate bypass.
+            def license_engine(binary,store,name,kind,feature):
+                env=dict(os.environ,GATEWAYCORE_ENGINE_LICENSE_DIR=str(store))
+                request=sec/(name+".gcr");envelope=sec/(name+".lic")
+                run([dotnet,binary,"--license-init"],env=env)
+                run([dotnet,binary,"--license-request",request],env=env)
+                run([dotnet,fixture,kind,keys,request,envelope,feature])
+                run([dotnet,binary,"--license-import",envelope],env=env)
+            license_engine(agent,state/"commercial-license","gateway","--ci-adc-fleet-license","dc")
+            l4_store=state/"l4-license"
+            license_engine(l4/"L4Proxy.dll",l4_store,"l4","--ci-engine-license","l4")
+            l4_env["GATEWAYCORE_ENGINE_LICENSE_DIR"]=str(l4_store)
         def install(name,app,exe,env,args=()):
             if windows:
                 import winreg
@@ -192,7 +223,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run(["systemd-analyze","verify",str(path)])
                 run(["systemctl","daemon-reload"])
         install(names[0],gateway,"GatewayCoreYarp",gw_env)
-        install(names[1],l4,"L4Proxy",common,[cfg/"l4.json"])
+        install(names[1],l4,"L4Proxy",l4_env,[cfg/"l4.json"])
         for name in reversed(names):
             r=native("start",name)
             if r.returncode:
@@ -248,6 +279,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             if (cfg/f.name).read_bytes()!=f.read_bytes():raise RuntimeError("commit bytes differ: "+f.name)
         wait(readiness,"authenticated readiness after commit")
         print("PASS: actual SCM/systemd dual-engine signed transaction, automatic rollback and positive HTTP/3",flush=True)
+        if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
         for name in created:
             native("stop",name)

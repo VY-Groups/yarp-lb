@@ -73,6 +73,14 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             p.write_text(json.dumps(doc));p.chmod(0o600)
             return p
         writer=config("writer");reader=config("reader")
+        if os.environ.get("GC_ADC_NATIVE_ONLY")=="true":
+            # New dedicated hosted job: reuse exactly the real three-member
+            # pinned mTLS cluster, but dispatch actual licensed services and
+            # shipping operator rather than synthetic terminal evidence.
+            env=dict(os.environ,GC_ADC_QUORUM_CONFIG=str(writer))
+            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG",
+                sys.executable,str(ROOT/"tests/AdcNative/dual_engine.py")],env=env,check=True,timeout=1100)
+            sys.exit(0)
         # Separate VIP owner namespace, exact canonical address and independent client cert.
         vip_scope=hashlib.sha256(b"gatewaycore-adc-vip-v1\nci\n192.0.2.10").hexdigest().upper()
         vip_key=base64.b64encode(("/gatewaycore/adc-vip/v1/"+vip_scope).encode()).decode()

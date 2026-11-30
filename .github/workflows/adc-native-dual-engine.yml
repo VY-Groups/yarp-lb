@@ -83,3 +83,80 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH python3 tests/AdcNative/dual_engine.py
+
+  licensed-native-raft-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Microsoft MsQuic for mandatory Linux HTTP/3 acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Disposable GitHub runner images may advertise unreachable regional
+          # HTTP mirrors ahead of a working official Ubuntu HTTPS archive.
+          # Prefer the already-configured official archive, retaining Ubuntu
+          # signature checks and the mandatory HTTP/3 integration assertions.
+          # Never edit production host repositories or accept unsigned APT data.
+          if [[ -f /etc/apt/apt-mirrors.txt ]] &&
+             grep -Eq '^https://archive[.]ubuntu[.]com/ubuntu/?' /etc/apt/apt-mirrors.txt; then
+            # Azure and AWS regional HTTP mirrors can be unreachable while
+            # the official HTTPS fallback is healthy. Remove ONLY the
+            # regional/default Ubuntu HTTP archive entries from this runner.
+            sudo sed -i -E '/^http:\/\/([[:alnum:].-]+\.)?archive\.ubuntu\.com\/ubuntu\/?/d' \
+              /etc/apt/apt-mirrors.txt
+          fi
+          # Fail loudly on an unresponsive package mirror rather than
+          # silently consuming the entire 25-minute application-test job.
+          # HTTP/3 acceptance below remains mandatory; no skip or fallback.
+          if ! apt-cache show libmsquic >/dev/null 2>&1; then
+            curl --fail --silent --show-error --location --retry 2 \
+              --connect-timeout 10 --max-time 60 \
+              https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb \
+              --output "$RUNNER_TEMP/packages-microsoft-prod.deb"
+            timeout 60s sudo dpkg -i "$RUNNER_TEMP/packages-microsoft-prod.deb"
+          fi
+          timeout 120s sudo apt-get update \
+            -o Acquire::Retries=1 \
+            -o Acquire::http::Timeout=20 \
+            -o Acquire::https::Timeout=20 \
+            -o DPkg::Lock::Timeout=30
+          timeout 120s sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes libmsquic \
+            -o Acquire::Retries=1 \
+            -o Acquire::http::Timeout=20 \
+            -o Acquire::https::Timeout=20 \
+            -o DPkg::Lock::Timeout=30
+      - name: Build licensed shipping engines with disposable authority
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/adc-licensed-native"
+          mkdir -p "$root"
+          dotnet build tests/OfflineLicensing/OfflineLicensing.csproj -c Release -o "$root/fixture"
+          dotnet "$root/fixture/OfflineLicensing.dll" --ci-engine-key "$root/keys"
+          dotnet build control-center/GatewayAgent/GatewayCoreGatewayAgent.csproj -c Release -o "$root/agent" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
+          dotnet build control-center/GatewayCoreYarp.csproj -c Release -o "$root/gateway" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
+          dotnet build engines/L4/L4Proxy.csproj -c Release -o "$root/l4" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
+          dotnet build control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj -c Release
+          dotnet build tests/FleetQuorumAcceptance/FleetQuorumAcceptance.csproj -c Release
+          image="quay.io/coreos/etcd@sha256:a9c7cc12156f4b26ca41f0b57ba5b76c45037ff6c1e47ea3d68cb7908d48a965"
+          docker pull "$image"
+          echo "ETCD_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Actual licensed native deployment and rollback under three-member Raft
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GC_ADC_NATIVE_ONLY=true
+          export GC_ADC_COMMERCIAL_ROOT="$RUNNER_TEMP/adc-licensed-native"
+          export GC_FLEET_QUORUM_DLL="$GITHUB_WORKSPACE/tests/FleetQuorumAcceptance/bin/Release/net10.0/FleetQuorumAcceptance.dll"
+          python3 tests/WafEtcd/commercial_fleet_quorum.py
+      - name: Remove disposable licensing material
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/adc-licensed-native"
