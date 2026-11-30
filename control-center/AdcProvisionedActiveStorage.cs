@@ -100,6 +100,12 @@ internal sealed class AdcProvisionedActiveStorage
                 throw new InvalidDataException("Linked ADC configuration path.");
         }
         var parent=Path.GetDirectoryName(path)!;
+        var root=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"GatewayCoreADC");
+        var allReaders=readers.Values.SelectMany(x=>x).Distinct(StringComparer.Ordinal).ToArray();
+        CheckAcl(new DirectoryInfo(root).GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner),allReaders,true,true);
+        var role=Path.GetDirectoryName(parent)!;
+        if(!comparer.Equals(root,role))
+            CheckAcl(new DirectoryInfo(role).GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner),allowed,true,true);
         CheckAcl(new DirectoryInfo(parent).GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner),allowed,true,true);
         var stream=PrivateKeyFileSecurity.OpenPrivateFileRead(path,"ADC active configuration",requireSingleLink:true);
         try

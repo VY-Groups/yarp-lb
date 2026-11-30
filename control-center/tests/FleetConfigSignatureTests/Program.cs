@@ -37,6 +37,11 @@ AdcSocketOwnershipTests.Run();
 AdcManagementReadinessTests.Run();
 AdcLoadedConfigurationTests.Run();
 AdcHostApprovalTests.Run();
+if(args.Length==1&&args[0]=="--disposable-provisioned-active-storage")
+{
+    AdcProvisionedActiveStorageTests.Run();
+    return;
+}
 AdcHostPathLayoutTests.Run();
 AdcNativeServiceControlTests.PrincipalContract();
 AdcFenceLifecycleTests.Run();

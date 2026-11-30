@@ -1,0 +1,54 @@
+using System.Security.AccessControl;
+using System.Security.Principal;
+
+internal static class AdcProvisionedActiveStorageTests
+{
+    internal static void Run()
+    {
+        if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+            throw new InvalidOperationException("Disposable hosted provisioning test only.");
+        var windows=OperatingSystem.IsWindows();
+        var root=windows?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"GatewayCoreADC"):
+            "/var/lib/gatewaycore-adc";
+        var gw=windows?"gateway":"gateway-gateway";var l4=windows?"l4":"gateway-l4";
+        string Id(string account)=>windows?new NTAccount("NT SERVICE",account).Translate(typeof(SecurityIdentifier)).Value:
+            AdcNativeServiceControl.Run("/usr/bin/id",["-u","--",account],TimeSpan.FromSeconds(5)).Trim();
+        var manifest=Path.Combine(root,"shared","manifest.json");
+        var gateway=Path.Combine(root,gw,"config","appsettings.json");
+        var l=Path.Combine(root,l4,"config","l4.json");
+        var settings=Path.Combine(root,gw,"config","listeners.json");
+        var gId=Id(windows?"GatewayCoreYarp":gw);var lId=Id(windows?"GatewayCoreL4":l4);
+        foreach(var path in new[]{manifest,gateway,l,settings})
+            if(!File.Exists(path))throw new Exception("Fixture must provision four files first.");
+        AdcProvisionedActiveStorage Open()=>new(manifest,gateway,l,settings,gId,lId);
+        static void Reject(Action action)
+        {
+            try{action();}catch(InvalidDataException){return;}
+            throw new Exception("FAIL: unsafe provisioned active storage accepted.");
+        }
+        var storage=Open();
+        foreach(var path in new[]{manifest,gateway,l,settings})
+            if(!storage.Read(path,4096).AsSpan().SequenceEqual(File.ReadAllBytes(path)))
+                throw new Exception("FAIL: provisioned storage read differs.");
+        Reject(()=>storage.Read(Path.Combine(root,"controller","secrets","grant"),4096));
+        Reject(()=>storage.Read(manifest,1));
+        if(windows)
+        {
+            var info=new FileInfo(gateway);
+            var acl=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
+            var modified=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
+            modified.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(lId),FileSystemRights.ReadAndExecute,AccessControlType.Allow));
+            info.SetAccessControl(modified);
+            try{Reject(()=>Open());}finally{info.SetAccessControl(acl);}
+        }
+        else
+        {
+            var mode=File.GetUnixFileMode(gateway);
+            File.SetUnixFileMode(gateway,mode|UnixFileMode.GroupWrite);
+            try{Reject(()=>Open());}finally{File.SetUnixFileMode(gateway,mode);}
+        }
+        _=Open();
+        Console.WriteLine("PASS: actual provisioned active configuration reads and cross-role/writable file refusal");
+    }
+}

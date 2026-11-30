@@ -29,4 +29,12 @@ for account in "$gw" "$l4"; do
     runuser -u "$account" -- test ! -r "$root/controller/secrets/grant"
 done
 if bash ops/adc/provision-identities.sh; then echo 'Existing install accepted' >&2; exit 1; fi
+# Populate only the remaining disposable files required by the shipping reader.
+for name in appsettings.json listeners.json; do
+    cp "$root/$gw/config/config.json" "$root/$gw/config/$name"
+    chown root:"$gw" "$root/$gw/config/$name"; chmod 0640 "$root/$gw/config/$name"
+done
+cp "$root/$l4/config/config.json" "$root/$l4/config/l4.json"
+chown root:"$l4" "$root/$l4/config/l4.json"; chmod 0640 "$root/$l4/config/l4.json"
+dotnet control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll --disposable-provisioned-active-storage
 echo 'PASS: actual Linux identities, shared readonly configuration, credential separation and existing-install refusal'

@@ -359,6 +359,7 @@ public static class PrivateKeyFileSecurity
                 // No sticky shared writable directory is accepted here.
                 if(d.OwnerUid!=0||(d.Mode&0x12)!=0)
                     throw new InvalidDataException("Untrusted ADC configuration ancestor.");
+                RequireNoLinuxExtendedAcl(directory,"system.posix_acl_access");
                 if(i==components.Length-2)
                 {
                     const uint mask=LinuxStatxMode|LinuxStatxUid|LinuxStatxGid;
@@ -373,10 +374,23 @@ public static class PrivateKeyFileSecurity
             if(StatxUnix(file.DangerousGetHandle().ToInt32(),"",LinuxAtEmptyPath,required,out m)!=0||
                 (m.Mask&required)!=required||m.OwnerUid!=0||m.GroupGid!=group||(m.Mode&0xFFF)!=0x1A0||m.LinkCount!=1)
                 throw new InvalidDataException("ADC active configuration must be root:approved-group mode 0640.");
+            RequireNoLinuxExtendedAcl(file,"system.posix_acl_access");
             var stream=new FileStream(file,FileAccess.Read);file=null;return stream;
         }
         finally{file?.Dispose();directory?.Dispose();}
     }
+
+    private static void RequireNoLinuxExtendedAcl(SafeFileHandle handle,string name)
+    {
+        // ENODATA means no extended access ACL. Any other outcome, including
+        // an unsupported filesystem, is unverified and fails closed.
+        var length=GetFileXattr(handle.DangerousGetHandle().ToInt32(),name,IntPtr.Zero,UIntPtr.Zero);
+        if(length.ToInt64()!=-1||Marshal.GetLastPInvokeError()!=61)
+            throw new InvalidDataException("ADC controller configuration must use only the commissioned Unix mode ACL.");
+    }
+
+    [DllImport("libc",EntryPoint="fgetxattr",SetLastError=true,CharSet=CharSet.Ansi)]
+    private static extern IntPtr GetFileXattr(int fd,string name,IntPtr value,UIntPtr size);
 
     private static SafeFileHandle OpenLinuxNoFollow(string path, string purpose)
     {
