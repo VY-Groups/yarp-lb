@@ -28,7 +28,7 @@ internal sealed class AdcProtocolReadiness
             if(probe is null || !System.Text.RegularExpressions.Regex.IsMatch(probe.Id,@"\A[A-Za-z0-9_-]{1,64}\z") ||
                 probe.Request is null || probe.Request.Length>512 ||
                 probe.Expected is not {Length:>=1 and <=4096} ||
-                (probe.CertificateSha256 is not null && !FleetRolloutJournal.IsDigest(probe.CertificateSha256)) ||
+                (probe.CertificateSha256 is not null && !System.Text.RegularExpressions.Regex.IsMatch(probe.CertificateSha256,@"\A[A-F0-9]{64}\z")) ||
                 !probes.TryAdd(probe.Id,probe with {Request=(byte[])probe.Request.Clone(),Expected=(byte[])probe.Expected.Clone()}))
                 throw new InvalidDataException("Invalid or duplicate readiness probe.");
         }

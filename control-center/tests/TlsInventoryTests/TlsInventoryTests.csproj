@@ -11,6 +11,8 @@
     <Compile Include="../../AcmeDns01NsupdateWriter.cs" Link="AcmeDns01NsupdateWriter.cs" />
     <Compile Include="../../AcmeDns01PublisherSettings.cs" Link="AcmeDns01PublisherSettings.cs" />
     <Compile Include="../../TrafficHttpProtocols.cs" Link="TrafficHttpProtocols.cs" />
+    <Compile Include="../../AdcListenerPlan.cs" Link="AdcListenerPlan.cs" />
+    <Compile Include="../../AdcProtocolReadiness.cs" Link="AdcProtocolReadiness.cs" />
     <Compile Include="../../TrafficCertificateRotation.cs" Link="TrafficCertificateRotation.cs" />
     <Compile Include="../../AcmeRenewal.cs" Link="AcmeRenewal.cs" />
     <Compile Include="../../../engines/GslbHealthContracts/PrivateKeyFileSecurity.cs" Link="PrivateKeyFileSecurity.cs" />

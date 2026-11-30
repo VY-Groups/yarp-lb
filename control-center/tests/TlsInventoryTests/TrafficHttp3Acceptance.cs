@@ -180,7 +180,11 @@ internal static class TrafficHttp3Acceptance
         var builder = WebApplication.CreateBuilder();
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         var port = GetAvailableDualTransportPort();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, port, listen =>
+        int httpPort; do { httpPort=GetAvailableDualTransportPort(); } while(httpPort==port);
+        builder.WebHost.ConfigureKestrel(options =>
+        {
+            options.Listen(IPAddress.Loopback,httpPort,listen=>listen.Protocols=Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1);
+            options.Listen(IPAddress.Loopback, port, listen =>
         {
             listen.Protocols = TrafficHttpProtocols.Parse("3");
             listen.UseHttps(new HttpsConnectionAdapterOptions
@@ -189,7 +193,8 @@ internal static class TrafficHttp3Acceptance
                 SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 HandshakeTimeout = TimeSpan.FromSeconds(10)
             });
-        }));
+        });
+        });
         await using var app = builder.Build();
         app.MapGet("/protocol", (HttpContext context) => Results.Text(context.Request.Protocol));
         await app.StartAsync();
@@ -225,6 +230,26 @@ internal static class TrafficHttp3Acceptance
         await AssertProtocolAsync(HttpVersion.Version11, "HTTP/1.1");
         await AssertProtocolAsync(HttpVersion.Version20, "HTTP/2");
         await AssertProtocolAsync(HttpVersion.Version30, "HTTP/3");
+        // Exercise the shipping ADC readiness checker, not merely the
+        // existing permissive test client. Trust only the fixture certificate,
+        // require normal name/chain verification plus the exact leaf pin.
+        var plan=AdcListenerPlan.Create(new(1,[
+            new("gateway-http","127.0.0.1",httpPort,"HTTP"),
+            new("gateway-https","127.0.0.1",port,"HTTPS3"),
+            new("gateway-admin","127.0.0.2",19443,"ADMIN"),
+            new("gateway-metrics","127.0.0.2",19444,"METRICS")]));
+        byte[] Body(string text)=>System.Text.Encoding.UTF8.GetBytes(text);
+        var rows=new AdcProtocolReadiness.Probe[]{
+            new("gateway-http","/protocol",[],Body("HTTP/1.1")),
+            new("gateway-https","/protocol",[],Body("HTTP/3"),
+                Convert.ToHexString(SHA256.HashData(testCertificate.Certificate.RawData)),testCertificate.Certificate)};
+        using var adcDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var actual=await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(5),Console.WriteLine).VerifyAsync(plan,adcDeadline.Token);
+        Check(actual.GatewayReady,"actual ADC HTTP/3 probe passes with pinned TLS and exact protocol");
+        rows[1]=rows[1] with{CertificateSha256=new string('A',64)};
+        var wrong=await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(5),Console.WriteLine).VerifyAsync(plan,adcDeadline.Token);
+        Check(!wrong.GatewayReady,"actual ADC HTTP/3 probe rejects wrong pin");
+        Console.WriteLine("ADC_HTTP3_READINESS_ACCEPTANCE_PASS");
         Console.WriteLine("PASS: real TLS listener accepted HTTP/1.1, HTTP/2 and QUIC HTTP/3");
     }
 

@@ -85,6 +85,7 @@ jobs:
           dotnet build control-center/GatewayCoreYarp.csproj -c Release -o "$root/gateway" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
           dotnet build control-center/tests/EngineConfigSecurityTests/EngineConfigSecurityTests.csproj -c Release
           dotnet build tests/FleetQuorumAcceptance/FleetQuorumAcceptance.csproj -c Release
+          dotnet build control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj -c Release
           # etcd v3.6.16 digest verified in prior successful real-quorum CI.
           selected="quay.io/coreos/etcd@sha256:a9c7cc12156f4b26ca41f0b57ba5b76c45037ff6c1e47ea3d68cb7908d48a965"
           docker pull "$selected"
@@ -96,6 +97,7 @@ jobs:
           export GATEWAY_COMMERCIAL_RECOVERY_ROOT="$RUNNER_TEMP/commercial-fleet-transaction"
           export GATEWAY_FLEET_RECOVERY_TEST_DLL="$GITHUB_WORKSPACE/control-center/tests/EngineConfigSecurityTests/bin/Release/net10.0/EngineConfigSecurityTests.dll"
           export GC_FLEET_QUORUM_DLL="$GITHUB_WORKSPACE/tests/FleetQuorumAcceptance/bin/Release/net10.0/FleetQuorumAcceptance.dll"
+          export GC_ADC_FENCE_DLL="$GITHUB_WORKSPACE/control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
           python3 tests/WafEtcd/commercial_fleet_quorum.py
       - name: Remove disposable signing material
         if: always()

@@ -80,3 +80,6 @@ P2-17 proposed: concrete protected host approval, exact transaction and snapshot
 
 
 P2-18 proposed: durable acquisition intent and actual existing FleetQuorum acquire/assert/recover/release adapter; approval schema 2 minimum epoch, signature before acquisition, exact terminal journal required for immutable completion, lost response and unresolved-state tests. No live Raft fault or real dual-engine acceptance claim. Single-node transaction scope only; shipping registration remains pending.
+
+
+P2-19 proposed: real existing pinned-mTLS Raft acceptance exercises actual ADC lifecycle under majority/minority partition, restart and completion; real QUIC Kestrel acceptance invokes actual ADC readiness checker and TLS pin rejection. Terminal evidence in quorum fixture synthetic; no integrated service rollback claim. Shipping gateway listener settings fourth-file transaction gap identified. CI and review pending.
