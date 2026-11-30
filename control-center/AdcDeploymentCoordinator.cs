@@ -105,10 +105,13 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
     internal State Deploy(string transaction, AdcDeploymentBundle before, AdcDeploymentBundle after,
         IEnumerable<string> approvedRouteReferences, FleetConfigSignature.SignedV2 envelope)
     {
-        using var authority = runtime.AcquireAuthority();
         if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
             throw new InvalidOperationException("Invalid, expired or wrong-target deployment signature.");
+        using var authority = runtime.AcquireAuthority();
+        if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+            throw new InvalidOperationException("Deployment authorization expired during authority acquisition.");
         runtime.Validate(before);
         runtime.Validate(after);
         if (!Ready(runtime.Observe(),before.Identity))
@@ -168,8 +171,16 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
         if (state.Phase != Phase.RollingBack) state = Move(state,Phase.RollingBack);
         Observation? actual = null;
         try { actual = runtime.Observe(); }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException)
-        { /* Partial application can leave unreadable or incompatible files. */ }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or
+            InvalidOperationException or System.ComponentModel.Win32Exception or
+            System.Net.Sockets.SocketException or OperationCanceledException)
+        {
+            // A failed process/socket/readiness inspection is not evidence of
+            // successful restoration. Revalidate the pinned backup and the
+            // live authority before any compensation. The native runtime
+            // independently asserts authority at validation and every mutation;
+            // quorum loss therefore leaves RollingBack unresolved.
+        }
         if (actual is not null && Ready(actual,state.Before)) return Move(state,Phase.RolledBack,actual);
         var backup = backups.Load(transaction,sequence,state.Before);
         runtime.Validate(backup);
