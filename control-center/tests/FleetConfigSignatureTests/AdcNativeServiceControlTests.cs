@@ -23,6 +23,13 @@ internal static class AdcNativeServiceControlTests
         if(!rejected)throw new Exception("FAIL: mismatched definition allowed stop");
         var native=new AdcNativeServiceControl(engine,pin,Authority,timeout);
         if(native.RunningIdentity()!=identity)throw new Exception("FAIL: service identity changed");
+        var wrongImage=new AdcNativeServiceControl(engine,
+            pin with {ExecutablePath=Path.Combine(Path.GetDirectoryName(identity.ExecutablePath)!,"not-the-pinned-service-image")},
+            Authority,timeout);
+        rejected=false;
+        try{wrongImage.Stop();}catch(InvalidOperationException){rejected=true;}
+        if(!rejected||native.RunningIdentity()!=identity)
+            throw new Exception("FAIL: mismatched executable pin changed the running service");
         var plan=AdcListenerPlan.Create(System.Text.Json.JsonSerializer.Deserialize<AdcListenerPlan.Document>(
             File.ReadAllBytes(manifestPath),new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web))!);
         var rows=plan.Entries.Where(AdcListenerPlan.IsL4).ToArray();
@@ -33,6 +40,10 @@ internal static class AdcNativeServiceControlTests
         held=true;
         native.Stop();
         if(!native.IsStopped())throw new Exception("FAIL: service not stopped");
+        rejected=false;
+        try{wrongImage.Start();}catch(InvalidOperationException){rejected=true;}
+        if(!rejected||!native.IsStopped())
+            throw new Exception("FAIL: mismatched executable pin started a service");
         native.Start();
         var next=native.RunningIdentity();
         if(next==identity)throw new Exception("FAIL: no actual new native process");
