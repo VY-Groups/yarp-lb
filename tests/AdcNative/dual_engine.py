@@ -131,15 +131,15 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             while True:
                 port=reserve(kind,ip)
                 if port not in ports:ports.append(port);return port
-        http,https,admin,metrics=unique(),unique(),unique(ip="::1"),unique(ip="::1")
+        http_port,https_port,admin,metrics=unique(),unique(),unique(ip="::1"),unique(ip="::1")
         tcp,udp,vip=unique(),unique(socket.SOCK_DGRAM),unique()
         def files(directory,t,v,marker):
             manifest=[{"id":i,"ip":ip,"port":port,"protocol":proto} for i,ip,port,proto in [
-                ("gateway-http","127.0.0.1",http,"HTTP"),("gateway-https","127.0.0.1",https,"HTTPS3"),
+                ("gateway-http","127.0.0.1",http_port,"HTTP"),("gateway-https","127.0.0.1",https_port,"HTTPS3"),
                 ("gateway-admin","::1",admin,"ADMIN"),("gateway-metrics","::1",metrics,"METRICS"),
                 ("vip-http","127.0.0.1",v,"HTTP"),("tcp","127.0.0.1",t,"TCP"),("udp","127.0.0.1",udp,"UDP")]]
             write(directory/"manifest.json",{"version":1,"listeners":manifest})
-            settings={"trafficIp":"127.0.0.1","trafficHttpPort":http,"trafficHttpsPort":https,
+            settings={"trafficIp":"127.0.0.1","trafficHttpPort":http_port,"trafficHttpsPort":https_port,
                       "managementIp":"::1","adminPort":admin,"metricsPort":metrics,
                       "trafficPfxPath":str(sec/"traffic.pfx"),"trafficPfxPasswordFile":str(sec/"traffic.password"),
                       "managementPfxPath":str(sec/"management.pfx"),"managementPfxPasswordFile":str(sec/"management.password"),
@@ -188,7 +188,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         for name in reversed(names):
             r=native("start",name)
             if r.returncode:raise RuntimeError(r.stdout+r.stderr)
-        base=f"http://127.0.0.1:{http}"
+        base=f"http://127.0.0.1:{http_port}"
         context=ssl.create_default_context(cafile=str(sec/"ca.crt"))
         context.load_cert_chain(str(sec/"client.crt"),str(sec/"client.key"))
         jar=http.cookiejar.CookieJar()

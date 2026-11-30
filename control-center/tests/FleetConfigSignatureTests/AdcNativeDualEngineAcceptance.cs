@@ -95,9 +95,9 @@ internal static class AdcNativeDualEngineAcceptance
             new(AdcNativeServiceControl.Inspect(engine,timeout).DefinitionSha256,identity.ExecutablePath);
         var oldGateway=Identity(Engine.Gateway);var oldL4=Identity(Engine.L4);
         var gatewayPin=Pin(Engine.Gateway,oldGateway);var l4Pin=Pin(Engine.L4,oldL4);
-        using var root=X509Certificate2.CreateFromPemFile(Path.Combine(secrets,"ca.crt"));
-        using var traffic=X509Certificate2.CreateFromPemFile(Path.Combine(secrets,"traffic.crt"));
-        using var admin=X509Certificate2.CreateFromPemFile(Path.Combine(secrets,"management.crt"));
+        using var root=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"ca.crt"));
+        using var traffic=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"traffic.crt"));
+        using var admin=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"management.crt"));
         using var client=X509CertificateLoader.LoadPkcs12FromFile(Path.Combine(secrets,"client.pfx"),
             File.ReadAllText(Path.Combine(secrets,"client.password")).Trim(),
             OperatingSystem.IsWindows()?X509KeyStorageFlags.UserKeySet:X509KeyStorageFlags.EphemeralKeySet);
@@ -118,7 +118,7 @@ internal static class AdcNativeDualEngineAcceptance
         using var signing=ECDsa.Create(ECCurve.NamedCurves.nistP256);
         var pub=signing.ExportSubjectPublicKeyInfoPem();
         var keys=new Dictionary<string,string>{{FleetConfigSignature.KeyIdFromPublicKey(pub),pub}};
-        var tx="rollout_"+Guid.NewGuid().ToString("N");
+        var tx="rollout_"+Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
         var grant=AdcDeploymentAuthorization.Sign(signing.ExportPkcs8PrivateKeyPem(),tx,node,before,after,sequence,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300);
         var runtime=new AdcNativeDeployment(journalDir,journalDir,Path.Combine(config,"manifest.json"),
