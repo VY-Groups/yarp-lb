@@ -1,7 +1,8 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Sockets;
-using System.Text.Json;
+using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using Identity=AdcNativeServiceControl.ProcessIdentity;
 
 /// <summary>Check required explicit listener bindings against the operating
@@ -37,16 +38,88 @@ internal static class AdcSocketOwnership
         return observed.Equals(expected)||observed.Equals(IPAddress.IPv6Any)||
             (expected.AddressFamily==AddressFamily.InterNetwork && observed.Equals(IPAddress.Any));
     }
+    // IP Helper owner-PID tables are kernel-backed snapshots. Query both
+    // address families and all owners, not only the expected process: a
+    // foreign or wildcard overlapping socket must still cause refusal.
+    private const uint InsufficientBuffer=122;
+    private const int MaxTableBytes=16*1024*1024;
+    [DllImport("iphlpapi.dll",ExactSpelling=true)]
+    private static extern uint GetExtendedTcpTable(IntPtr table,ref uint size,
+        [MarshalAs(UnmanagedType.Bool)]bool order,uint family,int tableClass,uint reserved);
+    [DllImport("iphlpapi.dll",ExactSpelling=true)]
+    private static extern uint GetExtendedUdpTable(IntPtr table,ref uint size,
+        [MarshalAs(UnmanagedType.Bool)]bool order,uint family,int tableClass,uint reserved);
+
     private static Binding[] Windows(int pid)
     {
-        const string command="$ErrorActionPreference='Stop'; "+
-            "$t=@(Get-NetTCPConnection -State Listen | ForEach-Object { [pscustomobject]@{ip=$_.LocalAddress;port=$_.LocalPort;pid=$_.OwningProcess;udp=$false} }); "+
-            "$u=@(Get-NetUDPEndpoint | ForEach-Object { [pscustomobject]@{ip=$_.LocalAddress;port=$_.LocalPort;pid=$_.OwningProcess;udp=$true} }); "+
-            "ConvertTo-Json -InputObject @($t+$u) -Compress";
-        using var json=JsonDocument.Parse(AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
-            ["-NoLogo","-NoProfile","-NonInteractive","-Command",command],TimeSpan.FromSeconds(10)));
-        return json.RootElement.EnumerateArray().Select(x=>new Binding(IPAddress.Parse(x.GetProperty("ip").GetString()!),
-            x.GetProperty("port").GetInt32(),x.GetProperty("udp").GetBoolean(),x.GetProperty("pid").GetInt32()==pid)).ToArray();
+        if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
+        var bindings=new List<Binding>();
+        foreach(var (udp,v6) in new[]{(false,false),(false,true),(true,false),(true,true)})
+        {
+            uint family=v6?23u:2u; // AF_INET6 / AF_INET
+            uint Query(IntPtr buffer,ref uint size)=>udp?
+                GetExtendedUdpTable(buffer,ref size,false,family,1,0): // UDP_TABLE_OWNER_PID
+                GetExtendedTcpTable(buffer,ref size,false,family,3,0); // TCP_TABLE_OWNER_PID_LISTENER
+            uint size=0;
+            var status=Query(IntPtr.Zero,ref size);
+            if(status!=InsufficientBuffer)
+                throw new InvalidOperationException("Native socket table sizing failed: "+status);
+            bool read=false;
+            // Bounded growth retries handle real socket churn, never suppress
+            // an API failure or treat an incomplete table as readiness.
+            for(int attempt=0;attempt<4;attempt++)
+            {
+                if(size<4||size>MaxTableBytes)
+                    throw new InvalidDataException("Native socket table exceeds its size bound.");
+                uint capacity=size;
+                var buffer=Marshal.AllocHGlobal(checked((int)capacity));
+                try
+                {
+                    status=Query(buffer,ref size);
+                    if(status==InsufficientBuffer)continue;
+                    if(status!=0)throw new InvalidOperationException("Native socket table query failed: "+status);
+                    if(size<4||size>capacity)
+                        throw new InvalidDataException("Invalid native socket table length.");
+                    var bytes=new byte[checked((int)size)];
+                    Marshal.Copy(buffer,bytes,0,bytes.Length);
+                    bindings.AddRange(ParseWindowsTable(bytes,udp,v6,pid));
+                    read=true;
+                    break;
+                }
+                finally{Marshal.FreeHGlobal(buffer);}
+            }
+            if(!read)throw new InvalidOperationException("Native socket table changed during bounded inspection.");
+        }
+        return bindings.ToArray();
+    }
+
+    // MIB_TCPROW_OWNER_PID / MIB_TCP6ROW_OWNER_PID and their UDP
+    // equivalents contain only DWORDs and fixed byte arrays. Address bytes
+    // and the first two port bytes are in network order; scope and PID are
+    // native Windows little-endian DWORDs.
+    internal static Binding[] ParseWindowsTable(ReadOnlySpan<byte> bytes,bool udp,bool v6,int pid)
+    {
+        if(bytes.Length<4)throw new InvalidDataException("Missing socket table header.");
+        uint count=BinaryPrimitives.ReadUInt32LittleEndian(bytes);
+        int stride=v6?(udp?28:56):(udp?12:24);
+        if(count>(uint)((bytes.Length-4)/stride))
+            throw new InvalidDataException("Truncated socket table.");
+        var result=new List<Binding>();
+        for(int i=0;i<(int)count;i++)
+        {
+            var row=bytes.Slice(4+i*stride,stride);
+            // Even the listener table must independently report LISTEN (2).
+            if(!udp&&BinaryPrimitives.ReadUInt32LittleEndian(row.Slice(v6?48:0,4))!=2)
+                throw new InvalidDataException("Non-listening row in TCP listener table.");
+            int offset=v6||udp?0:4;
+            var address=v6?
+                new IPAddress(row.Slice(offset,16),BinaryPrimitives.ReadUInt32LittleEndian(row.Slice(16,4))):
+                new IPAddress(row.Slice(offset,4));
+            int port=BinaryPrimitives.ReadUInt16BigEndian(row.Slice(v6?20:offset+4,2));
+            uint owner=BinaryPrimitives.ReadUInt32LittleEndian(row.Slice(stride-4,4));
+            result.Add(new(address,port,udp,owner==(uint)pid));
+        }
+        return result.ToArray();
     }
     private static Binding[] Linux(int pid)
     {
