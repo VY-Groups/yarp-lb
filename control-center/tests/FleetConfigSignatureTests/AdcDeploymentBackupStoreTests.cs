@@ -38,6 +38,28 @@ internal static class AdcDeploymentBackupStoreTests
             var l4=Encoding.UTF8.GetBytes("{ \"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":19000}],\"Udp\":[] }\n");
             var before=new AdcDeploymentBundle(plan,gateway,l4,new string('A',64));
             const string id="rollout_0123456789ABCDEF01234567";
+            // Directly exercise the same native publication primitive used by
+            // the archive and journal. Reopen verifies the successful barrier;
+            // duplicate and cross-directory refusal must preserve original data.
+            var staged=Path.Combine(dir,".publish-test");
+            var published=Path.Combine(dir,"publish-test");
+            void Stage(string value)
+            {
+                using var stream=new FileStream(staged,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+                stream.Write(Encoding.UTF8.GetBytes(value));
+                stream.Flush(true);
+            }
+            Stage("original");
+            AdcDurablePublication.Publish(staged,published,false);
+            Must(!File.Exists(staged)&&File.ReadAllText(published)=="original","native durable no-replace publication");
+            Stage("replacement");
+            Reject(()=>AdcDurablePublication.Publish(staged,published,false),"native publication refuses existing archive");
+            Must(File.ReadAllText(published)=="original"&&File.Exists(staged),"failed publication preserves original and staged bytes");
+            Reject(()=>AdcDurablePublication.Publish(staged,Path.Combine(Path.GetDirectoryName(dir)!,"other-"+Guid.NewGuid()),false),
+                "cross-directory publication refused");
+            AdcDurablePublication.Publish(staged,published,true);
+            Must(!File.Exists(staged)&&File.ReadAllText(published)=="replacement","native durable journal replacement");
+            File.Delete(published);
             var store=new AdcDeploymentBackupStore(dir);
             store.Store(id,1,before);
             var restored=new AdcDeploymentBackupStore(dir).Load(id,1,before.Identity);

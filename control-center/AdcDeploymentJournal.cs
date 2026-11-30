@@ -177,7 +177,7 @@ internal sealed class AdcDeploymentJournal
                 stream.Flush(flushToDisk: true);
             }
             CheckFile(tmp);
-            File.Move(tmp, path, true);
+            AdcDurablePublication.Publish(tmp, path, overwrite:true);
             CheckFile(path);
         }
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
