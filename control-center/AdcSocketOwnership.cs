@@ -18,23 +18,29 @@ internal static class AdcSocketOwnership
         var expected=entries.SelectMany(entry=>
         {
             var ip=IPAddress.Parse(entry.Ip);
-            return entry.Protocol=="HTTPS3" ? new[]{(ip,entry.Port,false),(ip,entry.Port,true)} :
-                new[]{(ip,entry.Port,entry.Protocol=="UDP")};
+            return entry.Protocol=="HTTPS3" ? new[]{(entry.Id,ip,entry.Port,false),(entry.Id,ip,entry.Port,true)} :
+                new[]{(entry.Id,ip,entry.Port,entry.Protocol=="UDP")};
         }).ToArray();
         if(expected.Length==0) throw new InvalidDataException("No expected engine sockets.");
         var actual=OperatingSystem.IsWindows()?Windows(identity.Pid):Linux(identity.Pid);
-        foreach(var (ip,port,udp) in expected)
+        foreach(var (id,ip,port,udp) in expected)
         {
             var overlapping=actual.Where(x=>x.Port==port&&x.Udp==udp&&Overlaps(x.Address,ip)).ToArray();
-            if(overlapping.Length==0 || overlapping.Any(x=>!x.Owned||!x.Address.Equals(ip)))
-                throw new InvalidOperationException("Expected explicit socket ownership not confirmed: "+ip+":"+port+"/"+(udp?"UDP":"TCP"));
+            if(overlapping.Length==0 || overlapping.Any(x=>!x.Owned||!Canonical(x.Address).Equals(ip)))
+            {
+                var seen=string.Join(", ",actual.Where(x=>x.Port==port&&x.Udp==udp)
+                    .Take(12).Select(x=>x.Address+" owned="+x.Owned));
+                throw new InvalidOperationException("Expected explicit socket ownership not confirmed: "+id+" "+ip+":"+port+"/"+(udp?"UDP":"TCP")+
+                    " pid="+identity.Pid+" observed=["+seen+"]");
+            }
         }
         if(AdcNativeServiceControl.Identify(identity.Pid)!=identity)
             throw new InvalidOperationException("Process changed during socket inspection.");
     }
+    internal static IPAddress Canonical(IPAddress address)=>address.IsIPv4MappedToIPv6?address.MapToIPv4():address;
     private static bool Overlaps(IPAddress observed,IPAddress expected)
     {
-        if(observed.IsIPv4MappedToIPv6) observed=observed.MapToIPv4();
+        observed=Canonical(observed);
         return observed.Equals(expected)||observed.Equals(IPAddress.IPv6Any)||
             (expected.AddressFamily==AddressFamily.InterNetwork && observed.Equals(IPAddress.Any));
     }

@@ -135,6 +135,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 if port not in ports:ports.append(port);return port
         http_port,https_port,admin,metrics=unique(),unique(),unique(ip="::1"),unique(ip="::1")
         tcp,udp,vip=unique(),unique(socket.SOCK_DGRAM),unique()
+        print(f"Native listener ports: HTTP={http_port} HTTPS3={https_port} ADMIN={admin} METRICS={metrics} TCP={tcp} UDP={udp} VIP={vip}",flush=True)
         def files(directory,t,v,marker):
             manifest=[{"id":i,"ip":ip,"port":port,"protocol":proto} for i,ip,port,proto in [
                 ("gateway-http","127.0.0.1",http_port,"HTTP"),("gateway-https","127.0.0.1",https_port,"HTTPS3"),
@@ -179,17 +180,24 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     if any(c in x for c in '\n\r"%\\'):raise RuntimeError("unsupported systemd fixture path")
                     return '"'+x+'"'
                 unit="[Service]\nType=exec\nUser=root\nUMask=0077\nRestart=on-failure\nRestartSec=20s\nTimeoutStopSec=30s\n"
-                unit+="WorkingDirectory="+quote(app)+"\nExecStart="+" ".join(quote(x) for x in (dotnet,app/(exe+".dll"),*args))+"\n"
+                # WorkingDirectory is a path directive, not ExecStart argv.
+                # Reject unsupported fixture paths instead of emitting quotes.
+                if not app.is_absolute() or any(c.isspace() or c in '%"\\' for c in str(app)):
+                    raise RuntimeError("unsupported systemd working directory")
+                unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in (dotnet,app/(exe+".dll"),*args))+"\n"
                 unit+="".join("Environment="+quote(k+"="+v)+"\n" for k,v in env.items())
                 path=pathlib.Path("/run/systemd/system")/name
                 with path.open("x") as stream:stream.write(unit)
                 path.chmod(0o644);created.append(name)
+                run(["systemd-analyze","verify",str(path)])
                 run(["systemctl","daemon-reload"])
         install(names[0],gateway,"GatewayCoreYarp",gw_env)
         install(names[1],l4,"L4Proxy",common,[cfg/"l4.json"])
         for name in reversed(names):
             r=native("start",name)
-            if r.returncode:raise RuntimeError(r.stdout+r.stderr)
+            if r.returncode:
+                if not windows:print(run(["systemctl","status","--no-pager",name],False).stdout,flush=True)
+                raise RuntimeError(r.stdout+r.stderr)
         base=f"http://127.0.0.1:{http_port}"
         context=ssl.create_default_context(cafile=str(sec/"ca.crt"))
         context.load_cert_chain(str(sec/"client.crt"),str(sec/"client.key"))

@@ -27,7 +27,7 @@ Current comparison: Overview has a route-to-cluster-to-destination snapshot but 
 
 Every implementation item requires a reviewed PR, exact-head evidence, backend/API/browser/traffic tests as appropriate, no weakening of security/approval or production gates, and merged-main verification. Update this tracker with exact commit and workflow links after review. Earlier frozen artifacts remain the physical-test baseline until a new candidate is explicitly accepted.
 
-## Phase 2 — active development (base a0e525f4)
+## Phase 2 — active development (reconciled main 3599f6d0)
 
 Phase 1 merged after independent approval at 560bf023031e3145ef1df05c82fa72d48b11576f (53/53); main a0e525f49dd9a930c5ca3114061871b965ecb040 (38/38 checks, 13/13 workflows). Browser/API Actions run `46137456705` and full application Actions run `46137456594`.
 
@@ -35,14 +35,14 @@ Phase 1 merged after independent approval at 560bf023031e3145ef1df05c82fa72d48b1
 |---|---|---|---|
 | P2-01 | Opt-in persistent reusable group link; legacy independent snapshots unchanged; materialized enabled/disabled membership, address, weight, role, policy and active monitor match reviewed catalog. Reject dangling and divergent references on controller and signed receiver. | ServiceGroupCatalog, FleetAdcContract, unit tests | Merged in #593 at 88b493ec; final integrated evidence pending |
 | P2-02 | Guided linked creation, explicit synchronization and unlink; retained member drain/disabled state and unrelated settings preserved; deletion blocked while linked. No unapproved live write. | Existing reviewed draft, browser and real API acceptance | Merged in #593 at 88b493ec; final integrated evidence pending |
-| P2-03 | Unified typed L4/L7 listener model with conflict checks (HTTP3 UDP included), protected management and metrics, actual runtime binding and restart/rollback contract. | Existing VirtualServiceBinding, GatewayListenerIsolation, EngineConfigContract | Pending separate implementation |
+| P2-03 | Unified typed L4/L7 listener model with conflict checks (HTTP3 UDP included), protected management and metrics, actual runtime binding and restart/rollback contract. | Existing VirtualServiceBinding, GatewayListenerIsolation, EngineConfigContract | Typed startup contract merged in #594 at 8f15b509; integrated native rollback pending |
 | P2-04 | Complete cross-engine reusable object lifecycle, migration, signed fleet rollout/recovery and real socket/browser/API acceptance. | Pending integration and exact-main evidence | Pending |
-| P2-06 | Operator candidate plan editor from the ADC service map, current-plan initialization or explicit legacy placeholders, positive and negative real browser validation, Viewer exclusion, no writes or deployment claims. | app.ts/app.js, management.spec.mjs, operator SOP | Proposed; CI and review pending |
-| P2-05 | Authenticated validation-only listener transition preflight; reserved gateway identities, protected base, approved route deletion/protocol guards, transport conflict checks, unchanged approved config; legacy migration preview makes no runtime claim. | AdcListenerPlan, preflight API, FleetConfigSignatureTests, real API and Chromium | Implementation proposed; exact-head CI and independent review pending |
+| P2-06 | Operator candidate plan editor from the ADC service map, current-plan initialization or explicit legacy placeholders, positive and negative real browser validation, Viewer exclusion, no writes or deployment claims. | app.ts/app.js, management.spec.mjs, operator SOP | Merged in #596 at 9a511950; integrated evidence pending |
+| P2-05 | Authenticated validation-only listener transition preflight; reserved gateway identities, protected base, approved route deletion/protocol guards, transport conflict checks, unchanged approved config; legacy migration preview makes no runtime claim. | AdcListenerPlan, preflight API, FleetConfigSignatureTests, real API and Chromium | Merged in #595 at b8c2df92; integrated evidence pending |
 
 The linked HTTP group increment does not create a unified L4/L7 registry or claim Phase 2 complete. No runtime mutation without reviewed materialization; physical #36 unchanged.
 
-| P2-07 | Reversible transition receipt with normalized plan identity, forward/reverse static route compatibility and shipping gateway socket-shape checks; legacy migration cannot claim rollback. | AdcListenerPlan, authenticated preflight, FleetConfigSignatureTests and real Chromium | Proposed, fresh CI and independent review pending |
+| P2-07 | Reversible transition receipt with normalized plan identity, forward/reverse static route compatibility and shipping gateway socket-shape checks; legacy migration cannot claim rollback. | AdcListenerPlan, authenticated preflight, FleetConfigSignatureTests and real Chromium | Merged in #598 at fe74760d; integrated evidence pending |
 
 P2-07 is a validation contract increment; signed distribution, durable deployment journal, real process restart, rollback and full cross-engine lifecycle remain pending.
 
@@ -86,3 +86,22 @@ P2-18 proposed: durable acquisition intent and actual existing FleetQuorum acqui
 
 
 P2-19 proposed: real existing pinned-mTLS Raft acceptance exercises actual ADC lifecycle under majority/minority partition, restart and completion; real QUIC Kestrel acceptance invokes actual ADC readiness checker and TLS pin rejection. Terminal evidence in quorum fixture synthetic; no integrated service rollback claim. Shipping gateway listener settings fourth-file transaction gap identified. CI and review pending.
+
+## Main reconciliation — 2026-11-30
+
+The original frozen physical candidate is unchanged. Main verified at `3599f6d0079f45d7daaa9579258bf39ffef893be` (five reported push workflows passed). The earlier proposed entries above are historical development descriptions; the following merge evidence supersedes their proposed status, not their acceptance limits.
+
+| Scope | PR head | Merge on main | Status |
+|---|---|---|---|
+| P2-03 typed socket startup | #594 `f936f72a` | `8f15b509` | Merged; integrated native rollback pending |
+| P2-05 preflight | #595 `3e94604d` | `b8c2df92` | Merged |
+| P2-06 candidate editor | #596 `fa3dc8a3` | `9a511950` | Merged |
+| L4 shutdown regression | #597 `da2f6d4f` | `527429c7` | Merged |
+| P2-07 reversible transition | #598 `7725132b` | `fe74760d` | Merged |
+| P2-08 deployment journal | #599 `d688ef1e` | `6c7d11e6` | Merged |
+| P2-09 signed coordinator | #600 `c13aabf6` | `8f6e2e6d` | Merged; adapter integration pending |
+| P2-10 durable archive | #601 `d47c88d6` | `bed1b1b1` | Merged; live restore integration pending |
+| P2-11 native L4 | #602 `7d122daf` | `3599f6d0` | Merged; cross-engine integration pending |
+| P2-12–19 | #603–610 | Not merged | Incomplete; native deployment, independent production identities, licensed authority and full acceptance pending |
+
+[Main push workflow evidence](https://github.com/VY-Groups/yarp-lb/actions?query=branch%3Amain). No Phase 3–7 completion inferred. #36 remains the sole physical/production acceptance gate. Phase 2 must pass actual Windows/Linux integrated acceptance, independent review and merged-main verification before it is marked complete.

@@ -35,6 +35,9 @@ internal static class AdcSocketOwnershipTests
         foreach(bool udpLayout in new[]{false,true})
             foreach(bool v6Layout in new[]{false,true})Layout(udpLayout,v6Layout);
         Console.WriteLine("PASS: native IPv4/IPv6 TCP/UDP owner tables preserve foreign owners and reject truncation");
+        if(!AdcSocketOwnership.Canonical(IPAddress.Parse("::ffff:127.0.0.1")).Equals(IPAddress.Loopback)||
+            AdcSocketOwnership.Canonical(IPAddress.IPv6Any).Equals(IPAddress.Loopback))
+            throw new Exception("FAIL: mapped address canonicalization");
         var identity=AdcNativeServiceControl.Identify(Environment.ProcessId);
         using var tcp=new TcpListener(IPAddress.Loopback,0);
         tcp.Start();
