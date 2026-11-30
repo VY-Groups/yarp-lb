@@ -86,16 +86,21 @@ internal static class AdcDeploymentJournalTests
             {
                 var world=new SecurityIdentifier(WellKnownSidType.WorldSid,null);
                 var directory=new DirectoryInfo(dir);
-                var original=directory.GetAccessControl(AccessControlSections.Access);
+                var original=directory.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access);
                 var modified=directory.GetAccessControl(AccessControlSections.Access);
                 modified.AddAccessRule(new FileSystemAccessRule(world,FileSystemRights.Modify,AccessControlType.Allow));
                 directory.SetAccessControl(modified);
                 try { Reject(()=>new AdcDeploymentJournal(dir),"permissive Windows directory rejected"); }
-                finally { directory.SetAccessControl(original); }
+                finally
+                {
+                    var restore=directory.GetAccessControl(AccessControlSections.Access);
+                    restore.SetSecurityDescriptorSddlForm(original,AccessControlSections.Access);
+                    directory.SetAccessControl(restore);
+                }
                 foreach (var filename in new[]{"adc-deployment.json","adc-deployment.lock"})
                 {
                     var file=new FileInfo(Path.Combine(dir,filename));
-                    var saved=file.GetAccessControl(AccessControlSections.Access);
+                    var saved=file.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access);
                     var insecure=file.GetAccessControl(AccessControlSections.Access);
                     insecure.AddAccessRule(new FileSystemAccessRule(world,FileSystemRights.Modify,AccessControlType.Allow));
                     file.SetAccessControl(insecure);
@@ -105,7 +110,12 @@ internal static class AdcDeploymentJournalTests
                         Reject(()=>j.Begin("rollout_2123456789ABCDEF01234567",3,beforePlan,afterPlan,[],before,after),
                             "permissive Windows "+filename+" blocks mutation");
                     }
-                    finally { file.SetAccessControl(saved); }
+                    finally
+                    {
+                        var restore=file.GetAccessControl(AccessControlSections.Access);
+                        restore.SetSecurityDescriptorSddlForm(saved,AccessControlSections.Access);
+                        file.SetAccessControl(restore);
+                    }
                 }
                 Must(j.Read()?.Phase==c,"original protected Windows journal remains readable");
             }
