@@ -123,8 +123,37 @@ app.MapGet("/lab/ping", async (HttpContext ctx) =>
             return Results.StatusCode(503);
         }
     }
+    // The first armed probe starts a monotonic 1050ms readiness-only
+    // interruption; subsequent probes see the same deadline, not a new delay.
+    if (Interlocked.Exchange(ref lifecycle.PauseArmed,0) == 1)
+        Interlocked.Exchange(ref lifecycle.PauseUntil,Stopwatch.GetTimestamp() + Stopwatch.Frequency * 1050 / 1000);
+    var until = Interlocked.Read(ref lifecycle.PauseUntil);
+    if (until > 0)
+    {
+        var remaining = until - Stopwatch.GetTimestamp();
+        if (remaining > 0)
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds((double)remaining / Stopwatch.Frequency),ctx.RequestAborted); }
+            catch (OperationCanceledException) when (ctx.RequestAborted.IsCancellationRequested)
+            {
+                Interlocked.Increment(ref lifecycle.PauseCanceled);
+                return Results.StatusCode(503);
+            }
+        }
+        if (!ctx.RequestAborted.IsCancellationRequested && Volatile.Read(ref lifecycle.Draining) == 0)
+            Interlocked.Exchange(ref lifecycle.PauseRecovered,1);
+    }
     return Volatile.Read(ref lifecycle.Draining) != 0
         ? Results.StatusCode(503) : Results.Ok(new { lab = true });
+});
+app.MapPost("/lab/pause-readiness", (HttpContext ctx) =>
+{
+    if (!OnLoopback(ctx) || string.IsNullOrEmpty(Environment.GetEnvironmentVariable("YARP_HA_HEARTBEAT_FILE")))
+        return Results.StatusCode(403);
+    if (Interlocked.CompareExchange(ref lifecycle.PauseRequested,1,0) != 0)
+        return Results.Conflict();
+    Interlocked.Exchange(ref lifecycle.PauseArmed,1);
+    return Results.Ok();
 });
 app.MapPost("/lab/timeout-next-probe", (HttpContext ctx) =>
 {
@@ -136,7 +165,9 @@ app.MapPost("/lab/timeout-next-probe", (HttpContext ctx) =>
 });
 app.MapGet("/lab/probe-fault-state", (HttpContext ctx) =>
     !OnLoopback(ctx) || string.IsNullOrEmpty(Environment.GetEnvironmentVariable("YARP_HA_HEARTBEAT_FILE"))
-        ? Results.StatusCode(403) : Results.Ok(new { canceled = Volatile.Read(ref lifecycle.CanceledProbes) }));
+        ? Results.StatusCode(403) : Results.Ok(new { canceled = Volatile.Read(ref lifecycle.CanceledProbes),
+            pauseCanceled = Volatile.Read(ref lifecycle.PauseCanceled),
+            pauseRecovered = Volatile.Read(ref lifecycle.PauseRecovered) != 0 }));
 app.MapPost("/lab/drain", (HttpContext ctx) =>
 {
     if (!OnLoopback(ctx)) return Results.StatusCode(403);
@@ -264,7 +295,12 @@ app.MapReverseProxy(proxyPipeline =>
 });
 app.Run();
 
-sealed class LabLifecycle { internal int Draining; internal int TimeoutNextProbe; internal int CanceledProbes; }
+sealed class LabLifecycle
+{
+    internal int Draining, TimeoutNextProbe, CanceledProbes;
+    internal int PauseRequested, PauseArmed, PauseCanceled, PauseRecovered;
+    internal long PauseUntil;
+}
 
 /// <summary>
 /// A deliberately aggressive TEST-ONLY passive policy. A transport failure

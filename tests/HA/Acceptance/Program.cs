@@ -65,7 +65,10 @@ async Task ConfigAsync(string path, IEnumerable<(string Id, string Address)> des
                         AvailableDestinationsPolicy = explicitPanic ? "HealthyOrPanic" : "HealthyAndUnknown", // never implicit panic,
                         Active = new {
                             Enabled = true, Interval = probe == "/lab/ping" ? "00:00:00.250" : "00:00:01",
-                            Timeout = probe == "/lab/ping" ? "00:00:00.250" : "00:00:01",
+                            // Keep the 250ms interval and two-failure hysteresis. A
+                            // 600ms deadline budgets the observed isolated 1s pause
+                            // across probe cycles; real 2s fault acceptance is unchanged.
+                            Timeout = probe == "/lab/ping" ? "00:00:00.600" : "00:00:01",
                             Policy = probe == "/lab/ping" ? "RiseFall" : "ConsecutiveFailures", Path = probe },
                         Passive = new {
                             Enabled = probe == "/lab/ping",
@@ -544,6 +547,46 @@ try
     Require(afterFailure.Ok==400,
         "gateway 1 terminated: 400/400 NEW requests continue through remaining gateway");
     Require(!gateway2.HasExited,"gateway 2 remains serving after gateway 1 dies");
+
+    // Repeat the probe-only interruption against the sole survivor. The
+    // fixture reproduces missed readiness responses, not a process/GC pause.
+    // Keep the original 400/400 post-kill sample above; no retry or warmup.
+    using (var survivorCancel = new CancellationTokenSource())
+    {
+        var successes = 0;
+        var failures = 0;
+        var traffic = Task.Run(async () =>
+        {
+            while (!survivorCancel.IsCancellationRequested)
+            {
+                var sample = await Sample(100,"survivor-probe-pause");
+                successes += sample.Ok;
+                failures += sample.Fail;
+                await Task.Delay(20);
+            }
+        });
+        try
+        {
+            const string survivor = "http://127.0.0.1:18083";
+            using var armed = await client.PostAsync(survivor+"/lab/pause-readiness",null);
+            armed.EnsureSuccessStatusCode();
+            await WaitFor("survivor probe pause experienced cancellation and a fresh positive response", async () =>
+            {
+                using var state = await client.GetAsync(survivor+"/lab/probe-fault-state");
+                state.EnsureSuccessStatusCode();
+                var row = JsonNode.Parse(await state.Content.ReadAsStringAsync());
+                return row?["pauseCanceled"]?.GetValue<int>() >= 1 &&
+                    row?["pauseRecovered"]?.GetValue<bool>() == true;
+            },10);
+        }
+        finally
+        {
+            survivorCancel.Cancel();
+            await traffic;
+        }
+        Require(successes>=100 && failures==0,
+            $"sole survivor stays routable during bounded readiness pause, ok={successes} fail={failures}");
+    }
     // Controller is never part of the data plane in this isolated test.
     // The gateways continue serving from their on-disk last-known configuration.
     var restart=Start("gateway-1-restarted",gatewayDll,[],Settings(18080,18443,g1config,"gateway-1"));

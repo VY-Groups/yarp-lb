@@ -45,3 +45,5 @@ The linked HTTP group increment does not create a unified L4/L7 registry or clai
 | P2-07 | Reversible transition receipt with normalized plan identity, forward/reverse static route compatibility and shipping gateway socket-shape checks; legacy migration cannot claim rollback. | AdcListenerPlan, authenticated preflight, FleetConfigSignatureTests and real Chromium | Proposed, fresh CI and independent review pending |
 
 P2-07 is a validation contract increment; signed distribution, durable deployment journal, real process restart, rollback and full cross-engine lifecycle remain pending.
+
+#598 regression candidate: repeat 6 artifact shows isolated 1023ms survivor heartbeat gap overlapping two canceled probes. Lab ingress timeout 600ms, interval 250ms, fall=2 unchanged; new 1050ms readiness-only sole-survivor regression. Existing measured 2s kill, 400/400, graceful, non-replay and all-down gates remain. No production-default or root-cause claim; fresh CI required.
