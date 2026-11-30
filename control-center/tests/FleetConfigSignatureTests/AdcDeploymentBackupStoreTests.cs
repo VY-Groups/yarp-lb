@@ -97,6 +97,16 @@ internal static class AdcDeploymentBackupStoreTests
                 File.Move(path+".real",path);
             }
             Must(store.Load(id,1,before.Identity).Identity==before.Identity,"original archive remains recoverable");
+            const string fourId="rollout_1123456789ABCDEF01234567";
+            var settings=Encoding.UTF8.GetBytes("{\"listener\":true}");
+            var four=new AdcDeploymentBundle(plan,gateway,l4,before.Identity.ApprovedRevision,settings);
+            store.Store(fourId,2,four);
+            Must(store.Load(fourId,2,four.Identity).GatewayListenerSettingsBytes()!.SequenceEqual(settings),"fourth file exact archive readback");
+            var fourPath=Path.Combine(dir,fourId+"-2.json");
+            var fourArchive=JsonNode.Parse(File.ReadAllBytes(fourPath))!.AsObject();
+            fourArchive["gatewayListenerSettings"]=Convert.ToBase64String(Encoding.UTF8.GetBytes("{ }"));
+            File.WriteAllText(fourPath,fourArchive.ToJsonString());
+            Reject(()=>store.Load(fourId,2,four.Identity),"fourth file archive tampering rejected");
         }
         finally { Directory.Delete(root,true); }
     }

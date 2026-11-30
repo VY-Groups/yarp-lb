@@ -26,6 +26,7 @@ internal static class AdcListenerPlanTests
         Reject(()=>plan.RequireExact([l4[0] with {Port=19001},l4[1]],true),"drift rejected");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("collision","127.0.0.1",18080,"TCP")])),"HTTP and TCP collision");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("collision","127.0.0.1",18443,"UDP")])),"HTTPS3 reserves UDP");
+        Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("collision","127.0.0.3",18443,"UDP")])),"MsQuic UDP port cannot be shared across engines on distinct IPs");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("collision","127.0.0.2",19000,"TCP")])),"management IP protected on all ports");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("wild","0.0.0.0",19000,"TCP")])),"wildcard refused");
         Reject(()=>AdcListenerPlan.Create(new(1,[..gateway,new("mapped","::ffff:127.0.0.1",19000,"TCP")])),"mapped address refused");

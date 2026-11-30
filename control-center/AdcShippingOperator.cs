@@ -1,0 +1,173 @@
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
+using GatewayCore.Gslb.Contracts;
+
+/// <summary>Local-only privileged composition root. The command takes only an
+/// independently pinned protected policy path, never credentials, arbitrary
+/// service names or executable commands. Existing licensed fleet quorum and
+/// real gateway validators are supplied by the shipping host.</summary>
+internal static class AdcShippingOperator
+{
+    internal sealed record PinnedFile(string Path,string Sha256);
+    internal sealed record BundleFiles(string Manifest,string Gateway,string L4,string ListenerSettings);
+    internal sealed record ManagementFiles(PinnedFile ClientCertificate,PinnedFile ClientKey,
+        PinnedFile Root,string ServerSha256,string SessionFile);
+    internal sealed record Session(string SessionToken,string PrivacyToken);
+    internal sealed record ProbeFile(string Id,string Path,byte[] Request,byte[] Expected,
+        string? CertificateSha256,PinnedFile? Root);
+    internal sealed record HostDocument(int Schema,string Node,PinnedFile Approval,
+        string LockDirectory,string JournalDirectory,string BackupDirectory,
+        BundleFiles Active,BundleFiles Candidate,string GrantFile,
+        AdcNativeServiceControl.Pin GatewayService,AdcNativeServiceControl.Pin L4Service,
+        Dictionary<string,string> SigningKeys,ManagementFiles Management,
+        ProbeFile[] BeforeProbes,ProbeFile[] AfterProbes,bool AllowPublicL4);
+
+    private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
+    {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
+
+    private static byte[] Read(string path,int limit)
+    {
+        if(!Path.IsPathFullyQualified(path))throw new InvalidDataException("Absolute host-provisioned path required.");
+        AdcHostApproval.PrivateDirectory(Path.GetDirectoryName(path)!);
+        return PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"ADC operator input",limit,requireSingleLink:true);
+    }
+    private static byte[] ReadPinned(PinnedFile file,int limit)
+    {
+        if(file is null||!FleetRolloutJournal.IsDigest(file.Sha256))
+            throw new InvalidDataException("Independent host file pin required.");
+        var bytes=Read(file.Path,limit);
+        if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(file.Sha256)))
+        {
+            CryptographicOperations.ZeroMemory(bytes);
+            throw new InvalidDataException("Protected host file differs from its pin.");
+        }
+        return bytes;
+    }
+    private static T Parse<T>(byte[] bytes) where T:class
+    {
+        try
+        {
+            if(!StrictJsonPropertyNames.HasNoDuplicates(bytes))
+                throw new InvalidDataException("Ambiguous or malformed protected JSON.");
+            return JsonSerializer.Deserialize<T>(bytes,Json)
+                ?? throw new InvalidDataException("Missing protected JSON.");
+        }
+        finally{CryptographicOperations.ZeroMemory(bytes);}
+    }
+    private static AdcDeploymentBundle Bundle(BundleFiles f,string revision)=>
+        new(Read(f.Manifest,65536),Read(f.Gateway,262144),Read(f.L4,262144),revision,Read(f.ListenerSettings,65536));
+
+    private static X509Certificate2 Root(PinnedFile file,List<X509Certificate2> owned)
+    {
+        var bytes=ReadPinned(file,65536);
+        try
+        {
+            var cert=X509Certificate2.CreateFromPem(Encoding.UTF8.GetString(bytes));
+            owned.Add(cert);
+            if(!cert.Extensions.OfType<X509BasicConstraintsExtension>().Any(x=>x.CertificateAuthority))
+                throw new InvalidDataException("Pinned readiness trust anchor must be a CA.");
+            return cert;
+        }
+        finally{CryptographicOperations.ZeroMemory(bytes);}
+    }
+    private static X509Certificate2 Client(ManagementFiles m,List<X509Certificate2> owned)
+    {
+        var cert=ReadPinned(m.ClientCertificate,65536);
+        byte[]? key=null;
+        byte[]? pfx=null;
+        try
+        {
+            key=ReadPinned(m.ClientKey,65536);
+            using var pem=X509Certificate2.CreateFromPem(Encoding.UTF8.GetString(cert),Encoding.UTF8.GetString(key));
+            pfx=pem.Export(X509ContentType.Pkcs12);
+            // Windows Schannel needs an OS-backed key; avoid PersistKeySet.
+            var flags=OperatingSystem.IsWindows()?X509KeyStorageFlags.UserKeySet:X509KeyStorageFlags.EphemeralKeySet;
+            var client=X509CertificateLoader.LoadPkcs12(pfx,null,flags);
+            owned.Add(client);
+            return client;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(cert);
+            if(key is not null)CryptographicOperations.ZeroMemory(key);
+            if(pfx is not null)CryptographicOperations.ZeroMemory(pfx);
+        }
+    }
+    private static AdcProtocolReadiness Probes(ProbeFile[] rows,List<X509Certificate2> owned)
+    {
+        if(rows is not {Length:>=1 and <=56})throw new InvalidDataException("Protected probe catalog required.");
+        return new AdcProtocolReadiness(rows.Select(row=>new AdcProtocolReadiness.Probe(row.Id,row.Path,
+            row.Request,row.Expected,row.CertificateSha256,row.Root is null?null:Root(row.Root,owned))),
+            TimeSpan.FromSeconds(5));
+    }
+
+    internal static int Run(string[] args,FleetQuorum quorum)
+    {
+        if(args.Length!=4||args[1] is not ("deploy" or "recover"))
+            throw new InvalidDataException("Expected --adc-deploy deploy|recover protected-policy-path SHA256.");
+        var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
+        if(cfg.Schema!=1 || cfg.SigningKeys is not {Count:>=1 and <=16} ||
+            cfg.SigningKeys.Any(x=>x.Key!=FleetConfigSignature.KeyIdFromPublicKey(x.Value)) ||
+            cfg.Active is null||cfg.Candidate is null||cfg.Management is null||cfg.Approval is null||
+            cfg.GatewayService is null||cfg.L4Service is null)
+            throw new InvalidDataException("Invalid protected operator policy.");
+        var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256);
+        var approved=approval.Read();
+        if(approved.Schema!=3||approved.Node!=cfg.Node)
+            throw new InvalidDataException("Node-bound four-file approval required.");
+        var owned=new List<X509Certificate2>();
+        try
+        {
+            var management=new AdcManagementReadiness(Client(cfg.Management,owned),cfg.Management.ServerSha256,
+                Root(cfg.Management.Root,owned),()=>
+                {
+                    var session=Parse<Session>(Read(cfg.Management.SessionFile,32768));
+                    return(session.SessionToken,session.PrivacyToken);
+                });
+            var beforeProbes=Probes(cfg.BeforeProbes,owned);
+            var afterProbes=Probes(cfg.AfterProbes,owned);
+            AdcProtocolReadiness Select(AdcDeploymentBundle b)=>
+                b.Identity==approved.Before?beforeProbes:b.Identity==approved.After?afterProbes:
+                    throw new InvalidDataException("Unapproved readiness snapshot.");
+            var policy=new AdcProtectedHostPolicy(approval,quorum,cfg.LockDirectory,Select,management,
+                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1]=="recover");
+            var runtime=new AdcProtectedDeployment(approval,policy,cfg.JournalDirectory,cfg.BackupDirectory,
+                cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,cfg.Node,
+                cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
+            AdcDeploymentJournal.State state;
+            if(args[1]=="deploy")
+            {
+                var before=Bundle(cfg.Active,approved.ApprovedRevision);
+                var after=Bundle(cfg.Candidate,approved.ApprovedRevision);
+                approval.RequireBundle(before);approval.RequireBundle(after);
+                if(before.Identity!=approved.Before||after.Identity!=approved.After)
+                    throw new InvalidDataException("Forward snapshots differ from approved exact identities.");
+                var grant=Parse<FleetConfigSignature.SignedV2>(Read(cfg.GrantFile,16384));
+                if(grant.Sequence!=approved.Sequence||
+                    !AdcDeploymentAuthorization.Verify(cfg.SigningKeys,approved.Transaction,cfg.Node,before,after,grant,
+                        DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                    throw new InvalidDataException("Invalid deployment grant before preflight.");
+                // Run actual shipping validators before distributed acquisition
+                // and repeat under authority in the protected native adapter.
+                foreach(var b in new[]{before,after})
+                {
+                    if(JsonNode.Parse(b.L4Bytes()) is not JsonObject l4||
+                        !EngineConfigContract.Validate("l4",l4,cfg.AllowPublicL4))
+                        throw new InvalidDataException("Shipping L4 validator refused bundle.");
+                    GatewayChangeValidation.ValidateDeployment(b);
+                    Select(b).RequireCoverage(b.Plan);
+                }
+                state=runtime.Deploy(approved.Transaction,before,after,grant);
+            }
+            else state=runtime.Recover(approved.Transaction,approved.Sequence,
+                ()=> (Bundle(cfg.Active,approved.ApprovedRevision),Bundle(cfg.Candidate,approved.ApprovedRevision)));
+            Console.WriteLine("ADC_DEPLOYMENT_"+state.Phase.ToString().ToUpperInvariant());
+            return state.Phase is AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack?0:78;
+        }
+        finally{foreach(var cert in owned)cert.Dispose();}
+    }
+}

@@ -29,7 +29,5 @@
     <Compile Include="../../SecureAffinityDraft.cs" Link="SecureAffinityDraft.cs" />
   </ItemGroup>
   <ItemGroup><Compile Include="../../ApplicationAccessPolicy.cs" Link="ApplicationAccessPolicy.cs" /></ItemGroup>
-  <ItemGroup>
-    <FrameworkReference Include="Microsoft.AspNetCore.App" />
-  </ItemGroup>
+  <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App" /></ItemGroup>
 </Project>

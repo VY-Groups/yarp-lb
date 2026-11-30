@@ -45,6 +45,35 @@ internal sealed class AdcNativeHostLifecycle : IAdcHostLifecycle
 
     public (bool GatewayReady,bool L4Ready) Probe(AdcDeploymentBundle observed)
     {
+        // SCM running / systemd Type=exec does not mean that Kestrel,
+        // QUIC, L4 and active health have finished starting. Observe the
+        // same exact snapshot and pinned identities on each bounded attempt.
+        var watch=System.Diagnostics.Stopwatch.StartNew();
+        Exception? last=null;
+        do
+        {
+            RequireAuthority();
+            try
+            {
+                var result=ProbeOnce(observed);
+                if(result.GatewayReady&&result.L4Ready)return result;
+                last=null;
+            }
+            catch(Exception ex) when(ex is InvalidOperationException or IOException or
+                System.ComponentModel.Win32Exception or ArgumentException)
+            {
+                last=ex;
+            }
+            // Authority loss is never converted into a readiness retry.
+            RequireAuthority();
+            if(watch.Elapsed>=TimeSpan.FromSeconds(30))break;
+            Thread.Sleep(250);
+        }while(watch.Elapsed<TimeSpan.FromSeconds(30));
+        if(last is not null)throw new InvalidOperationException("Native readiness not confirmed before startup deadline.",last);
+        return(false,false);
+    }
+    private (bool GatewayReady,bool L4Ready) ProbeOnce(AdcDeploymentBundle observed)
+    {
         RequireAuthority();
         if(gateway.IsStopped()||l4.IsStopped())return(false,false);
         var g=gateway.RunningIdentity();
@@ -55,15 +84,19 @@ internal sealed class AdcNativeHostLifecycle : IAdcHostLifecycle
         AdcSocketOwnership.Require(g,gatewayRows);
         AdcSocketOwnership.Require(l,l4Rows);
         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var result=policy.ReadinessFor(observed).VerifyAsync(observed.Plan,deadline.Token).GetAwaiter().GetResult();
+        var probes=policy.ReadinessFor(observed);
+        var result=probes.VerifyAsync(observed.Plan,deadline.Token).GetAwaiter().GetResult();
         var management=policy.VerifyManagement(observed);
+        using var isolationDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var isolation=result.GatewayReady&&management&&
+            probes.VerifyQuicManagementIsolationAsync(observed.Plan,isolationDeadline.Token).GetAwaiter().GetResult();
         RequireAuthority();
         if(gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l)
             throw new InvalidOperationException("Engine process changed during application probes.");
         AdcSocketOwnership.Require(g,gatewayRows);
         AdcSocketOwnership.Require(l,l4Rows);
         RequireAuthority();
-        return(result.GatewayReady&&management,result.L4Ready);
+        return(result.GatewayReady&&management&&isolation,result.L4Ready);
     }
 }
 
@@ -74,17 +107,19 @@ internal sealed class AdcNativeDeployment
 {
     private readonly AdcDeploymentCoordinator coordinator;
     internal AdcNativeDeployment(string journalDirectory,string backupDirectory,
-        string manifestPath,string gatewayPath,string l4Path,string localNode,
+        string manifestPath,string gatewayPath,string l4Path,string listenerSettingsPath,string localNode,
         IReadOnlyDictionary<string,string> pinnedKeys,IAdcDeploymentHostPolicy policy,
         Pin gatewayPin,Pin l4Pin,TimeSpan nativeTimeout)
     {
         var host=new AdcNativeHostLifecycle(policy,gatewayPin,l4Pin,nativeTimeout);
-        var files=new AdcFileDeploymentRuntime(host,manifestPath,gatewayPath,l4Path);
+        var files=new AdcFileDeploymentRuntime(host,manifestPath,gatewayPath,l4Path,listenerSettingsPath);
         coordinator=new(new AdcDeploymentJournal(journalDirectory),new AdcDeploymentBackupStore(backupDirectory),
             files,localNode,new Dictionary<string,string>(pinnedKeys,StringComparer.Ordinal));
     }
     internal AdcDeploymentJournal.State Deploy(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
         IEnumerable<string> approvedRouteReferences,FleetConfigSignature.SignedV2 grant)=>
         coordinator.Deploy(transaction,before,after,approvedRouteReferences,grant);
-    internal AdcDeploymentJournal.State Recover(string transaction,long sequence)=>coordinator.Recover(transaction,sequence);
+    internal AdcDeploymentJournal.State Recover(string transaction,long sequence,
+        Func<(AdcDeploymentBundle Before,AdcDeploymentBundle After)>? undispatched=null,
+        IEnumerable<string>? routeReferences=null)=>coordinator.Recover(transaction,sequence,undispatched,routeReferences);
 }

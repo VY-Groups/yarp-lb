@@ -120,8 +120,10 @@ using (var configDoc=JsonDocument.Parse(File.ReadAllBytes(configFile)))
     // Corrupt the plan with a genuine cross-engine conflict and require the
     // shipping engine to exit before binding any socket or reporting readiness.
     var invalidFile=Path.Combine(scratch,"invalid-adc-listener-plan.json");
+    // A distinct data IP is still a conflict because MsQuic owns the
+    // numeric UDP port across local addresses.
     File.WriteAllText(invalidFile,JsonSerializer.Serialize(new {Version=1,Listeners=planRows.Append(
-        new {Id="quic-conflict",Ip="127.0.0.1",Port=18443,Protocol="UDP"})}));
+        new {Id="quic-conflict",Ip="127.0.0.3",Port=18443,Protocol="UDP"})}));
     var badInfo=new ProcessStartInfo("dotnet") {WorkingDirectory=Path.GetDirectoryName(dll)!,
         UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
     badInfo.ArgumentList.Add(dll); badInfo.ArgumentList.Add(configFile);
@@ -131,9 +133,11 @@ using (var configDoc=JsonDocument.Parse(File.ReadAllBytes(configFile)))
     using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(15));
     try { await bad.WaitForExitAsync(deadline.Token); }
     catch { if(!bad.HasExited)bad.Kill(true); throw; }
-    if(bad.ExitCode==0 || (await badOut).Contains("L4_ENGINE_READY") ||
-        !(await badErr).Contains("ADC listener transport conflict"))
-        throw new Exception("Unified listener conflict was not rejected before engine readiness");
+    var rejectedOutput=await badOut; var rejectedError=await badErr;
+    if(bad.ExitCode==0 || rejectedOutput.Contains("L4_ENGINE_READY") ||
+        rejectedOutput.Contains("L4_TCP_READY") || rejectedOutput.Contains("L4_UDP_READY") ||
+        !rejectedError.Contains("ADC listener transport conflict (HTTPS3 reserves UDP port across addresses for MsQuic).",StringComparison.Ordinal))
+        throw new Exception("Unified listener conflict was not rejected before engine readiness: "+rejectedError);
     Console.WriteLine("PASS: actual L4 engine refuses conflicting HTTP3 UDP plan before readiness");
 }
 using var proxy=Process.Start(info) ?? throw new Exception("Unable to start L4 process");

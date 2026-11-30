@@ -1,5 +1,18 @@
 internal static class AdcNativeServiceControlTests
 {
+    internal static void QuiesceDisposableL4(string pinJson)
+    {
+        if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+            throw new InvalidOperationException("Native controller smoke is hosted CI only.");
+        var pin=System.Text.Json.JsonSerializer.Deserialize<AdcNativeServiceControl.Pin>(pinJson)
+            ?? throw new InvalidDataException("Missing disposable service pin.");
+        var native=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.L4,pin,()=>{},TimeSpan.FromSeconds(30));
+        native.Stop();
+        if(!native.IsStopped())throw new Exception("FAIL: failed candidate not quiescent");
+        Console.WriteLine("PASS: pinned controller quiesces real failed candidate");
+    }
+
     // Explicit disposable CI entry point: the surrounding service fixture
     // has just created GatewayCoreL4 and asserts the actual protocol traffic.
     internal static void RunDisposableL4(string manifestPath)
@@ -55,5 +68,7 @@ internal static class AdcNativeServiceControlTests
             { Thread.Sleep(150); }
         }
         Console.WriteLine("PASS: pinned native L4 service identity, refused wrong pin/no authority, real stop/start and new process/socket ownership");
+        // Keep the original healthy pin for the failed-candidate regression.
+        Console.WriteLine("ADC_L4_PIN "+System.Text.Json.JsonSerializer.Serialize(pin));
     }
 }

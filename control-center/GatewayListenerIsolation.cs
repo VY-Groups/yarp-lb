@@ -36,6 +36,7 @@ public sealed class GatewayListenerIsolation : IDisposable
     public sealed record VirtualSocket(string Id, string Ip, int Port, string Protocol, bool RequireLocalAddressPresence = false, string? VipFleetId = null, string? VipQuorumConfigPath = null, long? VipOwnershipEpoch = null, string? VipJournalDirectory = null, string? VipInterfaceId = null);
     private readonly (VirtualSocket Config, IPAddress Address)[] _virtualServices;
     public AdcListenerPlan? UnifiedPlan { get; }
+    internal string? SettingsSha256 { get; }
 
     public readonly Settings Config;
     private readonly IPAddress _traffic, _management;
@@ -45,7 +46,7 @@ public sealed class GatewayListenerIsolation : IDisposable
     private readonly TrafficCertificateRotation? _trafficCertificateRotation;
     private readonly X509Certificate2 _managementCertificate, _clientCa;
 
-    private GatewayListenerIsolation(Settings config)
+    private GatewayListenerIsolation(Settings config,AdcListenerPlan? unifiedPlan,string? settingsSha256=null)
     {
         Config = config;
         _traffic = ParseBoundIp(config.TrafficIp, "traffic");
@@ -103,7 +104,8 @@ public sealed class GatewayListenerIsolation : IDisposable
                 throw new InvalidOperationException("All sockets on a distributed VIP must share the exact same authority and epoch.");
         }
         _virtualServices = validated.ToArray();
-        UnifiedPlan = AdcListenerPlan.ReadFromEnvironment();
+        UnifiedPlan = unifiedPlan;
+        SettingsSha256 = settingsSha256;
         if (UnifiedPlan is not null)
         {
             var https = config.HttpVersion == "3" ? "HTTPS3" : "HTTPS";
@@ -261,7 +263,7 @@ public sealed class GatewayListenerIsolation : IDisposable
             var managementName = Ask("Management TLS DNS name used by clients");
             var settings = new Settings(trafficIp, trafficHttp, trafficHttps, managementIp, adminPort, metricsPort,
                 trafficPfx, trafficPass, managementPfx, managementPass, ca, pins, cidrs, connections, protocol, names);
-            using var validated = new GatewayListenerIsolation(settings);
+            using var validated = new GatewayListenerIsolation(settings,AdcListenerPlan.ReadFromEnvironment());
             var leaf = validated._managementCertificate;
             if (Uri.CheckHostName(managementName) != UriHostNameType.Dns ||
                 !leaf.Extensions.Cast<X509Extension>().Any(x => x.Oid?.Value == "2.5.29.17") ||
@@ -301,17 +303,40 @@ public sealed class GatewayListenerIsolation : IDisposable
         var path = Environment.GetEnvironmentVariable("YARP_LISTENERS_CONFIG_FILE");
         if (string.IsNullOrEmpty(path)) return null;
         CheckRegular(path, false);
+        return ParseSettings(File.ReadAllBytes(path));
+    }
+
+    private static Settings ParseSettings(byte[] bytes)
+    {
         var opts = new JsonSerializerOptions(JsonSerializerDefaults.Web) { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow };
-        return JsonSerializer.Deserialize<Settings>(File.ReadAllText(path), opts)
-                     ?? throw new InvalidOperationException("Missing listener config");
+        using var reader=new StreamReader(new MemoryStream(bytes),detectEncodingFromByteOrderMarks:true);
+        return JsonSerializer.Deserialize<Settings>(reader.ReadToEnd(),opts)
+            ?? throw new InvalidOperationException("Missing listener config");
+    }
+
+    // The same constructor used by shipping startup: exact plan, sockets,
+    // certificates, credential files, management isolation and QUIC support.
+    internal static void ValidateDeploymentSettings(AdcDeploymentBundle bundle)
+    {
+        var bytes=bundle.GatewayListenerSettingsBytes() ??
+            throw new InvalidDataException("Native deployment requires exact gateway listener settings.");
+        using var validation=new GatewayListenerIsolation(ParseSettings(bytes),bundle.Plan,
+            Convert.ToHexString(SHA256.HashData(bytes)));
     }
 
     public static GatewayListenerIsolation? FromEnvironment()
     {
-        var config = ReadSettingsFromEnvironment();
-        if (config is null && AdcListenerPlan.ReadFromEnvironment() is not null)
-            throw new InvalidOperationException("Unified ADC listener plan requires isolated gateway listeners.");
-        return config is null ? null : new GatewayListenerIsolation(config);
+        var path=Environment.GetEnvironmentVariable("YARP_LISTENERS_CONFIG_FILE");
+        var plan=AdcListenerPlan.ReadFromEnvironment();
+        if(string.IsNullOrEmpty(path))
+        {
+            if(plan is not null)
+                throw new InvalidOperationException("Unified ADC listener plan requires isolated gateway listeners.");
+            return null;
+        }
+        CheckRegular(path,false);
+        var bytes=File.ReadAllBytes(path);
+        return new GatewayListenerIsolation(ParseSettings(bytes),plan,Convert.ToHexString(SHA256.HashData(bytes)));
     }
 
     private bool ClientAllowed(X509Certificate2? certificate)

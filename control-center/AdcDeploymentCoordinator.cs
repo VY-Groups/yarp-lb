@@ -12,11 +12,13 @@ using Phase = AdcDeploymentJournal.Phase;
 internal sealed class AdcDeploymentBundle
 {
     private readonly byte[] planBytes, gatewayBytes, l4Bytes;
+    private readonly byte[]? gatewayListenerSettingsBytes;
     internal AdcListenerPlan Plan { get; }
     internal Snapshot Identity { get; }
     internal byte[] PlanBytes() => (byte[])planBytes.Clone();
     internal byte[] GatewayBytes() => (byte[])gatewayBytes.Clone();
     internal byte[] L4Bytes() => (byte[])l4Bytes.Clone();
+    internal byte[]? GatewayListenerSettingsBytes() => gatewayListenerSettingsBytes is null ? null : (byte[])gatewayListenerSettingsBytes.Clone();
     private static byte[] Copy(byte[] bytes, int max)
     {
         if (bytes is null || bytes.Length < 1 || bytes.Length > max)
@@ -25,11 +27,15 @@ internal sealed class AdcDeploymentBundle
     }
     private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
-    internal AdcDeploymentBundle(byte[] plan, byte[] gateway, byte[] l4, string approvedRevision)
+    internal AdcDeploymentBundle(byte[] plan, byte[] gateway, byte[] l4, string approvedRevision,
+        byte[]? gatewayListenerSettings = null)
     {
         planBytes = Copy(plan, 65536);
         gatewayBytes = Copy(gateway, 262144);
         l4Bytes = Copy(l4, 262144);
+        gatewayListenerSettingsBytes = gatewayListenerSettings is null ? null : Copy(gatewayListenerSettings, 65536);
+        if(gatewayListenerSettingsBytes is not null && JsonNode.Parse(gatewayListenerSettingsBytes) is not JsonObject)
+            throw new InvalidDataException("Gateway listener settings must be a JSON object.");
         if (!FleetRolloutJournal.IsDigest(approvedRevision))
             throw new InvalidDataException("Invalid approved revision.");
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
@@ -39,7 +45,8 @@ internal sealed class AdcDeploymentBundle
         if (JsonNode.Parse(gatewayBytes) is not JsonObject || JsonNode.Parse(l4Bytes) is not JsonObject l4Config)
             throw new InvalidDataException("Both engine configurations must be JSON objects.");
         Plan.RequireL4(l4Config);
-        Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision, Digest(planBytes));
+        Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision, Digest(planBytes),
+            gatewayListenerSettingsBytes is null ? null : Digest(gatewayListenerSettingsBytes));
     }
 }
 
@@ -105,18 +112,23 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
     internal State Deploy(string transaction, AdcDeploymentBundle before, AdcDeploymentBundle after,
         IEnumerable<string> approvedRouteReferences, FleetConfigSignature.SignedV2 envelope)
     {
-        using var authority = runtime.AcquireAuthority();
         if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
             throw new InvalidOperationException("Invalid, expired or wrong-target deployment signature.");
-        runtime.Validate(before);
-        runtime.Validate(after);
-        if (!Ready(runtime.Observe(),before.Identity))
-            throw new InvalidOperationException("Actual deployment baseline is not verified.");
+        using var authority = runtime.AcquireAuthority();
+        // Persist reversible intent immediately under authority. All later
+        // pre-dispatch failures use the Prepared-only recovery path.
         var state = journal.Begin(transaction,envelope.Sequence,before.Plan,after.Plan,
             approvedRouteReferences,before.Identity,after.Identity);
         try
         {
+            if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                throw new InvalidOperationException("Deployment authorization expired during authority acquisition.");
+            runtime.Validate(before);
+            runtime.Validate(after);
+            if (!Ready(runtime.Observe(),before.Identity))
+                throw new InvalidOperationException("Actual deployment baseline is not verified.");
             backups.Store(transaction,envelope.Sequence,before);
             // Read back before any side effects and require identical bytes.
             var backup = backups.Load(transaction,envelope.Sequence,before.Identity);
@@ -142,9 +154,30 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
 
     // Recovery only compensates a previously persisted intent. It never
     // applies a new candidate or bypasses the runtime's authority requirement.
-    internal State Recover(string transaction, long sequence)
+    internal State Recover(string transaction, long sequence,
+        Func<(AdcDeploymentBundle Before,AdcDeploymentBundle After)>? undispatched=null,
+        IEnumerable<string>? routeReferences=null)
     {
         using var authority = runtime.AcquireAuthority();
+        var previous=journal.Read();
+        if(previous is null||previous.Transaction!=transaction||previous.Sequence!=sequence)
+        {
+            // A crash between the durable acquisition receipt and Begin
+            // may leave no exact journal. Never apply or restore files here.
+            // The shipping recovery-only policy requires the original fence.
+            if(undispatched is null||routeReferences is null||
+                (previous is not null &&
+                 (previous.Phase is not (Phase.Committed or Phase.RolledBack)||
+                  previous.Sequence>=sequence||previous.Transaction==transaction)))
+                throw new InvalidOperationException("Missing or conflicting deployment intent.");
+            var (before,after)=undispatched();
+            runtime.Validate(before);
+            var observed=runtime.Observe();
+            if(!Ready(observed,before.Identity))
+                throw new InvalidOperationException("Undispatched baseline changed; manual investigation required.");
+            var prepared=journal.Begin(transaction,sequence,before.Plan,after.Plan,routeReferences,before.Identity,after.Identity);
+            return Move(prepared,Phase.RolledBack,observed);
+        }
         return RecoverUnderAuthority(transaction,sequence);
     }
 
@@ -168,8 +201,16 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
         if (state.Phase != Phase.RollingBack) state = Move(state,Phase.RollingBack);
         Observation? actual = null;
         try { actual = runtime.Observe(); }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException)
-        { /* Partial application can leave unreadable or incompatible files. */ }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or
+            InvalidOperationException or System.ComponentModel.Win32Exception or
+            OperationCanceledException)
+        {
+            // A failed process/socket/readiness inspection is not evidence of
+            // successful restoration. Revalidate the pinned backup and the
+            // live authority before any compensation. The native runtime
+            // independently asserts authority at validation and every mutation;
+            // quorum loss therefore leaves RollingBack unresolved.
+        }
         if (actual is not null && Ready(actual,state.Before)) return Move(state,Phase.RolledBack,actual);
         var backup = backups.Load(transaction,sequence,state.Before);
         runtime.Validate(backup);

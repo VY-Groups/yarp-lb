@@ -188,11 +188,39 @@ internal sealed class AdcNativeServiceControl
     {
         var initial=Read();
         if(start&&Running(initial)){_ = RunningIdentity();return;}
-        if(!start&&Stopped(initial))return;
         if(start&&!Stopped(initial))throw new InvalidOperationException("Service is not confirmed stopped.");
-        // A non-stopped failed or transitional process is not an owned
-        // running process. Refuse mutation rather than kill blindly.
-        if(!start)_ = RunningIdentity();
+        if(!start)
+        {
+            // A failed candidate can be queued for an automatic systemd
+            // restart, or still be completing an SCM/systemd transition.
+            // Never rewrite its files until the manager confirms stopped.
+            // No PID kill: only stop the exact pinned, fixed native service.
+            var settle=Stopwatch.StartNew();
+            while(true)
+            {
+                if(Stopped(initial))return;
+                if(Running(initial)){_ = RunningIdentity();break;}
+                if(!Windows&&initial.Pid==0&&initial.State=="activating/auto-restart")
+                {
+                    // No current process to identify. A manager-level stop
+                    // cancels its pending restart job under the same pin.
+                    var confirmed=Read();
+                    if(confirmed==initial)break;
+                    initial=confirmed;
+                    if(settle.Elapsed>=timeout)
+                        throw new InvalidOperationException("Native service restart state did not settle.");
+                    continue;
+                }
+                if(!(Windows?initial.State is "Start Pending" or "Stop Pending":
+                    initial.State.StartsWith("activating/",StringComparison.Ordinal)||
+                    initial.State.StartsWith("deactivating/",StringComparison.Ordinal)))
+                    throw new InvalidOperationException("Native service state is not safely stoppable.");
+                if(settle.Elapsed>=timeout)
+                    throw new InvalidOperationException("Native service transition not confirmed before stop.");
+                Thread.Sleep(150);
+                initial=Read();
+            }
+        }
         requireAuthority();
         var name=Name(engine);
         _=Windows?Run(Sc(),[start?"start":"stop",name],timeout):

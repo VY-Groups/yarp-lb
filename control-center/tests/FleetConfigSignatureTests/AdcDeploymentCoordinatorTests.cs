@@ -9,20 +9,28 @@ internal static class AdcDeploymentCoordinatorTests
     private sealed class Fixture(AdcDeploymentBundle initial) : IAdcDeploymentRuntime
     {
         internal AdcDeploymentBundle Active = initial;
-        internal int Restarts;
+        internal int Restarts, Acquisitions;
+        internal bool ThrowUnreadyObservation, LoseAuthorityOnCandidate, AuthorityLost;
         internal bool FailCandidate, FailRollback, Ready = true, Held;
         private sealed class Lease(Fixture owner) : IDisposable { public void Dispose() => owner.Held=false; }
         public IDisposable AcquireAuthority()
         {
             if (Held) throw new InvalidOperationException("authority already held");
-            Held=true; return new Lease(this);
+            Acquisitions++; Held=true; return new Lease(this);
         }
-        private void RequireAuthority() { if (!Held) throw new InvalidOperationException("missing authority"); }
+        private void RequireAuthority() { if (!Held || AuthorityLost) throw new InvalidOperationException("missing authority"); }
         public void Validate(AdcDeploymentBundle bundle) => RequireAuthority();
-        public Observation Observe() { RequireAuthority(); return new(Active.Identity,Ready,Ready); }
+        public Observation Observe()
+        {
+            RequireAuthority();
+            if(ThrowUnreadyObservation&&!Ready)
+                throw new InvalidOperationException("native socket ownership or process readiness unconfirmed");
+            return new(Active.Identity,Ready,Ready);
+        }
         public void ReplaceAndRestart(AdcDeploymentBundle bundle)
         {
             RequireAuthority(); Restarts++; Active=bundle; Ready=false;
+            if(LoseAuthorityOnCandidate&&bundle.Identity!=initial.Identity) AuthorityLost=true;
             if (bundle.Identity == initial.Identity ? FailRollback : FailCandidate)
                 throw new InvalidOperationException("injected restart failure after file replacement");
             Ready=true;
@@ -67,6 +75,18 @@ internal static class AdcDeploymentCoordinatorTests
         Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,Bundle(19001,"{ }"),signed,now),"exact gateway byte tamper rejected");
         Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed with {Sequence=2},now),"sequence tamper rejected");
         Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now+121),"expired authorization rejected");
+        var fourBefore=new AdcDeploymentBundle(before.PlanBytes(),before.GatewayBytes(),before.L4Bytes(),revision,
+            Encoding.UTF8.GetBytes("{\"port\":19000}"));
+        var fourAfter=new AdcDeploymentBundle(after.PlanBytes(),after.GatewayBytes(),after.L4Bytes(),revision,
+            Encoding.UTF8.GetBytes("{\"port\":19001}"));
+        var fourSigned=AdcDeploymentAuthorization.Sign(privatePem,id,node,fourBefore,fourAfter,1,now+120);
+        Must(AdcDeploymentAuthorization.Verify(pinned,id,node,fourBefore,fourAfter,fourSigned,now),"four-file exact signed authorization valid");
+        var tampered=new AdcDeploymentBundle(after.PlanBytes(),after.GatewayBytes(),after.L4Bytes(),revision,
+            Encoding.UTF8.GetBytes("{ \"port\":19001}"));
+        Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,fourBefore,tampered,fourSigned,now),
+            "fourth-file exact-byte tamper refused");
+        Must(!AdcDeploymentAuthorization.Verify(pinned,id,node,fourBefore,after,fourSigned,now),
+            "fourth-file omission refused");
         var clone=after.GatewayBytes(); clone[0]=0;
         Must(AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now),"bundle bytes cannot be mutated via accessor");
         var dir=Path.Combine(Path.GetTempPath(),"adc-coordinator-"+Guid.NewGuid().ToString("N"));
@@ -84,8 +104,8 @@ internal static class AdcDeploymentCoordinatorTests
             var backups=new AdcDeploymentBackupStore(dir);
             var coordinator=new AdcDeploymentCoordinator(journal,backups,runtime,node,pinned);
             Reject(()=>coordinator.Deploy(id,before,after,[],signed with {Sequence=2}),"invalid signature refuses mutation");
-            Must(runtime.Restarts==0 && !Directory.EnumerateFiles(dir,"rollout_*.json").Any() && journal.Read() is null,"invalid grant leaves no side effects");
-            runtime.FailCandidate=true;
+            Must(runtime.Acquisitions==0 && runtime.Restarts==0 && !Directory.EnumerateFiles(dir,"rollout_*.json").Any() && journal.Read() is null,"invalid grant leaves no side effects");
+            runtime.FailCandidate=true; runtime.ThrowUnreadyObservation=true;
             Reject(()=>coordinator.Deploy(id,before,after,[],signed),"candidate failure reported despite successful rollback");
             Must(journal.Read()?.Phase==Phase.RolledBack && runtime.Active.Identity==before.Identity &&
                 runtime.Ready && runtime.Restarts==2,"partial apply compensated to exact prior state");
@@ -99,9 +119,27 @@ internal static class AdcDeploymentCoordinatorTests
             Must(coordinator.Recover(second,2).Phase==Phase.RolledBack && runtime.Ready,"reopened coordinator recovers incomplete intent");
             var third="rollout_2123456789ABCDEF01234567";
             var signed3=AdcDeploymentAuthorization.Sign(privatePem,third,node,before,after,3,now+120);
-            Must(coordinator.Deploy(third,before,after,[],signed3).Phase==Phase.Committed &&
+            runtime.FailCandidate=true;runtime.LoseAuthorityOnCandidate=true;
+            int priorRestarts=runtime.Restarts;
+            Reject(()=>coordinator.Deploy(third,before,after,[],signed3),"lost authority prevents compensation");
+            Must(journal.Read()?.Phase==Phase.RollingBack && runtime.Restarts==priorRestarts+1,
+                "lost authority retains unresolved intent without rollback mutation");
+            runtime.AuthorityLost=false;runtime.LoseAuthorityOnCandidate=false;runtime.FailCandidate=false;
+            Must(coordinator.Recover(third,3).Phase==Phase.RolledBack&&runtime.Ready,"restored authority permits verified compensation");
+            var fourth="rollout_3123456789ABCDEF01234567";
+            var signed4=AdcDeploymentAuthorization.Sign(privatePem,fourth,node,before,after,4,now+120);
+            Must(coordinator.Deploy(fourth,before,after,[],signed4).Phase==Phase.Committed &&
                 runtime.Active.Identity==after.Identity && runtime.Ready,"verified new snapshot commits");
-            Reject(()=>coordinator.Deploy(third,before,after,[],signed3),"replayed or stale deployment refused");
+            Reject(()=>coordinator.Deploy(fourth,before,after,[],signed4),"replayed or stale deployment refused");
+            var fifth="rollout_4123456789ABCDEF01234567";
+            int mutations=runtime.Restarts;
+            runtime.Ready=false;
+            Reject(()=>coordinator.Recover(fifth,5,()=>(after,before),[]),"no-intent recovery refuses unready baseline");
+            Must(journal.Read()?.Transaction==fourth&&runtime.Restarts==mutations,"unready recovery preserves previous terminal journal and files");
+            runtime.Ready=true;
+            Must(coordinator.Recover(fifth,5,()=>(after,before),[]).Phase==Phase.RolledBack &&
+                runtime.Active.Identity==after.Identity&&runtime.Restarts==mutations,
+                "verified no-dispatch recovery records rollback without service or file mutation");
             Must(!runtime.Held,"authority released on all paths");
         }
         finally { Directory.Delete(root,true); }

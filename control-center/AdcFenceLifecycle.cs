@@ -41,7 +41,7 @@ internal sealed class AdcRaftFence(FleetQuorum quorum):IAdcFenceTransport
 internal sealed class AdcFenceLifecycle
 {
     private sealed record Record(int Schema,string Node,string Transaction,long Sequence,
-        long MinimumEpoch,long Epoch,string? Outcome,bool Released);
+        long MinimumEpoch,long Epoch,string? Outcome,bool Released,string ApprovalSha256);
     private readonly string directory;
     private readonly AdcHostApproval approval;
     private readonly IAdcFenceTransport transport;
@@ -61,7 +61,7 @@ internal sealed class AdcFenceLifecycle
         if(!Path.Exists(path))return null;
         var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"ADC fence receipt",8192,requireSingleLink:true);
         var r=JsonSerializer.Deserialize<Record>(bytes,Json);
-        if(r is null||r.Schema!=1||r.Node!=a.Node||r.Transaction!=a.Transaction||r.Sequence!=a.Sequence||
+        if(r is null||r.Schema!=2||r.ApprovalSha256!=approval.Digest||r.Node!=a.Node||r.Transaction!=a.Transaction||r.Sequence!=a.Sequence||
             r.MinimumEpoch!=a.MinimumFenceEpoch||r.Epoch<0||
             (r.Epoch!=0&&r.Epoch<=r.MinimumEpoch)||
             (r.Outcome is not null && (r.Epoch==0||r.Outcome is not ("activated" or "rolled-back")))||
@@ -90,14 +90,15 @@ internal sealed class AdcFenceLifecycle
         finally{if(File.Exists(tmp))File.Delete(tmp);}
     }
 
-    internal void Acquire()
+    internal void Acquire(bool recoveryOnly=false)
     {
         var a=approval.Read();
         var r=Read(a);
         if(r?.Outcome is not null)throw new InvalidOperationException("Terminal fence cannot be acquired again.");
         if(r is null)
         {
-            r=new(1,a.Node,a.Transaction,a.Sequence,a.MinimumFenceEpoch,0,null,false);
+            if(recoveryOnly)throw new InvalidOperationException("Recovery requires an existing durable acquisition receipt.");
+            r=new(2,a.Node,a.Transaction,a.Sequence,a.MinimumFenceEpoch,0,null,false,approval.Digest);
             Save(a,r,create:true);
             // Persist before dispatch. Failure may mean an unknown CAS
             // result; leave intent and recover only the exact owner later.

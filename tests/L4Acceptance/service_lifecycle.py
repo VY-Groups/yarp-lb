@@ -133,7 +133,7 @@ with tempfile.TemporaryDirectory(prefix="adc-l4-svc-") as temp, sock(socket.SOCK
             if not user.isidentifier() and "-" not in user: raise RuntimeError("unexpected runner identity")
             for value in (str(dotnet),str(bin_dir),str(config),str(manifest)):
                 if any(c in value for c in "\n\r\"%"): raise RuntimeError("unsupported fixture path")
-            unit=("[Service]\nType=exec\nUser="+user+"\nRestart=no\nTimeoutStopSec=25\n"
+            unit=("[Service]\nType=exec\nUser="+user+"\nRestart=on-failure\nRestartSec=20s\nTimeoutStopSec=25\n"
                   +f'ExecStart="{dotnet}" "{bin_dir / "L4Proxy.dll"}" "{config}"\n'
                   +f'Environment="GATEWAYCORE_ADC_LISTENER_PLAN_FILE={manifest}"\n')
             staged=root/"test.service"; staged.write_text(unit)
@@ -150,6 +150,11 @@ with tempfile.TemporaryDirectory(prefix="adc-l4-svc-") as temp, sock(socket.SOCK
             args=["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT"]+args
         result=run(args)
         print(result.stdout,flush=True)
+        pins=[line.removeprefix("ADC_L4_PIN ") for line in result.stdout.splitlines() if line.startswith("ADC_L4_PIN ")]
+        if len(pins)!=1: raise RuntimeError("missing exact healthy fixture service pin")
+        quiesce=[dotnet,str(controller),"--disposable-native-l4-quiesce",pins[0]]
+        if not windows:
+            quiesce=["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT"]+quiesce
         wait(lambda:traffic(tcp,udp),"native controller restarted service TCP/UDP")
         stop(); wait(stopped,"service stop"); wait(lambda:released(tcp,udp),"listener release")
         print("PASS: native service stop releases TCP and UDP admission",flush=True)
@@ -158,7 +163,23 @@ with tempfile.TemporaryDirectory(prefix="adc-l4-svc-") as temp, sock(socket.SOCK
         with sock(socket.SOCK_STREAM) as blocked:
             blocked.listen()
             files(blocked.getsockname()[1])
-            start(); wait(stopped,"conflicting candidate rejected")
+            start()
+            if windows:
+                wait(stopped,"conflicting candidate rejected")
+            else:
+                # The stock units restart on failure. Require real manager
+                # evidence of a scheduled restart before exercising Stop.
+                def auto_restart():
+                    state=run(["systemctl","show",name,"--property=SubState","--value"]).stdout.strip()
+                    return state=="auto-restart"
+                wait(auto_restart,"conflicting candidate scheduled automatic restart")
+            result=run(quiesce)
+            print(result.stdout,flush=True)
+            wait(stopped,"native controller quiesced failed candidate")
+            if not windows:
+                # Check the pending restart was canceled, not merely delayed.
+                state=run(["systemctl","show",name,"--property=SubState","--value"]).stdout.strip()
+                if state not in ("dead","failed"): raise RuntimeError("restart job still pending: "+state)
         config.write_bytes(original[0]); manifest.write_bytes(original[1])
         if (config.read_bytes(),manifest.read_bytes())!=original: raise RuntimeError("restore bytes differ")
         result=start()

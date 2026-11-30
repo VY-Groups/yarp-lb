@@ -180,7 +180,11 @@ internal static class TrafficHttp3Acceptance
         var builder = WebApplication.CreateBuilder();
         builder.Logging.SetMinimumLevel(LogLevel.Warning);
         var port = GetAvailableDualTransportPort();
-        builder.WebHost.ConfigureKestrel(options => options.Listen(IPAddress.Loopback, port, listen =>
+        int httpPort; do { httpPort=GetAvailableDualTransportPort(); } while(httpPort==port);
+        builder.WebHost.ConfigureKestrel(options =>
+        {
+            options.Listen(IPAddress.Loopback,httpPort,listen=>listen.Protocols=Microsoft.AspNetCore.Server.Kestrel.Core.HttpProtocols.Http1);
+            options.Listen(IPAddress.Loopback, port, listen =>
         {
             listen.Protocols = TrafficHttpProtocols.Parse("3");
             listen.UseHttps(new HttpsConnectionAdapterOptions
@@ -189,7 +193,8 @@ internal static class TrafficHttp3Acceptance
                 SslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                 HandshakeTimeout = TimeSpan.FromSeconds(10)
             });
-        }));
+        });
+        });
         await using var app = builder.Build();
         app.MapGet("/protocol", (HttpContext context) => Results.Text(context.Request.Protocol));
         await app.StartAsync();
@@ -225,6 +230,71 @@ internal static class TrafficHttp3Acceptance
         await AssertProtocolAsync(HttpVersion.Version11, "HTTP/1.1");
         await AssertProtocolAsync(HttpVersion.Version20, "HTTP/2");
         await AssertProtocolAsync(HttpVersion.Version30, "HTTP/3");
+        // Exercise the shipping ADC readiness checker, not merely the
+        // existing permissive test client. Trust only the fixture certificate,
+        // require normal name/chain verification plus the exact leaf pin.
+        var plan=AdcListenerPlan.Create(new(1,[
+            new("gateway-http","127.0.0.1",httpPort,"HTTP"),
+            new("gateway-https","127.0.0.1",port,"HTTPS3"),
+            new("gateway-admin","127.0.0.2",19443,"ADMIN"),
+            new("gateway-metrics","127.0.0.2",19444,"METRICS")]));
+        byte[] Body(string text)=>System.Text.Encoding.UTF8.GetBytes(text);
+        var rows=new AdcProtocolReadiness.Probe[]{
+            new("gateway-http","/protocol",[],Body("HTTP/1.1")),
+            new("gateway-https","/protocol",[],Body("HTTP/3"),
+                Convert.ToHexString(SHA256.HashData(testCertificate.Certificate.RawData)),testCertificate.Certificate)};
+        using var adcDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var actual=await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(5),Console.WriteLine).VerifyAsync(plan,adcDeadline.Token);
+        Check(actual.GatewayReady,"actual ADC HTTP/3 probe passes with pinned TLS and exact protocol");
+        var isolatedPlan=AdcListenerPlan.Create(new(1,[
+            new("gateway-http","127.0.0.1",httpPort,"HTTP"),
+            new("gateway-https","127.0.0.1",port,"HTTPS3"),
+            new("gateway-admin","::1",19443,"ADMIN"),
+            new("gateway-metrics","::1",19444,"METRICS")]));
+        var isolationChecker=new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(5),Console.WriteLine);
+        using(var isolationDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+            Check(await isolationChecker.VerifyQuicManagementIsolationAsync(isolatedPlan,isolationDeadline.Token),
+                "actual QUIC address filter denies management IP between two authenticated h3 handshakes");
+        // Deliberately expose a raw h3 listener on the management address
+        // at the same numeric UDP port, presenting the original traffic
+        // certificate. The production checker must refuse this exposure.
+        await using(var exposed=await QuicListener.ListenAsync(new QuicListenerOptions
+        {
+            ListenEndPoint=new IPEndPoint(IPAddress.IPv6Loopback,port),
+            ApplicationProtocols=[SslApplicationProtocol.Http3],
+            ConnectionOptionsCallback=(_,_,_)=>ValueTask.FromResult(new QuicServerConnectionOptions
+            {
+                DefaultStreamErrorCode=0x100,DefaultCloseErrorCode=0x100,
+                ServerAuthenticationOptions=new SslServerAuthenticationOptions
+                {ApplicationProtocols=[SslApplicationProtocol.Http3],ServerCertificate=testCertificate.Certificate}
+            })
+        }))
+        {
+            using var exposedDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var accepting=exposed.AcceptConnectionAsync(exposedDeadline.Token).AsTask();
+            try
+            {
+                Check(!await isolationChecker.VerifyQuicManagementIsolationAsync(isolatedPlan,exposedDeadline.Token),
+                    "real exposed management h3 listener prevents isolation acceptance");
+                await using var accepted=await accepting;
+                Check(accepted.NegotiatedApplicationProtocol==SslApplicationProtocol.Http3,
+                    "negative control received actual management h3 handshake");
+            }
+            finally
+            {
+                exposedDeadline.Cancel();
+                if(!accepting.IsCompletedSuccessfully)
+                    try{await accepting;}catch(OperationCanceledException){}catch(QuicException){}
+            }
+        }
+        rows[1]=rows[1] with{CertificateSha256=new string('A',64)};
+        using(var wrongIsolationDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(20)))
+            Check(!await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(5),Console.WriteLine)
+                .VerifyQuicManagementIsolationAsync(isolatedPlan,wrongIsolationDeadline.Token),
+                "wrong certificate pin cannot establish QUIC isolation");
+        var wrong=await new AdcProtocolReadiness(rows,TimeSpan.FromSeconds(5),Console.WriteLine).VerifyAsync(plan,adcDeadline.Token);
+        Check(!wrong.GatewayReady,"actual ADC HTTP/3 probe rejects wrong pin");
+        Console.WriteLine("ADC_HTTP3_READINESS_ACCEPTANCE_PASS");
         Console.WriteLine("PASS: real TLS listener accepted HTTP/1.1, HTTP/2 and QUIC HTTP/3");
     }
 

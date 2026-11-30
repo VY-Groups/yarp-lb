@@ -28,7 +28,7 @@ internal sealed class AdcProtocolReadiness
             if(probe is null || !System.Text.RegularExpressions.Regex.IsMatch(probe.Id,@"\A[A-Za-z0-9_-]{1,64}\z") ||
                 probe.Request is null || probe.Request.Length>512 ||
                 probe.Expected is not {Length:>=1 and <=4096} ||
-                (probe.CertificateSha256 is not null && !FleetRolloutJournal.IsDigest(probe.CertificateSha256)) ||
+                (probe.CertificateSha256 is not null && !System.Text.RegularExpressions.Regex.IsMatch(probe.CertificateSha256,@"\A[A-F0-9]{64}\z")) ||
                 !probes.TryAdd(probe.Id,probe with {Request=(byte[])probe.Request.Clone(),Expected=(byte[])probe.Expected.Clone()}))
                 throw new InvalidDataException("Invalid or duplicate readiness probe.");
         }
@@ -106,7 +106,7 @@ internal sealed class AdcProtocolReadiness
                     VersionPolicy=HttpVersionPolicy.RequestVersionExact
                 };
                 using var reply=await client.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,token);
-                if(reply.StatusCode!=HttpStatusCode.OK) return false;
+                if(reply.StatusCode!=HttpStatusCode.OK||reply.Version!=request.Version) return false;
                 using var body=await reply.Content.ReadAsStreamAsync(token);
                 var received=new byte[p.Expected.Length];
                 await body.ReadExactlyAsync(received,token);
@@ -135,6 +135,94 @@ internal sealed class AdcProtocolReadiness
         catch(Exception e) when(e is IOException or SocketException or HttpRequestException or
             System.Security.Authentication.AuthenticationException or PlatformNotSupportedException)
         { diagnostic?.Invoke(entry.Id+": "+e.GetType().Name+" / "+e.InnerException?.GetType().Name); return false; }
+    }
+
+    private enum QuicAdmission { Accepted, NoListener, Unverified }
+
+    // MsQuic dispatches by local destination IP AND ALPN. An unmatched
+    // listener returns no_application_protocol, surfaced by .NET as a
+    // plain AuthenticationException without a numeric status. Never accept
+    // other TLS failures or a certificate callback as proof of isolation.
+    private async Task<QuicAdmission> CheckQuicAdmission(AdcListenerPlan.Entry entry,
+        IPAddress destination,Probe p,CancellationToken cancel)
+    {
+        using var deadline=CancellationTokenSource.CreateLinkedTokenSource(cancel);
+        deadline.CancelAfter(timeout);
+        bool certificateSeen=false,certificateAccepted=false;
+        var tls=new System.Net.Security.SslClientAuthenticationOptions
+        {
+            TargetHost=entry.Ip,
+            ApplicationProtocols=[System.Net.Security.SslApplicationProtocol.Http3],
+            RemoteCertificateValidationCallback=(_,cert,_,errors)=>
+            {
+                certificateSeen=true;
+                return certificateAccepted=CertificateMatches(cert,errors,p);
+            }
+        };
+        if(p.CustomRoot is not null)
+        {
+            var chain=new X509ChainPolicy{TrustMode=X509ChainTrustMode.CustomRootTrust,
+                RevocationMode=X509RevocationMode.NoCheck};
+            chain.CustomTrustStore.Add(p.CustomRoot);
+            chain.ApplicationPolicy.Add(new Oid("1.3.6.1.5.5.7.3.1"));
+            tls.CertificateChainPolicy=chain;
+        }
+        // .NET currently exposes this specific ALPN error only as a resource
+        // message. Scope the UI culture to this async operation and fail
+        // closed on unknown messages/runtime changes; no broad auth catch
+        // or substring match is treated as denial.
+        var culture=System.Globalization.CultureInfo.CurrentUICulture;
+        try
+        {
+            System.Globalization.CultureInfo.CurrentUICulture=System.Globalization.CultureInfo.InvariantCulture;
+            await using var connection=await System.Net.Quic.QuicConnection.ConnectAsync(
+                new System.Net.Quic.QuicClientConnectionOptions
+                {
+                    RemoteEndPoint=new IPEndPoint(destination,entry.Port),
+                    ClientAuthenticationOptions=tls,DefaultStreamErrorCode=0x100,DefaultCloseErrorCode=0x100
+                },deadline.Token);
+            return certificateSeen&&certificateAccepted?QuicAdmission.Accepted:QuicAdmission.Unverified;
+        }
+        catch(System.Security.Authentication.AuthenticationException ex) when(!certificateSeen&&
+            string.Equals(ex.Message,"Application layer protocol negotiation error was encountered.",StringComparison.Ordinal))
+        {return QuicAdmission.NoListener;}
+        catch(OperationCanceledException) when(!cancel.IsCancellationRequested)
+        {return certificateSeen?QuicAdmission.Unverified:QuicAdmission.NoListener;}
+        catch(System.Net.Quic.QuicException ex) when(!certificateSeen&&ex.QuicError is
+            System.Net.Quic.QuicError.ConnectionRefused or System.Net.Quic.QuicError.ConnectionTimeout)
+        {return QuicAdmission.NoListener;}
+        catch(Exception ex) when(ex is System.Security.Authentication.AuthenticationException or IOException or
+            SocketException or PlatformNotSupportedException)
+        {diagnostic?.Invoke(entry.Id+": unverified QUIC admission: "+ex.GetType().Name);return QuicAdmission.Unverified;}
+        finally {System.Globalization.CultureInfo.CurrentUICulture=culture;}
+    }
+
+    internal async Task<bool> VerifyQuicManagementIsolationAsync(AdcListenerPlan plan,CancellationToken cancel)
+    {
+        var https=plan.Entries.Where(x=>x.Protocol=="HTTPS3").ToArray();
+        if(https.Length==0)return true;
+        if(!System.Net.Quic.QuicConnection.IsSupported)return false;
+        RequireCoverage(plan);
+        var management=IPAddress.Parse(plan.Entries.Single(x=>x.Protocol=="ADMIN").Ip);
+        var results=await Task.WhenAll(https.Select(async entry=>
+        {
+            var p=probes[entry.Id];
+            var traffic=IPAddress.Parse(entry.Ip);
+            // Same destination port, h3 ALPN, TLS target, trust and pin.
+            // Change only destination IP. Bracket the negative probe with
+            // fresh authenticated positive handshakes, not pooled HTTP.
+            if(await CheckQuicAdmission(entry,traffic,p,cancel)!=QuicAdmission.Accepted)return false;
+            var denied=await CheckQuicAdmission(entry,management,p,cancel);
+            if(denied!=QuicAdmission.NoListener)
+            {
+                diagnostic?.Invoke(entry.Id+": management QUIC admission not isolated: "+denied);
+                return false;
+            }
+            if(await CheckQuicAdmission(entry,traffic,p,cancel)!=QuicAdmission.Accepted)return false;
+            diagnostic?.Invoke(entry.Id+": management QUIC denied between authenticated data handshakes");
+            return true;
+        }));
+        return results.All(x=>x);
     }
 
     internal async Task<(bool GatewayReady,bool L4Ready)> VerifyAsync(AdcListenerPlan plan,CancellationToken cancel)

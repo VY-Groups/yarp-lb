@@ -1,0 +1,299 @@
+"""Hosted, disposable native Gateway + L4 transaction acceptance.
+Both real engines, local fixture authority, real signed four-file coordinator,
+real authenticated Gateway management readiness and exact HTTP/3/TCP/UDP.
+Not a commercial license, distributed authority or separate-principal test.
+"""
+import hashlib
+import http.server
+import http.cookiejar
+import json
+import os
+import pathlib
+import platform
+import secrets
+import shutil
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+
+if os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
+    raise SystemExit("REFUSED: disposable hosted runners only")
+windows=platform.system()=="Windows"
+if not windows and (platform.system()!="Linux" or os.geteuid()!=0):
+    raise SystemExit("REFUSED: disposable Linux fixture requires root")
+os.umask(0o077)
+repo=pathlib.Path(__file__).resolve().parents[2]
+dotnet=shutil.which("dotnet")
+openssl=shutil.which("openssl") or (r"C:\Program Files\Git\usr\bin\openssl.exe" if windows else None)
+if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
+controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
+commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
+if commercial and windows:raise RuntimeError("licensed quorum fixture is Linux-only")
+gateway=pathlib.Path(commercial)/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
+l4=pathlib.Path(commercial)/"l4" if commercial else repo/"artifacts/adc-native/l4"
+for binary in (controller,gateway/("GatewayCoreYarp.exe" if windows else "GatewayCoreYarp.dll"),l4/("L4Proxy.exe" if windows else "L4Proxy.dll")):
+    if not binary.is_file():raise RuntimeError("Required shipping build artifact missing: "+str(binary))
+names=["GatewayCoreYarp","GatewayCoreL4"] if windows else ["gatewaycore-yarp.service","gatewaycore-l4.service"]
+def run(args,check=True,timeout=60,env=None):
+    r=subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=timeout,env=env)
+    if check and r.returncode:
+        raise RuntimeError(f"{args[0]} failed ({r.returncode}): {r.stdout[-4000:]} {r.stderr[-4000:]}")
+    return r
+def absent(name):
+    if windows:
+        return run(["sc.exe","query",name],False).returncode==1060
+    return run(["systemctl","show",name,"--property=LoadState","--value"],False).stdout.strip()=="not-found"
+if not all(absent(n) for n in names): raise SystemExit("REFUSED: existing native service")
+def native(operation,name):
+    return run(["sc.exe",operation,name] if windows else ["systemctl",operation,name],False)
+def stopped(name):
+    if windows:
+        return "STOPPED" in run(["sc.exe","query",name],False).stdout
+    return run(["systemctl","show",name,"--property=ActiveState","--value"],False).stdout.strip() in ("inactive","failed")
+def wait(predicate,label,seconds=40):
+    end=time.monotonic()+seconds
+    while time.monotonic()<end:
+        try:
+            if predicate(): return
+        except (OSError,TimeoutError): pass
+        time.sleep(.25)
+    raise RuntimeError(label+" timed out")
+def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
+    s=socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET,kind)
+    if windows: s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+    s.bind((ip,0))
+    return s
+def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
+    with bound(kind,ip) as s:return s.getsockname()[1]
+def write(path,value):
+    path.write_bytes(json.dumps(value,separators=(",",":")).encode())
+    if not windows:path.chmod(0o600)
+def echo_tcp(s):
+    s.listen()
+    while True:
+        try: client,_=s.accept()
+        except OSError:return
+        with client:
+            client.settimeout(2)
+            try:
+                data=client.recv(1024)
+                if data:client.sendall(data)
+            except OSError:pass
+def echo_udp(s):
+    while True:
+        try:data,peer=s.recvfrom(1024);s.sendto(data,peer)
+        except OSError:return
+class Backend(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body=b"native-adc-ok"
+        self.send_response(200);self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
+    def log_message(self,*args):pass
+
+with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as tcp_backend, bound(socket.SOCK_DGRAM) as udp_backend, http.server.ThreadingHTTPServer(("127.0.0.1",0),Backend) as backend:
+    root=pathlib.Path(temp)
+    state=pathlib.Path(os.environ["ProgramData"])/"GatewayCoreYarp"/"ControlPlane" if windows else root/"state"
+    if state.exists() or (windows and state.parent.exists()):raise SystemExit("REFUSED: existing state")
+    created=[];initialized=False
+    try:
+        run([dotnet,controller,"--disposable-dual-engine","init",state,"0"])
+        initialized=True
+        cfg=state/"config";candidate=state/"candidate";sec=state/"secrets"
+        threading.Thread(target=echo_tcp,args=(tcp_backend,),daemon=True).start()
+        threading.Thread(target=echo_udp,args=(udp_backend,),daemon=True).start()
+        threading.Thread(target=backend.serve_forever,daemon=True).start()
+        def crypto(*args):run([openssl,*args])
+        crypto("req","-new","-x509","-nodes","-newkey","rsa:3072","-days","7","-subj","/CN=ADC Disposable CA",
+               "-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=keyCertSign,cRLSign",
+               "-keyout",sec/"ca.key","-out",sec/"ca.crt")
+        def issue(name,san,eku):
+            key=sec/(name+".key");csr=sec/(name+".csr");crt=sec/(name+".crt");ext=sec/(name+".ext")
+            crypto("req","-new","-newkey","rsa:2048","-nodes","-subj","/CN="+name,"-keyout",key,"-out",csr)
+            ext.write_text("subjectAltName="+san+"\nextendedKeyUsage="+eku+"\n")
+            crypto("x509","-req","-in",csr,"-CA",sec/"ca.crt","-CAkey",sec/"ca.key","-CAcreateserial",
+                   "-days","5","-sha256","-extfile",ext,"-out",crt)
+            (sec/(name+".password")).write_text(secrets.token_hex(24))
+            crypto("pkcs12","-export","-in",crt,"-inkey",key,"-certfile",sec/"ca.crt","-out",sec/(name+".pfx"),
+                   "-passout","file:"+str(sec/(name+".password")))
+        issue("traffic","IP:127.0.0.1","serverAuth")
+        issue("management","IP:::1","serverAuth")
+        issue("client","DNS:adc-ci","clientAuth")
+        if not windows:
+            crypto("req","-x509","-newkey","rsa:3072","-nodes","-days","7","-subj","/CN=ADC DP",
+                   "-addext","basicConstraints=critical,CA:FALSE","-addext","keyUsage=critical,keyEncipherment",
+                   "-keyout",sec/"dp.key","-out",sec/"dp.crt")
+            (sec/"dp.password").write_text(secrets.token_hex(24))
+            crypto("pkcs12","-export","-in",sec/"dp.crt","-inkey",sec/"dp.key","-out",sec/"dp.pfx",
+                   "-passout","file:"+str(sec/"dp.password"))
+            for f in sec.iterdir():f.chmod(0o600)
+        thumb=hashlib.sha256(ssl.PEM_cert_to_DER_cert((sec/"client.crt").read_text())).hexdigest().upper()
+        ports=[]
+        def unique(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
+            while True:
+                port=reserve(kind,ip)
+                if port not in ports:ports.append(port);return port
+        http_port,https_port,admin,metrics=unique(),unique(),unique(ip="::1"),unique(ip="::1")
+        tcp,udp,vip=unique(),unique(socket.SOCK_DGRAM),unique()
+        print(f"Native listener ports: HTTP={http_port} HTTPS3={https_port} ADMIN={admin} METRICS={metrics} TCP={tcp} UDP={udp} VIP={vip}",flush=True)
+        def files(directory,t,v,marker):
+            manifest=[{"id":i,"ip":ip,"port":port,"protocol":proto} for i,ip,port,proto in [
+                ("gateway-http","127.0.0.1",http_port,"HTTP"),("gateway-https","127.0.0.1",https_port,"HTTPS3"),
+                ("gateway-admin","::1",admin,"ADMIN"),("gateway-metrics","::1",metrics,"METRICS"),
+                ("vip-http","127.0.0.1",v,"HTTP"),("tcp","127.0.0.1",t,"TCP"),("udp","127.0.0.1",udp,"UDP")]]
+            write(directory/"manifest.json",{"version":1,"listeners":manifest})
+            settings={"trafficIp":"127.0.0.1","trafficHttpPort":http_port,"trafficHttpsPort":https_port,
+                      "managementIp":"::1","adminPort":admin,"metricsPort":metrics,
+                      "trafficPfxPath":str(sec/"traffic.pfx"),"trafficPfxPasswordFile":str(sec/"traffic.password"),
+                      "managementPfxPath":str(sec/"management.pfx"),"managementPfxPasswordFile":str(sec/"management.password"),
+                      "clientCaPemPath":str(sec/"ca.crt"),"clientThumbprints":[thumb],"allowedAdminCidrs":["::1/128"],
+                      "maxConcurrentConnections":128,"httpVersion":"3",
+                      "virtualServices":[{"id":"vip-http","ip":"127.0.0.1","port":v,"protocol":"HTTP"}]}
+            write(directory/"listeners.json",settings)
+            proxy={"Routes":{"base":{"ClusterId":"backend","Match":{"Path":"/api/{**catch-all}"}},
+                             "virtual":{"ClusterId":"backend","Match":{"Path":"/api/{**catch-all}"},
+                                        "Metadata":{"ADC.VirtualServer.Id":"vip-http"}}},
+                   "Clusters":{"backend":{"Destinations":{"a":{"Address":f"http://127.0.0.1:{backend.server_port}/"}},
+                     "HealthCheck":{"Active":{"Enabled":True,"Interval":"00:00:01","Timeout":"00:00:01",
+                                "Policy":"ConsecutiveFailures","Path":"/api/identity"}}}}}
+            write(directory/"appsettings.json",{"Logging":{"LogLevel":{"Default":"Warning"}},"FixtureMarker":marker,"ReverseProxy":proxy})
+            write(directory/"l4.json",{"Tcp":[{"Name":"tcp","ListenHost":"127.0.0.1","ListenPort":t,
+                  "Backends":[{"Host":"127.0.0.1","Port":tcp_backend.getsockname()[1]}]}],
+                  "Udp":[{"Name":"udp","ListenHost":"127.0.0.1","ListenPort":udp,
+                  "Backends":[{"Host":"127.0.0.1","Port":udp_backend.getsockname()[1]}]}]})
+        files(cfg,tcp,vip,"before")
+        common={"GATEWAYCORE_ADC_LISTENER_PLAN_FILE":str(cfg/"manifest.json"),"DOTNET_ROOT":str(pathlib.Path(dotnet).resolve().parent)}
+        gw_env={**common,"ASPNETCORE_ENVIRONMENT":"Production","YARP_CONTROL_PLANE_DIR":str(state),
+                "YARP_RUNTIME_CONFIG_PATH":str(cfg/"appsettings.json"),"YARP_LISTENERS_CONFIG_FILE":str(cfg/"listeners.json")}
+        if not windows:gw_env.update({"YARP_LINUX_DP_CERT_PFX_PATH":str(sec/"dp.pfx"),"YARP_LINUX_DP_CERT_PASSWORD_FILE":str(sec/"dp.password")})
+        l4_env=dict(common)
+        if commercial:
+            # Copy only the pinned client inventory and credentials into
+            # the root-owned fixture directory; keep runner-owned originals
+            # and private production credential validation unchanged.
+            q=json.loads(pathlib.Path(os.environ["GC_ADC_QUORUM_CONFIG"]).read_text())
+            for field in ("caFile","certFile","keyFile"):
+                dest=sec/("quorum-"+field+".pem")
+                shutil.copyfile(q[field],dest);dest.chmod(0o600);q[field]=str(dest)
+            quorum=sec/"quorum.json";write(quorum,q)
+            os.environ["GC_ADC_QUORUM_CONFIG"]=str(quorum)
+            gw_env["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=str(quorum)
+            commercial_root=pathlib.Path(commercial)
+            agent=commercial_root/"agent/GatewayCoreGatewayAgent.dll"
+            fixture=commercial_root/"fixture/OfflineLicensing.dll"
+            keys=commercial_root/"keys"
+            # Existing offline license implementation, real installation
+            # identity and signed site-bound allocation. No gate bypass.
+            def license_engine(binary,store,name,kind,feature):
+                env=dict(os.environ,GATEWAYCORE_ENGINE_LICENSE_DIR=str(store))
+                request=sec/(name+".gcr");envelope=sec/(name+".lic")
+                run([dotnet,binary,"--license-init"],env=env)
+                run([dotnet,binary,"--license-request",request],env=env)
+                run([dotnet,fixture,kind,keys,request,envelope,feature])
+                run([dotnet,binary,"--license-import",envelope],env=env)
+            license_engine(agent,state/"commercial-license","gateway","--ci-adc-fleet-license","dc")
+            l4_store=state/"l4-license"
+            license_engine(l4/"L4Proxy.dll",l4_store,"l4","--ci-engine-license","l4")
+            l4_env["GATEWAYCORE_ENGINE_LICENSE_DIR"]=str(l4_store)
+        def install(name,app,exe,env,args=()):
+            if windows:
+                import winreg
+                binary=" ".join('"'+str(x)+'"' for x in (app/(exe+".exe"),*args))
+                run(["sc.exe","create",name,"binPath=",binary,"start=","demand"])
+                created.append(name)
+                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r"SYSTEM\CurrentControlSet\Services"+"\\"+name,0,winreg.KEY_SET_VALUE) as key:
+                    winreg.SetValueEx(key,"Environment",0,winreg.REG_MULTI_SZ,[k+"="+v for k,v in env.items()])
+            else:
+                def quote(x):
+                    x=str(x)
+                    if any(c in x for c in '\n\r"%\\'):raise RuntimeError("unsupported systemd fixture path")
+                    return '"'+x+'"'
+                unit="[Service]\nType=exec\nUser=root\nUMask=0077\nRestart=on-failure\nRestartSec=20s\nTimeoutStopSec=30s\n"
+                # WorkingDirectory is a path directive, not ExecStart argv.
+                # Reject unsupported fixture paths instead of emitting quotes.
+                if not app.is_absolute() or any(c.isspace() or c in '%"\\' for c in str(app)):
+                    raise RuntimeError("unsupported systemd working directory")
+                unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in (dotnet,app/(exe+".dll"),*args))+"\n"
+                unit+="".join("Environment="+quote(k+"="+v)+"\n" for k,v in env.items())
+                path=pathlib.Path("/run/systemd/system")/name
+                with path.open("x") as stream:stream.write(unit)
+                path.chmod(0o644);created.append(name)
+                run(["systemd-analyze","verify",str(path)])
+                run(["systemctl","daemon-reload"])
+        install(names[0],gateway,"GatewayCoreYarp",gw_env)
+        install(names[1],l4,"L4Proxy",l4_env,[cfg/"l4.json"])
+        for name in reversed(names):
+            r=native("start",name)
+            if r.returncode:
+                if not windows:print(run(["systemctl","status","--no-pager",name],False).stdout,flush=True)
+                raise RuntimeError(r.stdout+r.stderr)
+        base=f"http://127.0.0.1:{http_port}"
+        context=ssl.create_default_context(cafile=str(sec/"ca.crt"))
+        context.load_cert_chain(str(sec/"client.crt"),str(sec/"client.key"))
+        jar=http.cookiejar.CookieJar()
+        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context),
+                                          urllib.request.HTTPCookieProcessor(jar))
+        def http_ready():
+            with opener.open(base+"/gateway/health/ready",timeout=2) as r:return r.status==200
+        wait(http_ready,"actual gateway health")
+        admin_base=f"https://[::1]:{admin}"
+        def admin_call(method,path,data=None,csrf=None):
+            headers={"Accept":"application/json"}
+            if data is not None:headers["Content-Type"]="application/json"
+            if csrf:headers["X-CSRF-Token"]=csrf
+            req=urllib.request.Request(admin_base+path,data=None if data is None else json.dumps(data).encode(),headers=headers,method=method)
+            with opener.open(req,timeout=10) as r:return json.loads(r.read())
+        # The public health route can answer before the separate IPv6
+        # management listener has completed binding. Do not race the
+        # one-shot bootstrap POST: wait for the actual management socket.
+        def admin_listener_ready():
+            with socket.create_connection(("::1",admin),timeout=2):return True
+        wait(admin_listener_ready,"actual IPv6 management listener")
+        admin_call("POST","/admin/api/bootstrap",{"username":"native_ci_admin","password":secrets.token_hex(24),"email":"native-ci@example.invalid"})
+        session=admin_call("GET","/admin/api/session")
+        if not session["privacyAccepted"]:admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
+        cookies={c.name:c.value for c in jar}
+        write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
+        def readiness():
+            result=admin_call("GET","/admin/api/adc-deployment-readiness")
+            return result["ready"] and result["gatewayConfigSha256"]==hashlib.sha256((cfg/"appsettings.json").read_bytes()).hexdigest().upper()
+        wait(readiness,"actual authenticated startup proof")
+        def invoke(op,seq):
+            r=run([dotnet,controller,"--disposable-dual-engine",op,state,str(seq)],False,timeout=420)
+            print(r.stdout,flush=True)
+            if r.returncode or ("ADC_NATIVE_DUAL_"+op.upper()+"_PASS") not in r.stdout:
+                raise RuntimeError("native transaction failed: "+r.stderr[-10000:])
+        original={f.name:f.read_bytes() for f in cfg.iterdir() if f.is_file()}
+        def verify_restored():
+            for name,data in original.items():
+                if (cfg/name).read_bytes()!=data:raise RuntimeError("rollback bytes differ: "+name)
+            wait(readiness,"authenticated readiness after rollback")
+        # Hold an exclusive real socket through the complete transaction.
+        with bound() as blocker:
+            blocker.listen();files(candidate,blocker.getsockname()[1],unique(),"l4-failure")
+            invoke("rollback",1);verify_restored()
+        print("PASS: real L4 bind failure automatically restored both engines",flush=True)
+        with bound() as blocker:
+            blocker.listen();files(candidate,unique(),blocker.getsockname()[1],"gateway-failure")
+            invoke("rollback",2);verify_restored()
+        print("PASS: real Gateway bind failure automatically restored both engines",flush=True)
+        files(candidate,unique(),unique(),"successful-candidate")
+        invoke("commit",3)
+        for f in candidate.iterdir():
+            if (cfg/f.name).read_bytes()!=f.read_bytes():raise RuntimeError("commit bytes differ: "+f.name)
+        wait(readiness,"authenticated readiness after commit")
+        print("PASS: actual SCM/systemd dual-engine signed transaction, automatic rollback and positive HTTP/3",flush=True)
+        if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
+    finally:
+        for name in created:
+            native("stop",name)
+        for name in created:
+            wait(lambda:stopped(name),"cleanup "+name)
+            if windows:run(["sc.exe","delete",name])
+            else:
+                run(["journalctl","--no-pager","-u",name,"-n","40"],False)
+                (pathlib.Path("/run/systemd/system")/name).unlink()
+        if created and not windows:run(["systemctl","daemon-reload"])
+        if initialized and windows:shutil.rmtree(state.parent)

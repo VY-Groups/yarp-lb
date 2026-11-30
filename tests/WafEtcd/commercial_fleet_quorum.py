@@ -73,6 +73,14 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             p.write_text(json.dumps(doc));p.chmod(0o600)
             return p
         writer=config("writer");reader=config("reader")
+        if os.environ.get("GC_ADC_NATIVE_ONLY")=="true":
+            # New dedicated hosted job: reuse exactly the real three-member
+            # pinned mTLS cluster, but dispatch actual licensed services and
+            # shipping operator rather than synthetic terminal evidence.
+            env=dict(os.environ,GC_ADC_QUORUM_CONFIG=str(writer))
+            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG",
+                sys.executable,str(ROOT/"tests/AdcNative/dual_engine.py")],env=env,check=True,timeout=1100)
+            sys.exit(0)
         # Separate VIP owner namespace, exact canonical address and independent client cert.
         vip_scope=hashlib.sha256(b"gatewaycore-adc-vip-v1\nci\n192.0.2.10").hexdigest().upper()
         vip_key=base64.b64encode(("/gatewaycore/adc-vip/v1/"+vip_scope).encode()).decode()
@@ -146,6 +154,57 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
         run("assert",reader,loser,next_epoch)
         run("release",writer,loser,next_epoch)
         print("PASS: actual independent controller CAS race, exact owner release, monotonic epoch and stale rejection",flush=True)
+        # Exercise the actual ADC durable fence lifecycle against the same
+        # live pinned mTLS Raft cluster, with independent process restarts.
+        adc_dll=Path(os.environ["GC_ADC_FENCE_DLL"])
+        assert adc_dll.is_file()
+        adc_dir=root/"adc-fence"
+        def adc(op,ok=True):
+            result=subprocess.run(["dotnet",str(adc_dll),"--disposable-real-adc-fence",op,str(writer),str(adc_dir)],
+                text=True,capture_output=True,timeout=35)
+            if (result.returncode==0)!=ok:
+                raise AssertionError(op+": "+result.stdout+result.stderr)
+            if ok and op!="init":assert "ADC_REAL_FENCE_"+op.upper()+"_PASS" in result.stdout
+        adc("init")
+        adc("acquire")
+        adc("assert")
+        adc("pending",ok=False)
+        adc_tx="rollout_112233445566778899AABBCC"
+        receipt=json.loads((adc_dir/("adc-fence-"+adc_tx+".json")).read_text())
+        adc_epoch=receipt["epoch"]
+        assert adc_epoch>next_epoch and not receipt["released"]
+        run("assert",reader,adc_tx,adc_epoch)
+        competitor="rollout_"+"9"*24
+        run("acquire",writer,competitor,adc_epoch,ok=False)
+        paused=[]
+        try:
+            docker("pause",containers[-1]);paused.append(containers[-1])
+            adc("assert")
+            docker("pause",containers[-2]);paused.append(containers[-2])
+            adc("assert",ok=False)
+            adc("release",ok=False)
+            assert not json.loads((adc_dir/("adc-fence-"+adc_tx+".json")).read_text())["released"]
+        finally:
+            for c in reversed(paused):docker("unpause",c)
+        # Wait only for the restored Raft majority; no repeat of mutation.
+        deadline=time.monotonic()+30
+        while True:
+            try:
+                adc("assert")
+                break
+            except AssertionError:
+                if time.monotonic()>=deadline:raise
+                time.sleep(1)
+        adc("release")
+        adc("release")
+        adc("acquire",ok=False)
+        assert json.loads((adc_dir/("adc-fence-"+adc_tx+".json")).read_text())["released"]
+        next_adc_epoch=int(run("acquire",writer,competitor,adc_epoch))
+        assert next_adc_epoch>adc_epoch
+        adc("release")
+        run("assert",reader,competitor,next_adc_epoch)
+        run("release",writer,competitor,next_adc_epoch)
+        print("ADC_REAL_PERSISTENT_FENCE_PARTITION_RECOVERY_PASS",flush=True)
         # Real product acceptance uses the same three-member quorum, not mocks.
         env=dict(os.environ,GATEWAYCORE_FLEET_QUORUM_CONFIG=str(writer),GATEWAYCORE_AGENT_QUORUM_CONFIG=str(reader),
                  GC_FLEET_QUORUM_MEMBER_CONTAINERS=json.dumps(containers))

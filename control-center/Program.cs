@@ -16,7 +16,6 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.Extensions.Options;
-using Microsoft.Extensions.FileProviders;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.RateLimiting;
@@ -122,6 +121,12 @@ var privateDir = ec2Lab ? Ec2WorkflowLab.PrivateDirectory()
     : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "GatewayCoreYarp", "ControlPlane");
 #if !GATEWAYCORE_COMMERCIAL
+if(args.Length>0 && args[0]=="--adc-deploy")
+{
+    Console.Error.WriteLine("Native ADC deployment requires a licensed commercial host.");
+    Environment.ExitCode=78;
+    return;
+}
 // Read-only local installer preflight, before touching any state or keys.
 if (args.Length == 1 && args[0] == "--windows-lab-check-residual-state")
 {
@@ -182,6 +187,23 @@ if (args.Length == 1 && args[0] == "--license-init")
 }
 commercialLicense.Refresh();
 using var fleetQuorum=FleetQuorum.Open(Environment.GetEnvironmentVariable("GATEWAYCORE_FLEET_QUORUM_CONFIG"),true);
+if(args.Length>0 && args[0]=="--adc-deploy")
+{
+    try
+    {
+        if(fleetQuorum is null || !commercialLicense.Allows("l7") || !commercialLicense.Allows("l4") ||
+            !commercialLicense.Allows("ha") || !commercialLicense.Allows("fleet") ||
+            fleetQuorum.Scope!=commercialLicense.FleetScope())
+            throw new InvalidOperationException("Site-bound licensed ADC quorum required.");
+        Environment.ExitCode=AdcShippingOperator.Run(args,fleetQuorum);
+    }
+    catch(Exception ex)
+    {
+        Console.Error.WriteLine("ADC operator refused or incomplete: "+ex.GetType().Name);
+        Environment.ExitCode=78;
+    }
+    return;
+}
 if (args.Length > 0 && args[0] == "--fleet-tls-lock")
 {
     Environment.ExitCode = await FleetTlsOperator.RunAsync(args, privateDir, commercialLicense, fleetQuorum);
@@ -404,16 +426,17 @@ if (OperatingSystem.IsLinux() && !ec2Lab)
         (File.GetAttributes(applicationConfigPath) & FileAttributes.ReparsePoint) != 0)
         throw new InvalidOperationException("Linux runtime config must exist and must not be a symlink");
 }
-var deploymentConfigDirectory = Path.GetDirectoryName(applicationConfigPath)
-    ?? throw new InvalidOperationException("Gateway config must have a parent directory");
-var deploymentConfigSource = new AdcLoadedConfiguration.Source
+AdcLoadedConfiguration.Source? deploymentConfigSource=null;
+if(isolatedListeners?.UnifiedPlan is not null)
 {
-    FileProvider = new PhysicalFileProvider(deploymentConfigDirectory),
-    Path = Path.GetFileName(applicationConfigPath),
-    Optional = false,
-    ReloadOnChange = true
-};
-builder.Configuration.Sources.Add(deploymentConfigSource);
+    // Record the bytes actually parsed by the configuration provider, not a
+    // second file read which could race the provider's startup load.
+    deploymentConfigSource=new AdcLoadedConfiguration.Source
+    {Path=applicationConfigPath,Optional=false,ReloadOnChange=true};
+    deploymentConfigSource.ResolveFileProvider();
+    ((IConfigurationBuilder)builder.Configuration).Add(deploymentConfigSource);
+}
+else builder.Configuration.AddJsonFile(applicationConfigPath, optional: false, reloadOnChange: true);
 builder.Services.AddSingleton<ExpiringAffinityTokens>();
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
     new ExpiringCookieAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(), TimeProvider.System));
@@ -569,10 +592,12 @@ if (peerSyncSettings is not null)
         sp.GetRequiredService<PeerSyncPublisherDiagnostics>()));
 }
 var app = builder.Build();
-// A configuration reload invalidates startup-loaded deployment evidence until restart.
-using var deploymentReload = Microsoft.Extensions.Primitives.ChangeToken.OnChange(
-    () => ((Microsoft.Extensions.Configuration.IConfiguration)builder.Configuration).GetReloadToken(),
-    () => deploymentConfigSource.Provider!.Invalidate());
+// This is deployment-startup evidence, not a claim that YARP accepted a
+// later hot reload. Any configuration reload invalidates it until restart.
+using var deploymentReload=deploymentConfigSource is null?null:
+    Microsoft.Extensions.Primitives.ChangeToken.OnChange(
+        () => ((Microsoft.Extensions.Configuration.IConfiguration)builder.Configuration).GetReloadToken(),
+        () => deploymentConfigSource.Provider!.Invalidate());
 // Count config reload notifications as an operational signal, not proof that new routing was applied.
 var configurationReloadTelemetry = GatewayOpenTelemetry.WatchConfigurationReloads(builder.Configuration);
 app.Lifetime.ApplicationStopping.Register(configurationReloadTelemetry.Dispose);
@@ -2570,16 +2595,17 @@ app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateL
         return Results.StatusCode(503);
     ctx.Response.Headers.CacheControl = "no-store";
     byte[] bytes;
-    try { bytes = File.ReadAllBytes(configPath); }
-    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    try { bytes=File.ReadAllBytes(configPath); }
+    catch(Exception ex) when(ex is IOException or UnauthorizedAccessException)
     { return Results.StatusCode(503); }
-    var loadedHash = deploymentConfigSource.Provider?.VerifiedStartupHash(builder.Configuration, bytes);
-    if (loadedHash is null) return Results.StatusCode(503);
+    var loadedHash=deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,bytes);
+    if(loadedHash is null) return Results.StatusCode(503);
     return Results.Ok(new {
         ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
             GatewayListenerIsolation.AnyDestinationHealthy(proxy),
         planSha256 = loadedPlan.Fingerprint(),
-        gatewayConfigSha256 = loadedHash
+        gatewayConfigSha256 = loadedHash,
+        gatewayListenerSettingsSha256 = isolatedListeners.SettingsSha256
     });
 }).RequireAuthorization(policy => policy.RequireRole("Administrator", "Operator"));
 
@@ -2720,114 +2746,9 @@ Directory.CreateDirectory(changeFolder);
 var changeGate = new SemaphoreSlim(1, 1);
 IResult? ValidateChangePayload(JsonObject submitted)
 {
-    var routes = submitted["routes"] as JsonObject;
-    var clusters = submitted["clusters"] as JsonObject;
-    var disabled = submitted["disabled"] as JsonObject ?? new JsonObject();
-    if (routes is null || clusters is null) return Results.BadRequest(new { error = "Routes and clusters must be objects" });
-    if (routes.Count > 100 || clusters.Count > 100) return Results.BadRequest(new { error = "Too many routes/clusters" });
-    if (RealServerCatalog.Validate(submitted) is { } serverError)
-        return Results.BadRequest(new { error = serverError });
-    if (MonitorProfileRegistry.Validate(submitted) is { } profileError)
-        return Results.BadRequest(new { error = profileError });
-    var currentCatalog = ReadProxy();
-    if (ServiceGroupCatalog.Validate(submitted, currentCatalog) is { } serviceGroupError)
-        return Results.BadRequest(new { error = serviceGroupError });
-    if (ServiceGroupCatalog.ValidateLinked(clusters, disabled, submitted, currentCatalog) is { } linkedError)
-        return Results.BadRequest(new { error = linkedError });
-    if (SecureAffinityContract.Validate(clusters) is { } affinityError)
-        return Results.BadRequest(new { error = affinityError });
-    if (SharedMonitorContract.Validate(clusters) is { } monitorError)
-        return Results.BadRequest(new { error = monitorError });
-    foreach (var (key, clusterNode) in clusters)
-    {
-        if (!ValidId(key) || clusterNode is not JsonObject c) return Results.BadRequest(new { error = "Invalid cluster ID" });
-        if (!ActiveCompoundSettings.ValidateDraft(c))
-            return Results.BadRequest(new { error = $"Cluster {key}: invalid active compound health configuration" });
-        if (!CompoundProbeSettings.TryRead(c, out _))
-            return Results.BadRequest(new { error = $"Cluster {key}: invalid compound diagnostic mode or readiness path" });
-        // Refuse proxy settings that bypass trust checks or produce unexpected insecure forwarding.
-        if (string.Equals(c["HttpClient"]?["DangerousAcceptAnyServerCertificate"]?.ToString(), "true", StringComparison.OrdinalIgnoreCase))
-            return Results.BadRequest(new { error = "Backend TLS certificate validation cannot be disabled" });
-        if (c["HttpClient"]?["MaxConnectionsPerServer"] is JsonNode maxConnections &&
-            (!int.TryParse(maxConnections.ToString(), out var maxConn) || maxConn < 1 || maxConn > 50000))
-            return Results.BadRequest(new { error = "MaxConnectionsPerServer must be 1..50000" });
-        if (string.Equals(c["SessionAffinity"]?["Enabled"]?.ToString(), "true", StringComparison.OrdinalIgnoreCase))
-        {
-            var affinityPolicy = c["SessionAffinity"]?["Policy"]?.ToString() ?? "HashCookie";
-            if (affinityPolicy is not ("HashCookie" or "Cookie" or "ArrCookie" or "CustomHeader" or ExpiringCookieAffinityPolicy.PolicyName))
-                return Results.BadRequest(new { error = "Unsupported session-affinity policy" });
-        }
-        if (c["HttpRequest"]?["Version"] is JsonNode version && version.ToString() is not ("1.0" or "1.1" or "2" or "3"))
-            return Results.BadRequest(new { error = "Unsupported outbound HTTP version" });
-        var policy = c["LoadBalancingPolicy"]?.ToString() ?? "RoundRobin";
-        if (policy is not ("RoundRobin" or "PowerOfTwoChoices" or "LeastRequests" or "Random" or "FirstAlphabetical" or "WeightedRandom" or "WeightedLeastRequests" or "WeightedRoundRobin" or "FastestResponse" or "SourceIpHash" or "PrimaryBackup")) return Results.BadRequest(new { error = "Unsupported load-balancing policy" });
-        if (policy == "PrimaryBackup" && c["HealthCheck"]?["Active"]?["Enabled"]?.ToString()?.ToLowerInvariant() != "true")
-            return Results.BadRequest(new { error = $"Cluster {key}: PrimaryBackup requires enabled active health checks for safe fallback" });
-        if (c["Destinations"] is not JsonObject dests || dests.Count > 40) return Results.BadRequest(new { error = "Invalid destinations" });
-        foreach (var (destId, node) in dests)
-        {
-            if (!ValidId(destId) || !ValidAddress(node?["Address"]?.ToString()))
-                return Results.BadRequest(new { error = $"Invalid destination {destId} in {key}" });
-            if (node?["Metadata"]?["Weight"] is JsonNode weightValue &&
-                !LoadBalancingCore.TryWeight(weightValue.ToString(), out _))
-                return Results.BadRequest(new { error = $"Destination {destId} Weight must be integer 1..100" });
-            var role = node?["Metadata"]?["TrafficRole"]?.ToString();
-            if (!PrimaryBackupCore.TryBackupRole(role, out _))
-                return Results.BadRequest(new { error = $"Destination {destId} TrafficRole must be primary or backup" });
-            var trafficState = node?["Metadata"]?["TrafficState"]?.ToString() ?? "active";
-            if (trafficState is not ("active" or "draining"))
-                return Results.BadRequest(new { error = $"Destination {destId} TrafficState must be active or draining" });
-            if (node?["Metadata"]?["SlowStartSeconds"] is JsonNode secondsNode &&
-                !LoadBalancingCore.TrySlowStartSeconds(secondsNode.ToString(), out _))
-                return Results.BadRequest(new { error = $"Destination {destId} SlowStartSeconds must be 0..600" });
-            if (!DestinationAdmissionPolicy.TryParse(node?["Metadata"] as JsonObject,
-                    out _, out var admissionError))
-                return Results.BadRequest(new { error = $"Destination {destId}: {admissionError}" });
-        }
-        if (c["Metadata"]?[BackendMutualTls.MetadataKey] is JsonNode clientCertificate)
-        {
-            if (!BackendMutualTls.TryNormalizeThumbprint(clientCertificate.ToString(), out _))
-                return Results.BadRequest(new { error = $"Cluster {key}: client certificate thumbprint must be 40 hex characters" });
-            if (dests.Any(d => !(d.Value?["Address"]?.ToString() ?? "").StartsWith("https://", StringComparison.OrdinalIgnoreCase)))
-                return Results.BadRequest(new { error = $"Cluster {key}: backend mTLS requires all HTTPS destinations" });
-        }
-        if (string.Equals(c["HealthCheck"]?["Active"]?["Policy"]?.ToString(), "RiseFall", StringComparison.Ordinal))
-        {
-            foreach (var setting in new[] { "RiseFall.Rise", "RiseFall.Fall" })
-                if (c["Metadata"]?[setting] is JsonNode value &&
-                    (!int.TryParse(value.ToString(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var threshold) || threshold is < 1 or > 10))
-                    return Results.BadRequest(new { error = $"Cluster {key}: {setting} must be 1..10" });
-        }
-        var hc = c["HealthCheck"]?["Active"];
-        if (hc is not null && hc["Path"] is not null && !ValidPath(hc["Path"]!.ToString())) return Results.BadRequest(new { error = "Invalid health-check path" });
-    }
-    foreach (var (id, routeNode) in routes)
-    {
-        if (!ValidId(id) || routeNode is not JsonObject r) return Results.BadRequest(new { error = "Invalid route ID" });
-        if (!ApplicationAccessPolicy.Validate(r))
-            return Results.BadRequest(new { error = $"Invalid application access policy on route {id}" });
-        if (r["Metadata"] is JsonObject routeMetadata && routeMetadata.ContainsKey(VirtualServiceBinding.Key) &&
-            (routeMetadata[VirtualServiceBinding.Key] is not JsonValue binding || !binding.TryGetValue<string>(out var socketId) ||
-             !VirtualServiceBinding.ValidId(socketId) || isolatedListeners?.HasVirtualService(socketId!) != true))
-            return Results.BadRequest(new { error = $"Route {id} references a virtual service not provisioned on this gateway" });
-        if (r["Transforms"] is JsonArray transformList && transformList.Count > 20)
-            return Results.BadRequest(new { error = "Too many route transforms" });
-        if (r["Match"]?["Methods"] is JsonArray methods && methods.Count > 12)
-            return Results.BadRequest(new { error = "Too many HTTP method matches" });
-        var clusterId = r["ClusterId"]?.ToString() ?? "";
-        if (!clusters.ContainsKey(clusterId)) return Results.BadRequest(new { error = $"Route {id} references nonexistent cluster" });
-        var path = r["Match"]?["Path"]?.ToString() ?? "";
-        if (!ValidPath(path)) return Results.BadRequest(new { error = $"Invalid path in route {id}" });
-        if (r["Match"]?["Hosts"] is JsonArray hosts && hosts.Any(h => string.IsNullOrWhiteSpace(h?.ToString()) || h!.ToString().Length > 255))
-            return Results.BadRequest(new { error = "Invalid host match" });
-    }
-    foreach (var (id, value) in disabled)
-    {
-        var pieces = id.Split("::");
-        if (pieces.Length != 2 || !ValidId(pieces[0]) || !ValidId(pieces[1]) || !ValidAddress(value?["Address"]?.ToString()) || !clusters.ContainsKey(pieces[0]))
-            return Results.BadRequest(new { error = "Invalid disabled destination" });
-    }
-    return null;
+    var error=GatewayChangeValidation.Validate(submitted,ReadProxy(),
+        id=>isolatedListeners?.HasVirtualService(id)==true);
+    return error is null?null:Results.BadRequest(new { error });
 }
 
 IResult? ValidateChangeSafely(JsonObject submitted)

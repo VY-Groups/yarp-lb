@@ -35,6 +35,17 @@ internal static class AdcSocketOwnershipTests
         foreach(bool udpLayout in new[]{false,true})
             foreach(bool v6Layout in new[]{false,true})Layout(udpLayout,v6Layout);
         Console.WriteLine("PASS: native IPv4/IPv6 TCP/UDP owner tables preserve foreign owners and reject truncation");
+        if(!AdcSocketOwnership.Canonical(IPAddress.Parse("::ffff:127.0.0.1")).Equals(IPAddress.Loopback)||
+            AdcSocketOwnership.Canonical(IPAddress.IPv6Any).Equals(IPAddress.Loopback))
+            throw new Exception("FAIL: mapped address canonicalization");
+        AdcSocketOwnership.Binding[] quicRows=[new(IPAddress.IPv6Any,443,true,true),new(IPAddress.Any,443,true,true)];
+        if(!AdcSocketOwnership.BindingConfirmed(quicRows,IPAddress.Loopback,443,true,true)||
+           AdcSocketOwnership.BindingConfirmed(quicRows,IPAddress.Loopback,443,true,false)||
+           AdcSocketOwnership.BindingConfirmed(quicRows,IPAddress.Loopback,443,false,true)||
+           AdcSocketOwnership.BindingConfirmed([..quicRows,new(IPAddress.Parse("192.0.2.1"),443,true,false)],IPAddress.Loopback,443,true,true)||
+           AdcSocketOwnership.BindingConfirmed([],IPAddress.Loopback,443,true,true))
+            throw new Exception("FAIL: narrowly scoped MsQuic kernel ownership contract");
+        Console.WriteLine("PASS: owned MsQuic datapath only; plain UDP wildcard and any foreign UDP owner refused");
         var identity=AdcNativeServiceControl.Identify(Environment.ProcessId);
         using var tcp=new TcpListener(IPAddress.Loopback,0);
         tcp.Start();

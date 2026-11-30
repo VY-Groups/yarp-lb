@@ -14,6 +14,7 @@ internal sealed class AdcHostApproval
     internal sealed record Document(int Schema,string Node,string Transaction,long Sequence,long MinimumFenceEpoch,
         string ApprovedRevision,Snapshot Before,Snapshot After,string[] RouteReferences);
     private readonly string path,pin;
+    internal string Digest=>pin.ToUpperInvariant();
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
 
@@ -36,7 +37,8 @@ internal sealed class AdcHostApproval
     private static bool ValidSnapshot(Snapshot? s,string revision)=>s is not null&&
         s.ApprovedRevision==revision&&FleetRolloutJournal.IsDigest(s.PlanSha256)&&
         FleetRolloutJournal.IsDigest(s.ManifestBytesSha256)&&FleetRolloutJournal.IsDigest(s.GatewayConfigSha256)&&
-        FleetRolloutJournal.IsDigest(s.L4ConfigSha256);
+        FleetRolloutJournal.IsDigest(s.L4ConfigSha256) &&
+        (s.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256));
     internal Document Read()
     {
         PrivateDirectory(Path.GetDirectoryName(path)!);
@@ -44,11 +46,13 @@ internal sealed class AdcHostApproval
         if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(pin)))
             throw new InvalidDataException("Local deployment approval differs from provisioned digest.");
         var row=JsonSerializer.Deserialize<Document>(bytes,Json);
-        if(row is null||row.Schema!=2||row.Node is null||
+        if(row is null||row.Schema is not (2 or 3)||row.Node is null||
             !System.Text.RegularExpressions.Regex.IsMatch(row.Node,@"\A[A-Za-z0-9_-]{1,64}\z")||
             !FleetRolloutJournal.IsTransaction(row.Transaction)||row.Sequence<=0||row.MinimumFenceEpoch<0||
             !FleetRolloutJournal.IsDigest(row.ApprovedRevision)||
             !ValidSnapshot(row.Before,row.ApprovedRevision)||!ValidSnapshot(row.After,row.ApprovedRevision)||
+            (row.Schema==3)!=(row.Before.GatewayListenerSettingsSha256 is not null)||
+            (row.Schema==3)!=(row.After.GatewayListenerSettingsSha256 is not null)||
             row.Before.PlanSha256==row.After.PlanSha256||
             row.RouteReferences is null||row.RouteReferences.Length>4096||
             row.RouteReferences.Any(x=>x is null||!System.Text.RegularExpressions.Regex.IsMatch(x,@"\A[A-Za-z0-9_-]{1,64}\z"))||
@@ -61,6 +65,51 @@ internal sealed class AdcHostApproval
         var a=Read();
         if(bundle.Identity!=a.Before&&bundle.Identity!=a.After)
             throw new InvalidOperationException("Bundle is not an independently approved exact snapshot.");
+    }
+    // Mandatory shared signed ADC validation, in addition to the host's
+    // shipping YARP and listener-settings validation. The approval binds the
+    // exact bytes; independently derive virtual references from those bytes.
+    internal static JsonObject ValidateGatewaySnapshot(AdcDeploymentBundle bundle,
+        IEnumerable<string> approvedReferences)
+    {
+        if(JsonNode.Parse(bundle.GatewayBytes()) is not JsonObject settings ||
+            settings["ReverseProxy"] is not JsonObject proxy ||
+            proxy["Routes"] is not JsonObject routes ||
+            proxy["Clusters"] is not JsonObject clusters)
+            throw new InvalidDataException("Gateway configuration requires ReverseProxy routes and clusters.");
+        if(FleetAdcContract.Validate(proxy,new JsonObject()) is { } error)
+            throw new InvalidDataException("Shipping signed Gateway ADC validator refused snapshot: "+error);
+        var references=new HashSet<string>(StringComparer.Ordinal);
+        foreach(var (_,value) in routes)
+        {
+            if(value is not JsonObject route ||
+                route["ClusterId"] is not JsonValue clusterId ||
+                !clusterId.TryGetValue<string>(out var id) || id is null || !clusters.ContainsKey(id))
+                throw new InvalidDataException("Gateway route references a nonexistent cluster.");
+            if(route["Metadata"] is not JsonObject metadata) continue;
+            foreach(var (key,binding) in metadata)
+            {
+                if(!string.Equals(key,"ADC.VirtualServer.Id",StringComparison.OrdinalIgnoreCase)) continue;
+                if(key!="ADC.VirtualServer.Id" || binding is not JsonValue literal ||
+                    !literal.TryGetValue<string>(out var socket) || socket is null ||
+                    !System.Text.RegularExpressions.Regex.IsMatch(socket,@"\A[A-Za-z0-9_-]{1,64}\z"))
+                    throw new InvalidDataException("Invalid Gateway virtual service binding.");
+                references.Add(socket);
+            }
+        }
+        if(!references.SetEquals(approvedReferences))
+            throw new InvalidDataException("Gateway virtual service references differ from local approval.");
+        bundle.Plan.RequireTransitionFrom(null,references);
+        return proxy;
+    }
+    internal void RequireGatewayTransition(AdcDeploymentBundle before,AdcDeploymentBundle after)
+    {
+        var a=Read();
+        var oldProxy=ValidateGatewaySnapshot(before,a.RouteReferences);
+        var newProxy=ValidateGatewaySnapshot(after,a.RouteReferences);
+        if(FleetAdcContract.Validate(newProxy,oldProxy) is not null ||
+            FleetAdcContract.Validate(oldProxy,newProxy) is not null)
+            throw new InvalidDataException("Gateway ADC catalogs do not permit exact forward and reverse validation.");
     }
     internal void RequireOperation(string node,string transaction,long sequence)
     {
@@ -82,16 +131,16 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
     private readonly Func<AdcDeploymentBundle,AdcProtocolReadiness> probes;
     private readonly AdcManagementReadiness management;
     private readonly Action<AdcDeploymentBundle> validateGateway;
-    private readonly bool allowPublicL4;
+    private readonly bool allowPublicL4,recoveryOnly;
     private FileStream? held;
     private int thread;
 
     internal AdcProtectedHostPolicy(AdcHostApproval approval,FleetQuorum quorum,string privateLockDirectory,
         Func<AdcDeploymentBundle,AdcProtocolReadiness> probes,AdcManagementReadiness management,
-        Action<AdcDeploymentBundle> validateGateway,bool allowPublicL4)
+        Action<AdcDeploymentBundle> validateGateway,bool allowPublicL4,bool recoveryOnly=false)
     {
         this.approval=approval;this.probes=probes;
-        this.management=management;this.validateGateway=validateGateway;this.allowPublicL4=allowPublicL4;
+        this.management=management;this.validateGateway=validateGateway;this.allowPublicL4=allowPublicL4;this.recoveryOnly=recoveryOnly;
         AdcHostApproval.PrivateDirectory(privateLockDirectory);
         // Provision the lock file with the same private ACL and single-link
         // contract as the approval; never create it in a request path.
@@ -123,7 +172,7 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
     public IDisposable AcquireAuthority()
     {
         var local=AcquireLocal();
-        try { fence.Acquire(); RequireAuthority(); return local; }
+        try { fence.Acquire(recoveryOnly); RequireAuthority(); return local; }
         catch { local.Dispose(); throw; }
     }
     public void RequireAuthority()
@@ -147,6 +196,7 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
         if(JsonNode.Parse(bundle.L4Bytes()) is not JsonObject l4||
             !EngineConfigContract.Validate("l4",l4,allowPublicL4))
             throw new InvalidDataException("Shipping signed L4 config validator refused bundle.");
+        _=AdcHostApproval.ValidateGatewaySnapshot(bundle,approval.Read().RouteReferences);
         validateGateway(bundle);
         RequireAuthority();
     }
@@ -174,15 +224,17 @@ internal sealed class AdcProtectedDeployment
     private readonly IReadOnlyDictionary<string,string> keys;
 
     internal AdcProtectedDeployment(AdcHostApproval approval,AdcProtectedHostPolicy policy,
-        string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,
+        string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,string listenerSettingsPath,
         string node,IReadOnlyDictionary<string,string> keys,AdcNativeServiceControl.Pin gatewayPin,
         AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout)
     {
         this.approval=approval;this.node=node;this.policy=policy;
         journal=new AdcDeploymentJournal(journalDirectory);
         this.keys=new Dictionary<string,string>(keys,StringComparer.Ordinal);
-        if(approval.Read().Node!=node)throw new InvalidOperationException("Host approval targets another node.");
-        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,node,keys,policy,gatewayPin,l4Pin,timeout);
+        var approved=approval.Read();
+        if(approved.Node!=node || approved.Schema!=3)
+            throw new InvalidOperationException("Native deployment requires a node-bound four-file approval.");
+        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,listenerSettingsPath,node,keys,policy,gatewayPin,l4Pin,timeout);
     }
     internal AdcDeploymentJournal.State Deploy(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
         FleetConfigSignature.SignedV2 grant)
@@ -194,6 +246,7 @@ internal sealed class AdcProtectedDeployment
         if(!AdcDeploymentAuthorization.Verify(keys,transaction,node,before,after,grant,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
             throw new InvalidOperationException("Invalid signed deployment grant before fence acquisition.");
+        approval.RequireGatewayTransition(before,after);
         // Verify the signature again in the underlying coordinator. On failure,
         // complete only if its durable journal proves this exact transaction
         // reached a terminal state. Never release merely because an exception occurred.
@@ -209,7 +262,8 @@ internal sealed class AdcProtectedDeployment
             state.Phase is Phase.Committed or Phase.RolledBack)
             policy.CompleteTerminal(journal);
     }
-    internal AdcDeploymentJournal.State Recover(string transaction,long sequence)
+    internal AdcDeploymentJournal.State Recover(string transaction,long sequence,
+        Func<(AdcDeploymentBundle Before,AdcDeploymentBundle After)>? undispatched=null)
     {
         approval.RequireOperation(node,transaction,sequence);
         var previous=journal.Read();
@@ -221,7 +275,18 @@ internal sealed class AdcProtectedDeployment
             CompleteIfExactTerminal();
             return previous;
         }
-        try { return runtime.Recover(transaction,sequence); }
+        // Load the pinned bundle files only if the exact journal was never
+        // established. A partial application must recover from its archive.
+        (AdcDeploymentBundle Before,AdcDeploymentBundle After) ApprovedBundles()
+        {
+            var (before,after)=(undispatched??throw new InvalidOperationException("Missing undispatched snapshots."))();
+            var a=approval.Read();
+            if(before.Identity!=a.Before||after.Identity!=a.After)
+                throw new InvalidDataException("Undispatched snapshots differ from original approval.");
+            approval.RequireGatewayTransition(before,after);
+            return(before,after);
+        }
+        try { return runtime.Recover(transaction,sequence,undispatched is null?null:ApprovedBundles,approval.Read().RouteReferences); }
         finally { CompleteIfExactTerminal(); }
     }
 }

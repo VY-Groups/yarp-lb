@@ -50,6 +50,12 @@ public sealed class AdcListenerPlan
         if (management[0].Ip != management[1].Ip ||
             rows.Any(x => !IsManagement(x) && x.Ip == management[0].Ip))
             throw new InvalidDataException("ADC data listener overlaps the protected management IP.");
+        // MsQuic uses a shared wildcard UDP datapath for a numeric port,
+        // regardless of its logical listener IP. An independent L4 UDP
+        // engine cannot safely share that port on another address.
+        var quicPorts=rows.Where(x=>x.Protocol=="HTTPS3").Select(x=>x.Port).ToHashSet();
+        if(rows.Any(x=>x.Protocol=="UDP"&&quicPorts.Contains(x.Port)))
+            throw new InvalidDataException("ADC listener transport conflict (HTTPS3 reserves UDP port across addresses for MsQuic).");
         var bindings = new HashSet<(string, int, string)>();
         foreach (var row in rows)
         {
