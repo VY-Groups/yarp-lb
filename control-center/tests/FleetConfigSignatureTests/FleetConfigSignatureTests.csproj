@@ -12,6 +12,8 @@
     <Compile Include="../../AdcNativeServiceControl.cs" Link="AdcNativeServiceControl.cs" />
     <Compile Include="../../AdcSocketOwnership.cs" Link="AdcSocketOwnership.cs" />
     <Compile Include="../../AdcNativeDeployment.cs" Link="AdcNativeDeployment.cs" />
+    <Compile Include="../../AdcManagementReadiness.cs" Link="AdcManagementReadiness.cs" />
+    <Compile Include="../../AdcLoadedConfiguration.cs" Link="AdcLoadedConfiguration.cs" />
     <Compile Include="../../WindowsStateProtection.cs" Link="WindowsStateProtection.cs" />
     <Compile Include="../../../engines/GslbHealthContracts/PrivateKeyFileSecurity.cs" Link="PrivateKeyFileSecurity.cs" />
     <Compile Include="../../FleetAdcContract.cs" Link="FleetAdcContract.cs" />
@@ -23,4 +25,7 @@
     <Compile Include="../../SecureAffinityDraft.cs" Link="SecureAffinityDraft.cs" />
   </ItemGroup>
   <ItemGroup><Compile Include="../../ApplicationAccessPolicy.cs" Link="ApplicationAccessPolicy.cs" /></ItemGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
 </Project>

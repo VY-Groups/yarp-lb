@@ -16,6 +16,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authentication.Cookies;
 using Microsoft.AspNetCore.Authentication.OpenIdConnect;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.FileProviders;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.RateLimiting;
@@ -403,7 +404,16 @@ if (OperatingSystem.IsLinux() && !ec2Lab)
         (File.GetAttributes(applicationConfigPath) & FileAttributes.ReparsePoint) != 0)
         throw new InvalidOperationException("Linux runtime config must exist and must not be a symlink");
 }
-builder.Configuration.AddJsonFile(applicationConfigPath, optional: false, reloadOnChange: true);
+var deploymentConfigDirectory = Path.GetDirectoryName(applicationConfigPath)
+    ?? throw new InvalidOperationException("Gateway config must have a parent directory");
+var deploymentConfigSource = new AdcLoadedConfiguration.Source
+{
+    FileProvider = new PhysicalFileProvider(deploymentConfigDirectory),
+    Path = Path.GetFileName(applicationConfigPath),
+    Optional = false,
+    ReloadOnChange = true
+};
+builder.Configuration.Sources.Add(deploymentConfigSource);
 builder.Services.AddSingleton<ExpiringAffinityTokens>();
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
     new ExpiringCookieAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(), TimeProvider.System));
@@ -559,6 +569,10 @@ if (peerSyncSettings is not null)
         sp.GetRequiredService<PeerSyncPublisherDiagnostics>()));
 }
 var app = builder.Build();
+// A configuration reload invalidates startup-loaded deployment evidence until restart.
+using var deploymentReload = Microsoft.Extensions.Primitives.ChangeToken.OnChange(
+    () => ((Microsoft.Extensions.Configuration.IConfiguration)builder.Configuration).GetReloadToken(),
+    () => deploymentConfigSource.Provider!.Invalidate());
 // Count config reload notifications as an operational signal, not proof that new routing was applied.
 var configurationReloadTelemetry = GatewayOpenTelemetry.WatchConfigurationReloads(builder.Configuration);
 app.Lifetime.ApplicationStopping.Register(configurationReloadTelemetry.Dispose);
@@ -2547,6 +2561,27 @@ app.MapGet("/admin/api/gateway-readiness", (IProxyStateLookup proxy) =>
         scope = "Local active destination health",
         collectedUtc = DateTimeOffset.UtcNow
     })).RequireAuthorization();
+
+// The native deployment runner must use the existing authenticated mTLS
+// management listener, never a data-plane health response or a session bypass.
+app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateLookup proxy) =>
+{
+    if (isolatedListeners?.UnifiedPlan is not { } loadedPlan || !isolatedListeners.OnAdmin(ctx))
+        return Results.StatusCode(503);
+    ctx.Response.Headers.CacheControl = "no-store";
+    byte[] bytes;
+    try { bytes = File.ReadAllBytes(configPath); }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+    { return Results.StatusCode(503); }
+    var loadedHash = deploymentConfigSource.Provider?.VerifiedStartupHash(builder.Configuration, bytes);
+    if (loadedHash is null) return Results.StatusCode(503);
+    return Results.Ok(new {
+        ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
+            GatewayListenerIsolation.AnyDestinationHealthy(proxy),
+        planSha256 = loadedPlan.Fingerprint(),
+        gatewayConfigSha256 = loadedHash
+    });
+}).RequireAuthorization(policy => policy.RequireRole("Administrator", "Operator"));
 
 // Parse and hash one immutable file snapshot. Preserve the text reader's
 // BOM handling for pre-existing operator-managed configuration files.

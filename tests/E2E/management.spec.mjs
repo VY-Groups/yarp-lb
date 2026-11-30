@@ -21,6 +21,7 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
 
   await page.goto('/dashboard', {waitUntil:'domcontentloaded'});
   await expect(page.locator('#auth-screen')).toBeVisible();
+  expect(await page.evaluate(async()=> (await fetch('/admin/api/adc-deployment-readiness')).status)).toBe(401);
   await expect(page.locator('#auth-title')).toContainText('Create initial administrator');
   await page.locator('#auth-username').fill('browseradmin');
   await page.locator('#auth-email').fill('browseradmin@example.invalid');
@@ -35,6 +36,8 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
   await page.locator('#privacy-accept').click();
   await expect(page.locator('#app-shell')).toBeVisible();
   await expect(page.locator('#user-badge')).toContainText('browseradmin');
+  // Legacy dashboard fixture has no isolated unified listener plan.
+  expect(await page.evaluate(async()=> (await fetch('/admin/api/adc-deployment-readiness')).status)).toBe(503);
   const accepted=await page.evaluate(async()=>await (await fetch('/admin/api/session')).json());
   expect(accepted.privacyAccepted).toBe(true);
   const receipt=(await page.context().cookies()).find(c=>c.name==='GatewayCorePrivacy');
