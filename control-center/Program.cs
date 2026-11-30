@@ -2548,6 +2548,23 @@ app.MapGet("/admin/api/gateway-readiness", (IProxyStateLookup proxy) =>
         collectedUtc = DateTimeOffset.UtcNow
     })).RequireAuthorization();
 
+// The native deployment runner must use the existing authenticated mTLS
+// management listener, never a data-plane health response or a session bypass.
+app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateLookup proxy) =>
+{
+    if (isolatedListeners?.UnifiedPlan is not { } loadedPlan || !isolatedListeners.OnAdmin(ctx))
+        return Results.StatusCode(503);
+    ctx.Response.Headers.CacheControl = "no-store";
+    var bytes = File.ReadAllBytes(configPath);
+    if (bytes.Length is < 1 or > 262144) return Results.StatusCode(503);
+    return Results.Ok(new {
+        ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
+            GatewayListenerIsolation.AnyDestinationHealthy(proxy),
+        planSha256 = loadedPlan.Fingerprint(),
+        gatewayConfigSha256 = Convert.ToHexString(SHA256.HashData(bytes))
+    });
+}).RequireAuthorization(policy => policy.RequireRole("Administrator", "Operator"));
+
 // Parse and hash one immutable file snapshot. Preserve the text reader's
 // BOM handling for pre-existing operator-managed configuration files.
 static JsonObject ParseConfigSnapshot(byte[] bytes)

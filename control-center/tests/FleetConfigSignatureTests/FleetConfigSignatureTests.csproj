@@ -12,6 +12,7 @@
     <Compile Include="../../AdcNativeServiceControl.cs" Link="AdcNativeServiceControl.cs" />
     <Compile Include="../../AdcSocketOwnership.cs" Link="AdcSocketOwnership.cs" />
     <Compile Include="../../AdcNativeDeployment.cs" Link="AdcNativeDeployment.cs" />
+    <Compile Include="../../AdcManagementReadiness.cs" Link="AdcManagementReadiness.cs" />
     <Compile Include="../../WindowsStateProtection.cs" Link="WindowsStateProtection.cs" />
     <Compile Include="../../../engines/GslbHealthContracts/PrivateKeyFileSecurity.cs" Link="PrivateKeyFileSecurity.cs" />
     <Compile Include="../../FleetAdcContract.cs" Link="FleetAdcContract.cs" />
