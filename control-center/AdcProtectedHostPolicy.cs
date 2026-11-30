@@ -8,10 +8,10 @@ using Phase=AdcDeploymentJournal.Phase;
 
 /// <summary>Locally provisioned, exact-transaction approval. This is separate
 /// from the signed deployment grant; an externally supplied grant cannot
-/// select host paths, approved routes, fence epoch or configuration bytes.</summary>
+/// select host paths, approved routes, minimum fence epoch or configuration bytes.</summary>
 internal sealed class AdcHostApproval
 {
-    internal sealed record Document(int Schema,string Node,string Transaction,long Sequence,long FenceEpoch,
+    internal sealed record Document(int Schema,string Node,string Transaction,long Sequence,long MinimumFenceEpoch,
         string ApprovedRevision,Snapshot Before,Snapshot After,string[] RouteReferences);
     private readonly string path,pin;
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
@@ -44,9 +44,9 @@ internal sealed class AdcHostApproval
         if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(pin)))
             throw new InvalidDataException("Local deployment approval differs from provisioned digest.");
         var row=JsonSerializer.Deserialize<Document>(bytes,Json);
-        if(row is null||row.Schema!=1||row.Node is null||
+        if(row is null||row.Schema!=2||row.Node is null||
             !System.Text.RegularExpressions.Regex.IsMatch(row.Node,@"\A[A-Za-z0-9_-]{1,64}\z")||
-            !FleetRolloutJournal.IsTransaction(row.Transaction)||row.Sequence<=0||row.FenceEpoch<=0||
+            !FleetRolloutJournal.IsTransaction(row.Transaction)||row.Sequence<=0||row.MinimumFenceEpoch<0||
             !FleetRolloutJournal.IsDigest(row.ApprovedRevision)||
             !ValidSnapshot(row.Before,row.ApprovedRevision)||!ValidSnapshot(row.After,row.ApprovedRevision)||
             row.Before.PlanSha256==row.After.PlanSha256||
@@ -77,7 +77,7 @@ internal sealed class AdcHostApproval
 internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
 {
     private readonly AdcHostApproval approval;
-    private readonly FleetQuorum quorum;
+    private readonly AdcFenceLifecycle fence;
     private readonly string lockPath;
     private readonly Func<AdcDeploymentBundle,AdcProtocolReadiness> probes;
     private readonly AdcManagementReadiness management;
@@ -90,11 +90,12 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
         Func<AdcDeploymentBundle,AdcProtocolReadiness> probes,AdcManagementReadiness management,
         Action<AdcDeploymentBundle> validateGateway,bool allowPublicL4)
     {
-        this.approval=approval;this.quorum=quorum;this.probes=probes;
+        this.approval=approval;this.probes=probes;
         this.management=management;this.validateGateway=validateGateway;this.allowPublicL4=allowPublicL4;
         AdcHostApproval.PrivateDirectory(privateLockDirectory);
         // Provision the lock file with the same private ACL and single-link
         // contract as the approval; never create it in a request path.
+        fence=new AdcFenceLifecycle(privateLockDirectory,approval,new AdcRaftFence(quorum));
         lockPath=Path.Combine(privateLockDirectory,"adc-host.lock");
         using var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true);
     }
@@ -108,7 +109,7 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
         thread=0;
         previous?.Dispose();
     }
-    public IDisposable AcquireAuthority()
+    private IDisposable AcquireLocal()
     {
         if(held is not null)throw new InvalidOperationException("Host deployment is already active.");
         AdcHostApproval.PrivateDirectory(Path.GetDirectoryName(lockPath)!);
@@ -117,16 +118,26 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
         if(Interlocked.CompareExchange(ref held,next,null) is not null)
         {next.Dispose();throw new InvalidOperationException("Host deployment is already active.");}
         thread=Environment.CurrentManagedThreadId;
-        try{RequireAuthority();return new Lease(this);}
-        catch{Drop();throw;}
+        return new Lease(this);
+    }
+    public IDisposable AcquireAuthority()
+    {
+        var local=AcquireLocal();
+        try { fence.Acquire(); RequireAuthority(); return local; }
+        catch { local.Dispose(); throw; }
     }
     public void RequireAuthority()
     {
         if(held is null||thread!=Environment.CurrentManagedThreadId)
             throw new InvalidOperationException("No exclusive local deployment authority.");
-        var a=approval.Read();
-        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        quorum.Assert(a.Transaction,a.FenceEpoch,deadline.Token).GetAwaiter().GetResult();
+        fence.Assert();
+    }
+    internal void CompleteTerminal(AdcDeploymentJournal journal)
+    {
+        using var local=AcquireLocal();
+        var state=journal.Read();
+        if(state is not null && state.Phase is Phase.Committed or Phase.RolledBack)
+            fence.Complete(state);
     }
     public string ReadApprovedRevision()
     {RequireAuthority();return approval.Read().ApprovedRevision;}
@@ -157,14 +168,19 @@ internal sealed class AdcProtectedDeployment
 {
     private readonly AdcHostApproval approval;
     private readonly AdcNativeDeployment runtime;
+    private readonly AdcProtectedHostPolicy policy;
+    private readonly AdcDeploymentJournal journal;
     private readonly string node;
+    private readonly IReadOnlyDictionary<string,string> keys;
 
     internal AdcProtectedDeployment(AdcHostApproval approval,AdcProtectedHostPolicy policy,
         string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,
         string node,IReadOnlyDictionary<string,string> keys,AdcNativeServiceControl.Pin gatewayPin,
         AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout)
     {
-        this.approval=approval;this.node=node;
+        this.approval=approval;this.node=node;this.policy=policy;
+        journal=new AdcDeploymentJournal(journalDirectory);
+        this.keys=new Dictionary<string,string>(keys,StringComparer.Ordinal);
         if(approval.Read().Node!=node)throw new InvalidOperationException("Host approval targets another node.");
         runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,node,keys,policy,gatewayPin,l4Pin,timeout);
     }
@@ -175,11 +191,37 @@ internal sealed class AdcProtectedDeployment
         var a=approval.Read();
         if(a.Before!=before.Identity||a.After!=after.Identity)
             throw new InvalidOperationException("Forward snapshots differ from local approval.");
-        return runtime.Deploy(transaction,before,after,a.RouteReferences,grant);
+        if(!AdcDeploymentAuthorization.Verify(keys,transaction,node,before,after,grant,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+            throw new InvalidOperationException("Invalid signed deployment grant before fence acquisition.");
+        // Verify the signature again in the underlying coordinator. On failure,
+        // complete only if its durable journal proves this exact transaction
+        // reached a terminal state. Never release merely because an exception occurred.
+        try { return runtime.Deploy(transaction,before,after,a.RouteReferences,grant); }
+        finally { CompleteIfExactTerminal(); }
+    }
+    private void CompleteIfExactTerminal()
+    {
+        var a=approval.Read();
+        var state=journal.Read();
+        if(state is not null && state.Transaction==a.Transaction && state.Sequence==a.Sequence &&
+            state.Before==a.Before && state.After==a.After &&
+            state.Phase is Phase.Committed or Phase.RolledBack)
+            policy.CompleteTerminal(journal);
     }
     internal AdcDeploymentJournal.State Recover(string transaction,long sequence)
     {
         approval.RequireOperation(node,transaction,sequence);
-        return runtime.Recover(transaction,sequence);
+        var previous=journal.Read();
+        if(previous is not null && previous.Transaction==transaction && previous.Sequence==sequence &&
+            previous.Phase is Phase.Committed or Phase.RolledBack)
+        {
+            // A previous CAS release may have succeeded despite a lost reply.
+            // Retry only the matching completion receipt, without reacquiring.
+            CompleteIfExactTerminal();
+            return previous;
+        }
+        try { return runtime.Recover(transaction,sequence); }
+        finally { CompleteIfExactTerminal(); }
     }
 }
