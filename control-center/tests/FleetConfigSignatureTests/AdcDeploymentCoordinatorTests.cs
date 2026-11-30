@@ -9,8 +9,7 @@ internal static class AdcDeploymentCoordinatorTests
     private sealed class Fixture(AdcDeploymentBundle initial) : IAdcDeploymentRuntime
     {
         internal AdcDeploymentBundle Active = initial;
-        internal AdcDeploymentBundle? Backup;
-        internal int Restarts, Stores;
+        internal int Restarts;
         internal bool FailCandidate, FailRollback, Ready = true, Held;
         private sealed class Lease(Fixture owner) : IDisposable { public void Dispose() => owner.Held=false; }
         public IDisposable AcquireAuthority()
@@ -21,10 +20,6 @@ internal static class AdcDeploymentCoordinatorTests
         private void RequireAuthority() { if (!Held) throw new InvalidOperationException("missing authority"); }
         public void Validate(AdcDeploymentBundle bundle) => RequireAuthority();
         public Observation Observe() { RequireAuthority(); return new(Active.Identity,Ready,Ready); }
-        public void StoreRollback(string transaction,long sequence,AdcDeploymentBundle before)
-        { RequireAuthority(); Stores++; Backup=before; }
-        public AdcDeploymentBundle LoadRollback(string transaction,long sequence)
-        { RequireAuthority(); return Backup ?? throw new InvalidOperationException("missing backup"); }
         public void ReplaceAndRestart(AdcDeploymentBundle bundle)
         {
             RequireAuthority(); Restarts++; Active=bundle; Ready=false;
@@ -75,15 +70,21 @@ internal static class AdcDeploymentCoordinatorTests
         var clone=after.GatewayBytes(); clone[0]=0;
         Must(AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now),"bundle bytes cannot be mutated via accessor");
         var dir=Path.Combine(Path.GetTempPath(),"adc-coordinator-"+Guid.NewGuid().ToString("N"));
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
+        var root=dir;
+        if (OperatingSystem.IsWindows())
+        {
+            dir=Path.Combine(root,"ControlPlane");
+            WindowsStateProtection.InitializeStateDirectory(root,dir);
+        }
         else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
         try
         {
             var runtime=new Fixture(before);
             var journal=new AdcDeploymentJournal(dir);
-            var coordinator=new AdcDeploymentCoordinator(journal,runtime,node,pinned);
+            var backups=new AdcDeploymentBackupStore(dir);
+            var coordinator=new AdcDeploymentCoordinator(journal,backups,runtime,node,pinned);
             Reject(()=>coordinator.Deploy(id,before,after,[],signed with {Sequence=2}),"invalid signature refuses mutation");
-            Must(runtime.Restarts==0 && runtime.Stores==0 && journal.Read() is null,"invalid grant leaves no side effects");
+            Must(runtime.Restarts==0 && !Directory.EnumerateFiles(dir,"rollout_*.json").Any() && journal.Read() is null,"invalid grant leaves no side effects");
             runtime.FailCandidate=true;
             Reject(()=>coordinator.Deploy(id,before,after,[],signed),"candidate failure reported despite successful rollback");
             Must(journal.Read()?.Phase==Phase.RolledBack && runtime.Active.Identity==before.Identity &&
@@ -94,7 +95,7 @@ internal static class AdcDeploymentCoordinatorTests
             Reject(()=>coordinator.Deploy(second,before,after,[],signed2),"rollback failure reported");
             Must(journal.Read()?.Phase==Phase.RollingBack && !runtime.Ready,"failed rollback remains unresolved");
             runtime.FailRollback=false; runtime.FailCandidate=false;
-            coordinator=new AdcDeploymentCoordinator(new AdcDeploymentJournal(dir),runtime,node,pinned);
+            coordinator=new AdcDeploymentCoordinator(new AdcDeploymentJournal(dir),new AdcDeploymentBackupStore(dir),runtime,node,pinned);
             Must(coordinator.Recover(second,2).Phase==Phase.RolledBack && runtime.Ready,"reopened coordinator recovers incomplete intent");
             var third="rollout_2123456789ABCDEF01234567";
             var signed3=AdcDeploymentAuthorization.Sign(privatePem,third,node,before,after,3,now+120);
@@ -103,6 +104,6 @@ internal static class AdcDeploymentCoordinatorTests
             Reject(()=>coordinator.Deploy(third,before,after,[],signed3),"replayed or stale deployment refused");
             Must(!runtime.Held,"authority released on all paths");
         }
-        finally { Directory.Delete(dir,true); }
+        finally { Directory.Delete(root,true); }
     }
 }
