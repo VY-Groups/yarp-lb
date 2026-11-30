@@ -1,0 +1,172 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+/// <summary>
+/// Local, protected deployment intent journal. No OS mutation, signature
+/// verification, distributed fencing or runtime observation is performed here.
+/// The future privileged coordinator must establish those prerequisites.
+/// </summary>
+internal sealed class AdcDeploymentJournal
+{
+    internal enum Phase { Prepared, Applying, Verifying, RollingBack, Committed, RolledBack }
+    internal sealed record Snapshot(string PlanSha256, string GatewayConfigSha256,
+        string L4ConfigSha256, string ApprovedRevision);
+    internal sealed record Observation(Snapshot Snapshot, bool GatewayReady, bool L4Ready);
+    internal sealed record State(int Schema, string Transaction, long Sequence, Phase Phase,
+        Snapshot Before, Snapshot After, Observation? Evidence);
+
+    private const int MaxBytes = 16384;
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+    private readonly string directory;
+    private readonly string path;
+    private readonly string lockPath;
+
+    internal AdcDeploymentJournal(string protectedDirectory)
+    {
+        if (!Path.IsPathFullyQualified(protectedDirectory) || !Directory.Exists(protectedDirectory))
+            throw new InvalidDataException("Existing absolute protected deployment directory required.");
+        directory = Path.GetFullPath(protectedDirectory);
+        path = Path.Combine(directory, "adc-deployment.json");
+        lockPath = Path.Combine(directory, "adc-deployment.lock");
+        CheckDirectory();
+    }
+
+    private void CheckDirectory()
+    {
+        if ((File.GetAttributes(directory) & FileAttributes.ReparsePoint) != 0)
+            throw new InvalidDataException("Deployment directory cannot be a reparse point.");
+        if (!OperatingSystem.IsWindows() &&
+            (File.GetUnixFileMode(directory) & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
+                UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
+            throw new InvalidDataException("Deployment directory must be private.");
+    }
+
+    private static void CheckFile(string file)
+    {
+        if (!Path.Exists(file)) return;
+        var attributes = File.GetAttributes(file);
+        if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+            throw new InvalidDataException("Deployment state must be a regular file.");
+        if (!OperatingSystem.IsWindows() &&
+            (File.GetUnixFileMode(file) & (UnixFileMode.GroupRead | UnixFileMode.GroupWrite |
+                UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute)) != 0)
+            throw new InvalidDataException("Deployment state must be private.");
+    }
+
+    private FileStream Lock()
+    {
+        CheckDirectory();
+        CheckFile(lockPath);
+        var options = new FileStreamOptions { Mode = FileMode.OpenOrCreate, Access = FileAccess.ReadWrite, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(lockPath, options);
+    }
+
+    private static bool Valid(Snapshot? value) => value is not null &&
+        FleetRolloutJournal.IsDigest(value.PlanSha256) && FleetRolloutJournal.IsDigest(value.GatewayConfigSha256) &&
+        FleetRolloutJournal.IsDigest(value.L4ConfigSha256) && FleetRolloutJournal.IsDigest(value.ApprovedRevision);
+    private static bool Confirmed(Observation? evidence, Snapshot expected) =>
+        evidence is { GatewayReady: true, L4Ready: true } && evidence.Snapshot == expected;
+    private static bool Terminal(Phase phase) => phase is Phase.Committed or Phase.RolledBack;
+
+    private static void Validate(State? value)
+    {
+        if (value is null || value.Schema != 1 || !FleetRolloutJournal.IsTransaction(value.Transaction) ||
+            value.Sequence <= 0 || !Enum.IsDefined(value.Phase) || !Valid(value.Before) || !Valid(value.After) ||
+            value.Before.PlanSha256 == value.After.PlanSha256 ||
+            value.Before.ApprovedRevision != value.After.ApprovedRevision ||
+            (value.Phase == Phase.Committed ? !Confirmed(value.Evidence, value.After) :
+             value.Phase == Phase.RolledBack ? !Confirmed(value.Evidence, value.Before) : value.Evidence is not null))
+            throw new InvalidDataException("Invalid or unresolved deployment journal evidence.");
+    }
+
+    private State? ReadLocked()
+    {
+        CheckFile(path);
+        if (!Path.Exists(path)) return null;
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        if (stream.Length is < 1 or > MaxBytes) throw new InvalidDataException("Invalid deployment journal size.");
+        State? value;
+        try { value = JsonSerializer.Deserialize<State>(stream, Json); }
+        catch (JsonException ex) { throw new InvalidDataException("Invalid deployment journal JSON.", ex); }
+        Validate(value);
+        return value;
+    }
+
+    internal State? Read()
+    {
+        using var held = Lock();
+        return ReadLocked();
+    }
+
+    private void WriteLocked(State state)
+    {
+        Validate(state);
+        CheckFile(path);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(state, Json);
+        if (bytes.Length > MaxBytes) throw new InvalidDataException("Deployment journal exceeds size bound.");
+        var tmp = Path.Combine(directory, ".adc-deployment-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var stream = new FileStream(tmp, options))
+            {
+                stream.Write(bytes);
+                stream.Flush(flushToDisk: true);
+            }
+            File.Move(tmp, path, true);
+        }
+        finally { if (File.Exists(tmp)) File.Delete(tmp); }
+    }
+
+    // Begin pins both exact configuration identities and the approved route
+    // revision before any side effect. A legacy migration cannot use this path.
+    internal State Begin(string transaction, long sequence, AdcListenerPlan current, AdcListenerPlan candidate,
+        IEnumerable<string> approvedRouteReferences, Snapshot before, Snapshot after)
+    {
+        var receipt = candidate.DescribeTransition(current, approvedRouteReferences);
+        if (!receipt.RollbackPlanCompatible || !receipt.RequiresServiceRestart ||
+            receipt.ActivePlanSha256 != before.PlanSha256 || receipt.CandidatePlanSha256 != after.PlanSha256)
+            throw new InvalidDataException("Deployment snapshots do not match a reversible listener transition.");
+        var next = new State(1, transaction, sequence, Phase.Prepared, before, after, null);
+        Validate(next);
+        using var held = Lock();
+        var previous = ReadLocked();
+        if (previous is not null)
+        {
+            if (!Terminal(previous.Phase) || sequence <= previous.Sequence || transaction == previous.Transaction)
+                throw new InvalidOperationException("Unresolved or replayed deployment transaction.");
+            var last = previous.Phase == Phase.Committed ? previous.After : previous.Before;
+            if (before != last) throw new InvalidOperationException("Deployment baseline differs from last verified state.");
+        }
+        WriteLocked(next);
+        return next;
+    }
+
+    // Applying and RollingBack are intent records: persist before dispatch.
+    // A restarted coordinator must observe the actual state before deciding
+    // how to compensate, never infer that an intent completed.
+    internal State Advance(string transaction, long sequence, Phase expected, Phase next, Observation? evidence = null)
+    {
+        using var held = Lock();
+        var current = ReadLocked() ?? throw new InvalidOperationException("No deployment transaction.");
+        if (current.Transaction != transaction || current.Sequence != sequence || current.Phase != expected)
+            throw new InvalidOperationException("Stale deployment transition.");
+        var allowed = (expected, next) switch
+        {
+            (Phase.Prepared, Phase.Applying) or (Phase.Applying, Phase.Verifying) or
+            (Phase.Prepared or Phase.Applying or Phase.Verifying, Phase.RollingBack) or
+            (Phase.Verifying, Phase.Committed) or (Phase.RollingBack, Phase.RolledBack) => true,
+            _ => false
+        };
+        if (!allowed) throw new InvalidOperationException("Invalid deployment phase transition.");
+        if (next == Phase.Committed ? !Confirmed(evidence, current.After) :
+            next == Phase.RolledBack ? !Confirmed(evidence, current.Before) : evidence is not null)
+            throw new InvalidOperationException("Both engine readiness and exact observed snapshot required for terminal transition.");
+        var updated = current with { Phase = next, Evidence = evidence };
+        WriteLocked(updated);
+        return updated;
+    }
+}
