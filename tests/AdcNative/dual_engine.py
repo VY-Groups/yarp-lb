@@ -245,6 +245,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             if csrf:headers["X-CSRF-Token"]=csrf
             req=urllib.request.Request(admin_base+path,data=None if data is None else json.dumps(data).encode(),headers=headers,method=method)
             with opener.open(req,timeout=10) as r:return json.loads(r.read())
+        # The public health route can answer before the separate IPv6
+        # management listener has completed binding. Do not race the
+        # one-shot bootstrap POST: wait for the actual management socket.
+        def admin_listener_ready():
+            with socket.create_connection(("::1",admin),timeout=2):return True
+        wait(admin_listener_ready,"actual IPv6 management listener")
         admin_call("POST","/admin/api/bootstrap",{"username":"native_ci_admin","password":secrets.token_hex(24),"email":"native-ci@example.invalid"})
         session=admin_call("GET","/admin/api/session")
         if not session["privacyAccepted"]:admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
