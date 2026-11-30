@@ -124,7 +124,7 @@ with tempfile.TemporaryDirectory(prefix="adc-l4-svc-") as temp, sock(socket.SOCK
             created=True
             # Only this freshly created disposable service gets an environment.
             import winreg
-            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r"SYSTEM\CurrentControlSet\Services\"+name,0,winreg.KEY_SET_VALUE) as key:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r"SYSTEM\CurrentControlSet\Services"+"\\"+name,0,winreg.KEY_SET_VALUE) as key:
                 winreg.SetValueEx(key,"Environment",0,winreg.REG_MULTI_SZ,[
                     "GATEWAYCORE_ADC_LISTENER_PLAN_FILE="+str(manifest),
                     "DOTNET_ROOT="+str(pathlib.Path(dotnet).parent)])
