@@ -7,6 +7,11 @@ static void Must(bool result, string label)
     if (!result) throw new Exception("FAIL: " + label);
     Console.WriteLine("PASS: " + label);
 }
+if(args.Length==4 && args[0]=="--disposable-dual-engine")
+{
+    AdcNativeDualEngineAcceptance.Run(args[1],args[2],args[3]);
+    return;
+}
 if(args.Length==2 && args[0]=="--disposable-native-l4-quiesce")
 {
     AdcNativeServiceControlTests.QuiesceDisposableL4(args[1]);
