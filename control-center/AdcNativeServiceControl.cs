@@ -204,6 +204,15 @@ internal sealed class AdcNativeServiceControl
         return Run("/usr/bin/id",["-u"],timeout).Trim();
     }
 
+    internal static (string Gateway,string L4) VerifyIndependentConfigured(Pin gatewayPin,Pin l4Pin,TimeSpan timeout)
+    {
+        var gateway=new AdcNativeServiceControl(Engine.Gateway,gatewayPin,()=>{},timeout);
+        var l4=new AdcNativeServiceControl(Engine.L4,l4Pin,()=>{},timeout);
+        var g=gateway.Read();var l=l4.Read();
+        RequireIndependentPrincipals(g.Principal,l.Principal,CurrentPrincipal(timeout),Windows);
+        return(g.Principal,l.Principal);
+    }
+
     internal static void VerifyIndependentRunning(Pin gatewayPin,Pin l4Pin,TimeSpan timeout)
     {
         var gateway=new AdcNativeServiceControl(Engine.Gateway,gatewayPin,()=>{},timeout);
