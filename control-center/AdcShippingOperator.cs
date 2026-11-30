@@ -115,6 +115,23 @@ internal static class AdcShippingOperator
             cfg.Active is null||cfg.Candidate is null||cfg.Management is null||cfg.Approval is null||
             cfg.GatewayService is null||cfg.L4Service is null)
             throw new InvalidDataException("Invalid protected operator policy.");
+        // Validate the complete local layout before loading credentials or
+        // acquiring the distributed fence. A candidate must never be one
+        // of the files which this transaction overwrites during deployment.
+        static string[] Paths(BundleFiles b)=>[b.Manifest,b.Gateway,b.L4,b.ListenerSettings];
+        if(cfg.Management.ClientCertificate is null||cfg.Management.ClientKey is null||
+            cfg.Management.Root is null||cfg.BeforeProbes is null||cfg.AfterProbes is null)
+            throw new InvalidDataException("Incomplete protected operator inputs.");
+        var inputs=new List<string>{args[2],cfg.Approval.Path,cfg.GrantFile,
+            cfg.Management.ClientCertificate.Path,cfg.Management.ClientKey.Path,
+            cfg.Management.Root.Path,cfg.Management.SessionFile};
+        foreach(var probe in cfg.BeforeProbes.Concat(cfg.AfterProbes))
+        {
+            if(probe is null)throw new InvalidDataException("Missing protected probe.");
+            if(probe.Root is not null)inputs.Add(probe.Root.Path);
+        }
+        AdcHostPathLayout.Validate(Paths(cfg.Active),Paths(cfg.Candidate),inputs,
+            [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory]);
         var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256);
         var approved=approval.Read();
         if(approved.Schema!=3||approved.Node!=cfg.Node)

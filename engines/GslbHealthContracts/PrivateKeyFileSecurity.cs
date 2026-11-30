@@ -92,6 +92,16 @@ public static class PrivateKeyFileSecurity
                 ValidateLinuxOpenedObject(handle, purpose, isDirectory: false,
                     allowGroupOrOtherRead: allowGroupOrOtherRead,
                     requireSingleLink: requireSingleLink);
+            else if (requireSingleLink)
+            {
+                // Inspect the same no-follow handle, not a second path lookup.
+                // Windows hard links are not reparse points.
+                if (!GetFileInformationByHandle(handle, out var info))
+                    throw new InvalidDataException($"Unable to verify {purpose} link count",
+                        new Win32Exception(Marshal.GetLastPInvokeError()));
+                if (info.LinkCount != 1)
+                    throw new InvalidDataException($"{purpose} must have exactly one hard link");
+            }
             var stream = new FileStream(handle, FileAccess.Read);
             handle = null;
             return stream;
@@ -472,6 +482,18 @@ public static class PrivateKeyFileSecurity
         [FieldOffset(20)] public uint OwnerUid;
         [FieldOffset(28)] public ushort Mode;
     }
+
+    // BY_HANDLE_FILE_INFORMATION: 13 DWORDs, with nNumberOfLinks at byte 40.
+    [StructLayout(LayoutKind.Explicit, Size = 52)]
+    private struct WindowsFileInformation
+    {
+        [FieldOffset(40)] public uint LinkCount;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetFileInformationByHandle(SafeFileHandle handle,
+        out WindowsFileInformation information);
 
     [DllImport("kernel32.dll", EntryPoint = "CreateFileW", SetLastError = true, CharSet = CharSet.Unicode)]
     private static extern SafeFileHandle CreateFileW(string fileName, uint desiredAccess, uint shareMode,
