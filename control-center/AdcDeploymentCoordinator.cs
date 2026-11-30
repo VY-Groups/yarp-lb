@@ -116,17 +116,19 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
             throw new InvalidOperationException("Invalid, expired or wrong-target deployment signature.");
         using var authority = runtime.AcquireAuthority();
-        if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
-            DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
-            throw new InvalidOperationException("Deployment authorization expired during authority acquisition.");
-        runtime.Validate(before);
-        runtime.Validate(after);
-        if (!Ready(runtime.Observe(),before.Identity))
-            throw new InvalidOperationException("Actual deployment baseline is not verified.");
+        // Persist reversible intent immediately under authority. All later
+        // pre-dispatch failures use the Prepared-only recovery path.
         var state = journal.Begin(transaction,envelope.Sequence,before.Plan,after.Plan,
             approvedRouteReferences,before.Identity,after.Identity);
         try
         {
+            if (!AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                throw new InvalidOperationException("Deployment authorization expired during authority acquisition.");
+            runtime.Validate(before);
+            runtime.Validate(after);
+            if (!Ready(runtime.Observe(),before.Identity))
+                throw new InvalidOperationException("Actual deployment baseline is not verified.");
             backups.Store(transaction,envelope.Sequence,before);
             // Read back before any side effects and require identical bytes.
             var backup = backups.Load(transaction,envelope.Sequence,before.Identity);
@@ -152,9 +154,30 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
 
     // Recovery only compensates a previously persisted intent. It never
     // applies a new candidate or bypasses the runtime's authority requirement.
-    internal State Recover(string transaction, long sequence)
+    internal State Recover(string transaction, long sequence,
+        Func<(AdcDeploymentBundle Before,AdcDeploymentBundle After)>? undispatched=null,
+        IEnumerable<string>? routeReferences=null)
     {
         using var authority = runtime.AcquireAuthority();
+        var previous=journal.Read();
+        if(previous is null||previous.Transaction!=transaction||previous.Sequence!=sequence)
+        {
+            // A crash between the durable acquisition receipt and Begin
+            // may leave no exact journal. Never apply or restore files here.
+            // The shipping recovery-only policy requires the original fence.
+            if(undispatched is null||routeReferences is null||
+                (previous is not null &&
+                 (previous.Phase is not (Phase.Committed or Phase.RolledBack)||
+                  previous.Sequence>=sequence||previous.Transaction==transaction)))
+                throw new InvalidOperationException("Missing or conflicting deployment intent.");
+            var (before,after)=undispatched();
+            runtime.Validate(before);
+            var observed=runtime.Observe();
+            if(!Ready(observed,before.Identity))
+                throw new InvalidOperationException("Undispatched baseline changed; manual investigation required.");
+            var prepared=journal.Begin(transaction,sequence,before.Plan,after.Plan,routeReferences,before.Identity,after.Identity);
+            return Move(prepared,Phase.RolledBack,observed);
+        }
         return RecoverUnderAuthority(transaction,sequence);
     }
 

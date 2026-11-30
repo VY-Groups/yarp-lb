@@ -45,6 +45,8 @@ internal static class AdcFenceLifecycleTests
             static void Reject(Action action)
             {try{action();}catch(Exception e) when(e is IOException or InvalidOperationException){return;}throw new Exception("FAIL: expected refusal");}
             static void Must(bool ok,string label){if(!ok)throw new Exception("FAIL: "+label);Console.WriteLine("PASS: "+label);}
+            Reject(()=>Open().Acquire(recoveryOnly:true));
+            Must(transport.Acquires==0,"recovery without durable receipt cannot acquire new fence");
             // The original receipt must be present even when the CAS
             // reply is lost; reopen through the production reader below.
             Reject(()=>Open().Acquire());
@@ -54,8 +56,19 @@ internal static class AdcFenceLifecycleTests
                     receipt.RootElement.GetProperty("outcome").ValueKind==JsonValueKind.Null,
                     "durably published acquisition intent precedes ambiguous CAS");
 
-            var lifecycle=Open();lifecycle.Acquire();lifecycle.Assert();
+            var lifecycle=Open();lifecycle.Acquire(recoveryOnly:true);lifecycle.Assert();
             Must(transport.Acquires==1,"lost acquisition response recovered exact original owner, no duplicate CAS");
+            // A different local approval for the same tx/epoch cannot
+            // inherit the persisted authority even with valid file permissions.
+            var different=JsonSerializer.SerializeToUtf8Bytes(a with {After=after with {GatewayConfigSha256=Hash('F')}},
+                new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            var otherPath=Path.Combine(dir,"other-approval.json");File.WriteAllBytes(otherPath,different);
+            if(OperatingSystem.IsLinux())File.SetUnixFileMode(otherPath,UnixFileMode.UserRead|UnixFileMode.UserWrite);
+            var other=new AdcHostApproval(otherPath,Convert.ToHexString(SHA256.HashData(different)));
+            bool refused=false;
+            try{new AdcFenceLifecycle(dir,other,transport).Acquire(recoveryOnly:true);}
+            catch(InvalidDataException){refused=true;}
+            Must(refused&&transport.Acquires==1,"changed approval cannot inherit original fence receipt");
             transport.Partition=true;Reject(()=>lifecycle.Assert());transport.Partition=false;
             var pending=new AdcDeploymentJournal.State(2,tx,1,Phase.Applying,before,after,null);
             Reject(()=>lifecycle.Complete(pending));

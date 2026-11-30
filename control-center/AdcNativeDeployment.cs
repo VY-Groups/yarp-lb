@@ -86,5 +86,7 @@ internal sealed class AdcNativeDeployment
     internal AdcDeploymentJournal.State Deploy(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
         IEnumerable<string> approvedRouteReferences,FleetConfigSignature.SignedV2 grant)=>
         coordinator.Deploy(transaction,before,after,approvedRouteReferences,grant);
-    internal AdcDeploymentJournal.State Recover(string transaction,long sequence)=>coordinator.Recover(transaction,sequence);
+    internal AdcDeploymentJournal.State Recover(string transaction,long sequence,
+        Func<(AdcDeploymentBundle Before,AdcDeploymentBundle After)>? undispatched=null,
+        IEnumerable<string>? routeReferences=null)=>coordinator.Recover(transaction,sequence,undispatched,routeReferences);
 }

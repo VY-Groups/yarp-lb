@@ -131,6 +131,15 @@ internal static class AdcDeploymentCoordinatorTests
             Must(coordinator.Deploy(fourth,before,after,[],signed4).Phase==Phase.Committed &&
                 runtime.Active.Identity==after.Identity && runtime.Ready,"verified new snapshot commits");
             Reject(()=>coordinator.Deploy(fourth,before,after,[],signed4),"replayed or stale deployment refused");
+            var fifth="rollout_4123456789ABCDEF01234567";
+            int mutations=runtime.Restarts;
+            runtime.Ready=false;
+            Reject(()=>coordinator.Recover(fifth,5,()=>(after,before),[]),"no-intent recovery refuses unready baseline");
+            Must(journal.Read()?.Transaction==fourth&&runtime.Restarts==mutations,"unready recovery preserves previous terminal journal and files");
+            runtime.Ready=true;
+            Must(coordinator.Recover(fifth,5,()=>(after,before),[]).Phase==Phase.RolledBack &&
+                runtime.Active.Identity==after.Identity&&runtime.Restarts==mutations,
+                "verified no-dispatch recovery records rollback without service or file mutation");
             Must(!runtime.Held,"authority released on all paths");
         }
         finally { Directory.Delete(root,true); }

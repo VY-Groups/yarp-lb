@@ -134,7 +134,7 @@ internal static class AdcShippingOperator
                 b.Identity==approved.Before?beforeProbes:b.Identity==approved.After?afterProbes:
                     throw new InvalidDataException("Unapproved readiness snapshot.");
             var policy=new AdcProtectedHostPolicy(approval,quorum,cfg.LockDirectory,Select,management,
-                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4);
+                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1]=="recover");
             var runtime=new AdcProtectedDeployment(approval,policy,cfg.JournalDirectory,cfg.BackupDirectory,
                 cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,cfg.Node,
                 cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
@@ -163,7 +163,8 @@ internal static class AdcShippingOperator
                 }
                 state=runtime.Deploy(approved.Transaction,before,after,grant);
             }
-            else state=runtime.Recover(approved.Transaction,approved.Sequence);
+            else state=runtime.Recover(approved.Transaction,approved.Sequence,
+                ()=> (Bundle(cfg.Active,approved.ApprovedRevision),Bundle(cfg.Candidate,approved.ApprovedRevision)));
             Console.WriteLine("ADC_DEPLOYMENT_"+state.Phase.ToString().ToUpperInvariant());
             return state.Phase is AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack?0:78;
         }

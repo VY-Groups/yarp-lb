@@ -14,6 +14,7 @@ internal sealed class AdcHostApproval
     internal sealed record Document(int Schema,string Node,string Transaction,long Sequence,long MinimumFenceEpoch,
         string ApprovedRevision,Snapshot Before,Snapshot After,string[] RouteReferences);
     private readonly string path,pin;
+    internal string Digest=>pin.ToUpperInvariant();
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
 
@@ -130,16 +131,16 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
     private readonly Func<AdcDeploymentBundle,AdcProtocolReadiness> probes;
     private readonly AdcManagementReadiness management;
     private readonly Action<AdcDeploymentBundle> validateGateway;
-    private readonly bool allowPublicL4;
+    private readonly bool allowPublicL4,recoveryOnly;
     private FileStream? held;
     private int thread;
 
     internal AdcProtectedHostPolicy(AdcHostApproval approval,FleetQuorum quorum,string privateLockDirectory,
         Func<AdcDeploymentBundle,AdcProtocolReadiness> probes,AdcManagementReadiness management,
-        Action<AdcDeploymentBundle> validateGateway,bool allowPublicL4)
+        Action<AdcDeploymentBundle> validateGateway,bool allowPublicL4,bool recoveryOnly=false)
     {
         this.approval=approval;this.probes=probes;
-        this.management=management;this.validateGateway=validateGateway;this.allowPublicL4=allowPublicL4;
+        this.management=management;this.validateGateway=validateGateway;this.allowPublicL4=allowPublicL4;this.recoveryOnly=recoveryOnly;
         AdcHostApproval.PrivateDirectory(privateLockDirectory);
         // Provision the lock file with the same private ACL and single-link
         // contract as the approval; never create it in a request path.
@@ -171,7 +172,7 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
     public IDisposable AcquireAuthority()
     {
         var local=AcquireLocal();
-        try { fence.Acquire(); RequireAuthority(); return local; }
+        try { fence.Acquire(recoveryOnly); RequireAuthority(); return local; }
         catch { local.Dispose(); throw; }
     }
     public void RequireAuthority()
@@ -261,7 +262,8 @@ internal sealed class AdcProtectedDeployment
             state.Phase is Phase.Committed or Phase.RolledBack)
             policy.CompleteTerminal(journal);
     }
-    internal AdcDeploymentJournal.State Recover(string transaction,long sequence)
+    internal AdcDeploymentJournal.State Recover(string transaction,long sequence,
+        Func<(AdcDeploymentBundle Before,AdcDeploymentBundle After)>? undispatched=null)
     {
         approval.RequireOperation(node,transaction,sequence);
         var previous=journal.Read();
@@ -273,7 +275,18 @@ internal sealed class AdcProtectedDeployment
             CompleteIfExactTerminal();
             return previous;
         }
-        try { return runtime.Recover(transaction,sequence); }
+        // Load the pinned bundle files only if the exact journal was never
+        // established. A partial application must recover from its archive.
+        (AdcDeploymentBundle Before,AdcDeploymentBundle After) ApprovedBundles()
+        {
+            var (before,after)=(undispatched??throw new InvalidOperationException("Missing undispatched snapshots."))();
+            var a=approval.Read();
+            if(before.Identity!=a.Before||after.Identity!=a.After)
+                throw new InvalidDataException("Undispatched snapshots differ from original approval.");
+            approval.RequireGatewayTransition(before,after);
+            return(before,after);
+        }
+        try { return runtime.Recover(transaction,sequence,undispatched is null?null:ApprovedBundles,approval.Read().RouteReferences); }
         finally { CompleteIfExactTerminal(); }
     }
 }
