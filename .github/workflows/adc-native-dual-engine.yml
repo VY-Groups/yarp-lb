@@ -83,6 +83,10 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH python3 tests/AdcNative/dual_engine.py
+      - name: Independent Linux identities with commissioned credentials and actual rollback
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH env GC_ADC_SEPARATE_IDENTITIES=true python3 tests/AdcNative/dual_engine.py
 
   licensed-native-raft-linux:
     runs-on: ubuntu-24.04

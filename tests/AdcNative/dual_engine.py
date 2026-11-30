@@ -32,6 +32,8 @@ openssl=shutil.which("openssl") or (r"C:\Program Files\Git\usr\bin\openssl.exe" 
 if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
 controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
+separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
+if separate and (windows or commercial):raise RuntimeError("Separate ordinary Linux fixture only")
 if commercial and windows:raise RuntimeError("licensed quorum fixture is Linux-only")
 gateway=pathlib.Path(commercial)/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
 l4=pathlib.Path(commercial)/"l4" if commercial else repo/"artifacts/adc-native/l4"
@@ -164,10 +166,50 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                   "Udp":[{"Name":"udp","ListenHost":"127.0.0.1","ListenPort":udp,
                   "Backends":[{"Host":"127.0.0.1","Port":udp_backend.getsockname()[1]}]}]})
         files(cfg,tcp,vip,"before")
-        common={"GATEWAYCORE_ADC_LISTENER_PLAN_FILE":str(cfg/"manifest.json"),"DOTNET_ROOT":str(pathlib.Path(dotnet).resolve().parent)}
-        gw_env={**common,"ASPNETCORE_ENVIRONMENT":"Production","YARP_CONTROL_PLANE_DIR":str(state),
-                "YARP_RUNTIME_CONFIG_PATH":str(cfg/"appsettings.json"),"YARP_LISTENERS_CONFIG_FILE":str(cfg/"listeners.json")}
-        if not windows:gw_env.update({"YARP_LINUX_DP_CERT_PFX_PATH":str(sec/"dp.pfx"),"YARP_LINUX_DP_CERT_PASSWORD_FILE":str(sec/"dp.password")})
+        active={name:cfg/name for name in ("manifest.json","appsettings.json","l4.json","listeners.json")}
+        engine_state=state
+        engine_secrets=sec
+        if separate:
+            commissioned=pathlib.Path("/var/lib/gatewaycore-adc")
+            run(["bash",repo/"ops/adc/provision-identities.sh"])
+            role=commissioned/"gateway-gateway"
+            engine_state=role/"state"
+            engine_secrets=role/"secrets"
+            # Exact same valid TLS and DP credentials used by the baseline,
+            # with the private controller client key never imported to engines.
+            def rewrite(directory):
+                listener=directory/"listeners.json"
+                obj=json.loads(listener.read_text())
+                for field in ("trafficPfxPath","trafficPfxPasswordFile","managementPfxPath","managementPfxPasswordFile","clientCaPemPath"):
+                    obj[field]=str(engine_secrets/pathlib.Path(obj[field]).name)
+                write(listener,obj)
+            rewrite(cfg)
+            source=commissioned/"controller/import"
+            import_names=("manifest.json","appsettings.json","listeners.json","l4.json","traffic.pfx","traffic.password","management.pfx","management.password","ca.crt","dp.pfx","dp.password")
+            for name in import_names:
+                shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
+                (source/name).chmod(0o600)
+            write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest() for name in import_names})
+            run([dotnet,controller,"--adc-import-bootstrap",hashlib.sha256((source/"import.json").read_bytes()).hexdigest()])
+            active={"manifest.json":commissioned/"shared/manifest.json",
+                    "appsettings.json":role/"config/appsettings.json","listeners.json":role/"config/listeners.json",
+                    "l4.json":commissioned/"gateway-l4/config/l4.json"}
+            # Serve only root-owned, non-writable engine payloads to the
+            # service accounts; never grant access to the runner workspace.
+            app_root=pathlib.Path("/opt/gatewaycore-adc-ci")
+            if app_root.exists():raise RuntimeError("Existing engine payload root")
+            app_root.mkdir(mode=0o755)
+            for source_dir,dest in ((gateway,app_root/"gateway"),(l4,app_root/"l4")):
+                shutil.copytree(source_dir,dest)
+                for child in [dest,*dest.rglob("*")]:
+                    if child.is_symlink():raise RuntimeError("Linked engine payload")
+                    child.chmod(0o755 if child.is_dir() or child.stat().st_mode&0o111 else 0o644)
+            gateway=app_root/"gateway";l4=app_root/"l4"
+        common={"GATEWAYCORE_ADC_LISTENER_PLAN_FILE":str(active["manifest.json"]),"DOTNET_ROOT":str(pathlib.Path(dotnet).resolve().parent)}
+        gw_env={**common,"ASPNETCORE_ENVIRONMENT":"Production","YARP_CONTROL_PLANE_DIR":str(engine_state),
+                "YARP_RUNTIME_CONFIG_PATH":str(active["appsettings.json"]),"YARP_LISTENERS_CONFIG_FILE":str(active["listeners.json"])}
+        if not windows:gw_env.update({"YARP_LINUX_DP_CERT_PFX_PATH":str(engine_secrets/"dp.pfx"),"YARP_LINUX_DP_CERT_PASSWORD_FILE":str(engine_secrets/"dp.password")})
+        if separate:gw_env["GATEWAYCORE_ADC_MANAGED_RUNTIME"]="1"
         l4_env=dict(common)
         if commercial:
             # Copy only the pinned client inventory and credentials into
@@ -210,7 +252,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     x=str(x)
                     if any(c in x for c in '\n\r"%\\'):raise RuntimeError("unsupported systemd fixture path")
                     return '"'+x+'"'
-                unit="[Service]\nType=exec\nUser=root\nUMask=0077\nRestart=on-failure\nRestartSec=20s\nTimeoutStopSec=30s\n"
+                account=("gateway-gateway" if name==names[0] else "gateway-l4") if separate else "root"
+                unit="[Service]\nType=exec\nUser="+account+"\nUMask=0077\nRestart=on-failure\nRestartSec=20s\nTimeoutStopSec=30s\n"
                 # WorkingDirectory is a path directive, not ExecStart argv.
                 # Reject unsupported fixture paths instead of emitting quotes.
                 if not app.is_absolute() or any(c.isspace() or c in '%"\\' for c in str(app)):
@@ -223,7 +266,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run(["systemd-analyze","verify",str(path)])
                 run(["systemctl","daemon-reload"])
         install(names[0],gateway,"GatewayCoreYarp",gw_env)
-        install(names[1],l4,"L4Proxy",l4_env,[cfg/"l4.json"])
+        install(names[1],l4,"L4Proxy",l4_env,[active["l4.json"]])
         for name in reversed(names):
             r=native("start",name)
             if r.returncode:
@@ -258,33 +301,37 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
         def readiness():
             result=admin_call("GET","/admin/api/adc-deployment-readiness")
-            return result["ready"] and result["gatewayConfigSha256"]==hashlib.sha256((cfg/"appsettings.json").read_bytes()).hexdigest().upper()
+            return result["ready"] and result["gatewayConfigSha256"]==hashlib.sha256(active["appsettings.json"].read_bytes()).hexdigest().upper()
         wait(readiness,"actual authenticated startup proof")
         def invoke(op,seq):
             r=run([dotnet,controller,"--disposable-dual-engine",op,state,str(seq)],False,timeout=420)
             print(r.stdout,flush=True)
             if r.returncode or ("ADC_NATIVE_DUAL_"+op.upper()+"_PASS") not in r.stdout:
                 raise RuntimeError("native transaction failed: "+r.stderr[-10000:])
-        original={f.name:f.read_bytes() for f in cfg.iterdir() if f.is_file()}
+        original={name:f.read_bytes() for name,f in active.items()}
+        def prepare(t,v,marker):
+            files(candidate,t,v,marker)
+            if separate:rewrite(candidate)
         def verify_restored():
             for name,data in original.items():
-                if (cfg/name).read_bytes()!=data:raise RuntimeError("rollback bytes differ: "+name)
+                if active[name].read_bytes()!=data:raise RuntimeError("rollback bytes differ: "+name)
             wait(readiness,"authenticated readiness after rollback")
         # Hold an exclusive real socket through the complete transaction.
         with bound() as blocker:
-            blocker.listen();files(candidate,blocker.getsockname()[1],unique(),"l4-failure")
+            blocker.listen();prepare(blocker.getsockname()[1],unique(),"l4-failure")
             invoke("rollback",1);verify_restored()
         print("PASS: real L4 bind failure automatically restored both engines",flush=True)
         with bound() as blocker:
-            blocker.listen();files(candidate,unique(),blocker.getsockname()[1],"gateway-failure")
+            blocker.listen();prepare(unique(),blocker.getsockname()[1],"gateway-failure")
             invoke("rollback",2);verify_restored()
         print("PASS: real Gateway bind failure automatically restored both engines",flush=True)
-        files(candidate,unique(),unique(),"successful-candidate")
+        prepare(unique(),unique(),"successful-candidate")
         invoke("commit",3)
         for f in candidate.iterdir():
-            if (cfg/f.name).read_bytes()!=f.read_bytes():raise RuntimeError("commit bytes differ: "+f.name)
+            if active[f.name].read_bytes()!=f.read_bytes():raise RuntimeError("commit bytes differ: "+f.name)
         wait(readiness,"authenticated readiness after commit")
         print("PASS: actual SCM/systemd dual-engine signed transaction, automatic rollback and positive HTTP/3",flush=True)
+        if separate:print("ADC_LINUX_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
         for name in created:
@@ -297,3 +344,5 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 (pathlib.Path("/run/systemd/system")/name).unlink()
         if created and not windows:run(["systemctl","daemon-reload"])
         if initialized and windows:shutil.rmtree(state.parent)
+        # Provisioning is confined to a fresh hosted VM; never remove the
+        # fixed commissioned root from a customer host or reuse its state.

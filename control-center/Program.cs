@@ -124,6 +124,38 @@ if(args.Length>0 && args[0]=="--linux-dp-key-issue")
 // Disposable EC2 CI uses a private workspace; production Linux state is
 // explicitly selected and owned through YARP_CONTROL_PLANE_DIR.
 var ec2Lab = Ec2WorkflowLab.Enabled;
+var adcManagedSetting=Environment.GetEnvironmentVariable("GATEWAYCORE_ADC_MANAGED_RUNTIME");
+if(adcManagedSetting is not (null or "1"))
+    throw new InvalidOperationException("Unsupported ADC managed runtime mode.");
+var adcManaged=adcManagedSetting=="1";
+if(adcManaged)
+{
+    if(ec2Lab||!OperatingSystem.IsLinux()||args.Length!=0||
+        AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))=="0")
+        throw new InvalidOperationException("Managed ADC runtime requires a dedicated native Linux Gateway service.");
+    var expected=AdcNativeServiceControl.Run("/usr/bin/id",["-u","--","gateway-gateway"],TimeSpan.FromSeconds(5)).Trim();
+    if(AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!=expected)
+        throw new InvalidOperationException("Unexpected managed ADC Gateway account.");
+    const string root="/var/lib/gatewaycore-adc";
+    const string role=root+"/gateway-gateway";
+    var required=new Dictionary<string,string>{
+        ["YARP_CONTROL_PLANE_DIR"]=role+"/state",
+        ["YARP_RUNTIME_CONFIG_PATH"]=role+"/config/appsettings.json",
+        ["YARP_LISTENERS_CONFIG_FILE"]=role+"/config/listeners.json",
+        ["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=root+"/shared/manifest.json",
+        ["YARP_LINUX_DP_CERT_PFX_PATH"]=role+"/secrets/dp.pfx",
+        ["YARP_LINUX_DP_CERT_PASSWORD_FILE"]=role+"/secrets/dp.password"};
+    foreach(var (key,value) in required)
+        if(Environment.GetEnvironmentVariable(key)!=value)
+            throw new InvalidOperationException("Managed ADC Gateway fixed environment mismatch.");
+    foreach(var key in new[]{"YARP_RUNTIME_CONFIG_PATH","YARP_LISTENERS_CONFIG_FILE","GATEWAYCORE_ADC_LISTENER_PLAN_FILE"})
+    {
+        using var stream=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.OpenPrivateFileRead(required[key],
+            "ADC managed configuration",allowGroupOrOtherRead:true,requireSingleLink:true);
+        if(File.GetUnixFileMode(required[key])!=(UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead))
+            throw new InvalidOperationException("Managed ADC configuration mode mismatch.");
+    }
+}
 var privateDir = ec2Lab ? Ec2WorkflowLab.PrivateDirectory()
     : OperatingSystem.IsLinux() ? LinuxKeyProtection.InitializeStateDirectory()
     : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
@@ -427,8 +459,8 @@ if (OperatingSystem.IsLinux() && !ec2Lab)
         throw new InvalidOperationException("Linux requires absolute YARP_RUNTIME_CONFIG_PATH under the private state directory");
     applicationConfigPath = Path.GetFullPath(applicationConfigPath);
     var rel = Path.GetRelativePath(privateDir, applicationConfigPath);
-    if (rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel) ||
-        !rel.Equals(Path.Combine("config","appsettings.json"),StringComparison.Ordinal))
+    if (!adcManaged && (rel.StartsWith("..", StringComparison.Ordinal) || Path.IsPathRooted(rel) ||
+        !rel.Equals(Path.Combine("config","appsettings.json"),StringComparison.Ordinal)))
         throw new InvalidOperationException("Linux YARP runtime config must be state/config/appsettings.json");
     if (!File.Exists(applicationConfigPath) ||
         (File.GetAttributes(applicationConfigPath) & FileAttributes.ReparsePoint) != 0)
@@ -2774,6 +2806,8 @@ IResult? ValidateChangeSafely(JsonObject submitted)
 async Task<(IResult? Denied, string? Backup)> CommitRoutingBytes(HttpContext ctx,
     byte[] before, byte[] proposed, string operation)
 {
+    if(adcManaged)
+        return(Results.Conflict(new {error="Managed ADC configuration is controller-owned. Submit a signed coordinated deployment instead."}),null);
     var denied = await ConfirmStateMutation(ctx, configPath, before, proposed, operation, true);
     if (denied is not null) return (denied, null);
     try { await loginGate.WaitAsync(ctx.RequestAborted); }
