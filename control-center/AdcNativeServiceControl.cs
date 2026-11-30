@@ -123,7 +123,9 @@ internal sealed class AdcNativeServiceControl
         if ((properties.TryGetValue("EnvironmentFiles",out var files) && !string.IsNullOrWhiteSpace(files)) ||
             System.Text.RegularExpressions.Regex.IsMatch(cat,@"(?m)^\s*EnvironmentFile\s*="))
             throw new InvalidDataException("External systemd EnvironmentFile is unsupported by deployment pinning.");
-        var configuredExecutable=exec["{ path=".Length..split].Trim();
+        var pathEnd=exec.IndexOf(" ; argv[]=",StringComparison.Ordinal);
+        if(pathEnd<0||pathEnd>=split)throw new InvalidDataException("Missing systemd executable path.");
+        var configuredExecutable=exec["{ path=".Length..pathEnd].Trim();
         configuredExecutable=System.Text.RegularExpressions.Regex.Replace(configuredExecutable,
             @"\\x([0-9A-Fa-f]{2})",m=>((char)Convert.ToInt32(m.Groups[1].Value,16)).ToString());
         var definition=JsonSerializer.Serialize(new[]{
