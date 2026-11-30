@@ -75,7 +75,12 @@ internal static class AdcDeploymentCoordinatorTests
         var clone=after.GatewayBytes(); clone[0]=0;
         Must(AdcDeploymentAuthorization.Verify(pinned,id,node,before,after,signed,now),"bundle bytes cannot be mutated via accessor");
         var dir=Path.Combine(Path.GetTempPath(),"adc-coordinator-"+Guid.NewGuid().ToString("N"));
-        if (OperatingSystem.IsWindows()) Directory.CreateDirectory(dir);
+        var root=dir;
+        if (OperatingSystem.IsWindows())
+        {
+            dir=Path.Combine(root,"ControlPlane");
+            WindowsStateProtection.InitializeStateDirectory(root,dir);
+        }
         else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
         try
         {
@@ -103,6 +108,6 @@ internal static class AdcDeploymentCoordinatorTests
             Reject(()=>coordinator.Deploy(third,before,after,[],signed3),"replayed or stale deployment refused");
             Must(!runtime.Held,"authority released on all paths");
         }
-        finally { Directory.Delete(dir,true); }
+        finally { Directory.Delete(root,true); }
     }
 }
