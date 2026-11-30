@@ -199,6 +199,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             app_root=pathlib.Path("/opt/gatewaycore-adc-ci")
             if app_root.exists():raise RuntimeError("Existing engine payload root")
             app_root.mkdir(mode=0o755)
+            app_root.chmod(0o755)
             for source_dir,dest in ((gateway,app_root/"gateway"),(l4,app_root/"l4")):
                 shutil.copytree(source_dir,dest)
                 for child in [dest,*dest.rglob("*")]:
