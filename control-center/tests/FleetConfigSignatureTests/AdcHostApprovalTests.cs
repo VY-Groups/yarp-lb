@@ -1,0 +1,64 @@
+using System.Text.Json;
+using System.Security.Cryptography;
+using System.Text;
+using Snapshot=AdcDeploymentJournal.Snapshot;
+
+internal static class AdcHostApprovalTests
+{
+    internal static void Run()
+    {
+        string root=Path.Combine(Path.GetTempPath(),"adc-approved-"+Guid.NewGuid().ToString("N"));
+        string dir=root;
+        if(OperatingSystem.IsWindows())
+        {
+            dir=Path.Combine(root,"ControlPlane");
+            WindowsStateProtection.InitializeStateDirectory(root,dir);
+        }
+        else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+        try
+        {
+            var path=Path.Combine(dir,"approval.json");
+            var revision=new string('A',64);
+            var rows=new AdcListenerPlan.Entry[]{
+                new("gateway-http","127.0.0.1",18080,"HTTP"),new("gateway-https","127.0.0.1",18443,"HTTPS"),
+                new("gateway-admin","127.0.0.2",19443,"ADMIN"),new("gateway-metrics","127.0.0.2",19444,"METRICS")};
+            AdcDeploymentBundle Make(int port)=>new(
+                JsonSerializer.SerializeToUtf8Bytes(new AdcListenerPlan.Document(1,[..rows,new("tcp","127.0.0.1",port,"TCP")]),
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+                Encoding.UTF8.GetBytes("{}"),
+                Encoding.UTF8.GetBytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":"+port+"}],\"Udp\":[]}"),revision);
+            var before=Make(19000);var after=Make(19001);
+            const string tx="rollout_0123456789ABCDEF01234567";
+            var approval=new AdcHostApproval.Document(1,"node1",tx,1,123,revision,before.Identity,after.Identity,[]);
+            var bytes=JsonSerializer.SerializeToUtf8Bytes(approval,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            File.WriteAllBytes(path,bytes);
+            if(OperatingSystem.IsLinux())File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite);
+            var policy=new AdcHostApproval(path,Convert.ToHexString(SHA256.HashData(bytes)));
+            policy.RequireOperation("node1",tx,1);
+            policy.RequireBundle(before);policy.RequireBundle(after);
+            Console.WriteLine("PASS: exact locally approved transaction and both snapshots");
+            static void Reject(Action action,string label)
+            {
+                try{action();}
+                catch(Exception e) when(e is InvalidOperationException or InvalidDataException or IOException)
+                {Console.WriteLine("PASS: "+label);return;}
+                throw new Exception("FAIL: "+label);
+            }
+            Reject(()=>policy.RequireOperation("node2",tx,1),"wrong node refused");
+            Reject(()=>policy.RequireOperation("node1",tx,2),"wrong sequence refused");
+            Reject(()=>policy.RequireBundle(Make(19002)),"unapproved configuration refused");
+            File.AppendAllText(path," ");
+            Reject(()=>policy.Read(),"changed approval bytes refused");
+            File.WriteAllBytes(path,bytes);
+            if(OperatingSystem.IsLinux())
+            {
+                File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead);
+                Reject(()=>policy.Read(),"nonprivate approval refused");
+                File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite);
+            }
+            policy.RequireOperation("node1",tx,1);
+            Console.WriteLine("PASS: original protected approval remains valid");
+        }
+        finally{Directory.Delete(root,true);}
+    }
+}

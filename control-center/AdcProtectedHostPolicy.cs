@@ -1,0 +1,185 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Text.Json.Nodes;
+using GatewayCore.Gslb.Contracts;
+using Snapshot=AdcDeploymentJournal.Snapshot;
+using Phase=AdcDeploymentJournal.Phase;
+
+/// <summary>Locally provisioned, exact-transaction approval. This is separate
+/// from the signed deployment grant; an externally supplied grant cannot
+/// select host paths, approved routes, fence epoch or configuration bytes.</summary>
+internal sealed class AdcHostApproval
+{
+    internal sealed record Document(int Schema,string Node,string Transaction,long Sequence,long FenceEpoch,
+        string ApprovedRevision,Snapshot Before,Snapshot After,string[] RouteReferences);
+    private readonly string path,pin;
+    private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
+    {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
+
+    internal AdcHostApproval(string path,string sha256)
+    {
+        if(!Path.IsPathFullyQualified(path)||!FleetRolloutJournal.IsDigest(sha256))
+            throw new InvalidDataException("Protected approval path and independent digest required.");
+        this.path=Path.GetFullPath(path);pin=sha256;
+        _=Read();
+    }
+
+    internal static void PrivateDirectory(string directory)
+    {
+        if(!Path.IsPathFullyQualified(directory))throw new InvalidDataException("Absolute private state path required.");
+        if(OperatingSystem.IsWindows())WindowsStateProtection.ValidateOfflineKeyRingDirectory(directory);
+        else if(OperatingSystem.IsLinux())PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(directory,"ADC host policy");
+        else throw new PlatformNotSupportedException();
+    }
+
+    private static bool ValidSnapshot(Snapshot? s,string revision)=>s is not null&&
+        s.ApprovedRevision==revision&&FleetRolloutJournal.IsDigest(s.PlanSha256)&&
+        FleetRolloutJournal.IsDigest(s.ManifestBytesSha256)&&FleetRolloutJournal.IsDigest(s.GatewayConfigSha256)&&
+        FleetRolloutJournal.IsDigest(s.L4ConfigSha256);
+    internal Document Read()
+    {
+        PrivateDirectory(Path.GetDirectoryName(path)!);
+        var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"ADC deployment approval",32768,requireSingleLink:true);
+        if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(pin)))
+            throw new InvalidDataException("Local deployment approval differs from provisioned digest.");
+        var row=JsonSerializer.Deserialize<Document>(bytes,Json);
+        if(row is null||row.Schema!=1||row.Node is null||
+            !System.Text.RegularExpressions.Regex.IsMatch(row.Node,@"\A[A-Za-z0-9_-]{1,64}\z")||
+            !FleetRolloutJournal.IsTransaction(row.Transaction)||row.Sequence<=0||row.FenceEpoch<=0||
+            !FleetRolloutJournal.IsDigest(row.ApprovedRevision)||
+            !ValidSnapshot(row.Before,row.ApprovedRevision)||!ValidSnapshot(row.After,row.ApprovedRevision)||
+            row.Before.PlanSha256==row.After.PlanSha256||
+            row.RouteReferences is null||row.RouteReferences.Length>4096||
+            row.RouteReferences.Any(x=>x is null||!System.Text.RegularExpressions.Regex.IsMatch(x,@"\A[A-Za-z0-9_-]{1,64}\z"))||
+            row.RouteReferences.Distinct(StringComparer.Ordinal).Count()!=row.RouteReferences.Length)
+            throw new InvalidDataException("Invalid locally approved deployment contract.");
+        return row;
+    }
+    internal void RequireBundle(AdcDeploymentBundle bundle)
+    {
+        var a=Read();
+        if(bundle.Identity!=a.Before&&bundle.Identity!=a.After)
+            throw new InvalidOperationException("Bundle is not an independently approved exact snapshot.");
+    }
+    internal void RequireOperation(string node,string transaction,long sequence)
+    {
+        var a=Read();
+        if(a.Node!=node||a.Transaction!=transaction||a.Sequence!=sequence)
+            throw new InvalidOperationException("Operation does not match local deployment approval.");
+    }
+}
+
+/// <summary>Uses the existing persistent fleet transaction fence. Acquisition
+/// and release belong to the external privileged fleet workflow. This policy
+/// never silently acquires, transfers or releases a fence, even on failure.
+/// A separate local lock excludes concurrent invocations for the same host.</summary>
+internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
+{
+    private readonly AdcHostApproval approval;
+    private readonly FleetQuorum quorum;
+    private readonly string lockPath;
+    private readonly Func<AdcDeploymentBundle,AdcProtocolReadiness> probes;
+    private readonly AdcManagementReadiness management;
+    private readonly Action<AdcDeploymentBundle> validateGateway;
+    private readonly bool allowPublicL4;
+    private FileStream? held;
+    private int thread;
+
+    internal AdcProtectedHostPolicy(AdcHostApproval approval,FleetQuorum quorum,string privateLockDirectory,
+        Func<AdcDeploymentBundle,AdcProtocolReadiness> probes,AdcManagementReadiness management,
+        Action<AdcDeploymentBundle> validateGateway,bool allowPublicL4)
+    {
+        this.approval=approval;this.quorum=quorum;this.probes=probes;
+        this.management=management;this.validateGateway=validateGateway;this.allowPublicL4=allowPublicL4;
+        AdcHostApproval.PrivateDirectory(privateLockDirectory);
+        // Provision the lock file with the same private ACL and single-link
+        // contract as the approval; never create it in a request path.
+        lockPath=Path.Combine(privateLockDirectory,"adc-host.lock");
+        using var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true);
+    }
+    private sealed class Lease(AdcProtectedHostPolicy owner):IDisposable
+    {
+        public void Dispose()=>owner.Drop();
+    }
+    private void Drop()
+    {
+        var previous=Interlocked.Exchange(ref held,null);
+        thread=0;
+        previous?.Dispose();
+    }
+    public IDisposable AcquireAuthority()
+    {
+        if(held is not null)throw new InvalidOperationException("Host deployment is already active.");
+        AdcHostApproval.PrivateDirectory(Path.GetDirectoryName(lockPath)!);
+        using(var verify=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true)){}
+        var next=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        if(Interlocked.CompareExchange(ref held,next,null) is not null)
+        {next.Dispose();throw new InvalidOperationException("Host deployment is already active.");}
+        thread=Environment.CurrentManagedThreadId;
+        try{RequireAuthority();return new Lease(this);}
+        catch{Drop();throw;}
+    }
+    public void RequireAuthority()
+    {
+        if(held is null||thread!=Environment.CurrentManagedThreadId)
+            throw new InvalidOperationException("No exclusive local deployment authority.");
+        var a=approval.Read();
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        quorum.Assert(a.Transaction,a.FenceEpoch,deadline.Token).GetAwaiter().GetResult();
+    }
+    public string ReadApprovedRevision()
+    {RequireAuthority();return approval.Read().ApprovedRevision;}
+    public void ValidateShippingConfigurations(AdcDeploymentBundle bundle)
+    {
+        RequireAuthority();approval.RequireBundle(bundle);
+        if(JsonNode.Parse(bundle.L4Bytes()) is not JsonObject l4||
+            !EngineConfigContract.Validate("l4",l4,allowPublicL4))
+            throw new InvalidDataException("Shipping signed L4 config validator refused bundle.");
+        validateGateway(bundle);
+        RequireAuthority();
+    }
+    public AdcProtocolReadiness ReadinessFor(AdcDeploymentBundle bundle)
+    {RequireAuthority();approval.RequireBundle(bundle);return probes(bundle);}
+    public bool VerifyManagement(AdcDeploymentBundle bundle)
+    {
+        RequireAuthority();approval.RequireBundle(bundle);
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var ready=management.VerifyAsync(bundle,deadline.Token).GetAwaiter().GetResult();
+        RequireAuthority();return ready;
+    }
+}
+
+/// <summary>Privileged registration entry point. Trusted installation code
+/// supplies existing authenticated fleet quorum and locally pinned settings.
+/// Not exposed as an HTTP API and does not mint approvals or operator sessions.</summary>
+internal sealed class AdcProtectedDeployment
+{
+    private readonly AdcHostApproval approval;
+    private readonly AdcNativeDeployment runtime;
+    private readonly string node;
+
+    internal AdcProtectedDeployment(AdcHostApproval approval,AdcProtectedHostPolicy policy,
+        string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,
+        string node,IReadOnlyDictionary<string,string> keys,AdcNativeServiceControl.Pin gatewayPin,
+        AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout)
+    {
+        this.approval=approval;this.node=node;
+        if(approval.Read().Node!=node)throw new InvalidOperationException("Host approval targets another node.");
+        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,node,keys,policy,gatewayPin,l4Pin,timeout);
+    }
+    internal AdcDeploymentJournal.State Deploy(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
+        FleetConfigSignature.SignedV2 grant)
+    {
+        approval.RequireOperation(node,transaction,grant.Sequence);
+        var a=approval.Read();
+        if(a.Before!=before.Identity||a.After!=after.Identity)
+            throw new InvalidOperationException("Forward snapshots differ from local approval.");
+        return runtime.Deploy(transaction,before,after,a.RouteReferences,grant);
+    }
+    internal AdcDeploymentJournal.State Recover(string transaction,long sequence)
+    {
+        approval.RequireOperation(node,transaction,sequence);
+        return runtime.Recover(transaction,sequence);
+    }
+}
