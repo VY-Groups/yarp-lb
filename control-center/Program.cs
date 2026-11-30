@@ -121,6 +121,12 @@ var privateDir = ec2Lab ? Ec2WorkflowLab.PrivateDirectory()
     : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
         "GatewayCoreYarp", "ControlPlane");
 #if !GATEWAYCORE_COMMERCIAL
+if(args.Length>0 && args[0]=="--adc-deploy")
+{
+    Console.Error.WriteLine("Native ADC deployment requires a licensed commercial host.");
+    Environment.ExitCode=78;
+    return;
+}
 // Read-only local installer preflight, before touching any state or keys.
 if (args.Length == 1 && args[0] == "--windows-lab-check-residual-state")
 {
@@ -181,6 +187,23 @@ if (args.Length == 1 && args[0] == "--license-init")
 }
 commercialLicense.Refresh();
 using var fleetQuorum=FleetQuorum.Open(Environment.GetEnvironmentVariable("GATEWAYCORE_FLEET_QUORUM_CONFIG"),true);
+if(args.Length>0 && args[0]=="--adc-deploy")
+{
+    try
+    {
+        if(fleetQuorum is null || !commercialLicense.Allows("l7") || !commercialLicense.Allows("l4") ||
+            !commercialLicense.Allows("ha") || !commercialLicense.Allows("fleet") ||
+            fleetQuorum.Scope!=commercialLicense.FleetScope())
+            throw new InvalidOperationException("Site-bound licensed ADC quorum required.");
+        Environment.ExitCode=AdcShippingOperator.Run(args,fleetQuorum);
+    }
+    catch(Exception ex)
+    {
+        Console.Error.WriteLine("ADC operator refused or incomplete: "+ex.GetType().Name);
+        Environment.ExitCode=78;
+    }
+    return;
+}
 if (args.Length > 0 && args[0] == "--fleet-tls-lock")
 {
     Environment.ExitCode = await FleetTlsOperator.RunAsync(args, privateDir, commercialLicense, fleetQuorum);
