@@ -157,6 +157,15 @@ public sealed class CompoundForwarderFactory(ILogger<ForwarderHttpClientFactory>
     {
         base.ConfigureHandler(context, handler);
         BackendMutualTls.Configure(context, handler);
+        ApplyConnectBudget(context.NewMetadata,handler);
+    }
+
+    internal static void ApplyConnectBudget(IReadOnlyDictionary<string,string>? metadata,SocketsHttpHandler handler)
+    {
+        if(metadata?.TryGetValue(BackendConnectBudget.Key,out var raw)!=true)return;
+        if(!BackendConnectBudget.TryParse(raw,out var timeout))
+            throw new InvalidOperationException("Invalid backend connection establishment budget.");
+        handler.ConnectTimeout=timeout;
     }
 
     protected override HttpMessageHandler WrapHandler(ForwarderHttpClientContext context, HttpMessageHandler handler) =>

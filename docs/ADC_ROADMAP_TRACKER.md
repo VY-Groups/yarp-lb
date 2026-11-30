@@ -77,3 +77,6 @@ P2-15 proposed: single native deployment composition root, explicit trusted poli
 
 
 P2-16 proposed: authenticated isolated management readiness route and bounded mTLS client verifying loaded manifest and active gateway config hash, with existing session/privacy credentials and no bypass. Unit evidence and browser negative checks. Positive native service management proof and protected production credential lifecycle pending.
+
+
+P2-17 proposed: concrete protected host approval, exact transaction and snapshot allowlist, local exclusive lock and existing authenticated persistent FleetQuorum.Assert integration, shipping L4 config validation and authenticated management probe. Explicit privileged composition entry point; external quorum acquisition/release, trusted gateway validator/probe provisioning, shipping registration and actual dual-service acceptance remain pending.
