@@ -26,14 +26,17 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
 {
     private readonly IAdcHostLifecycle host;
     private readonly string plan, gateway, l4;
-    internal AdcFileDeploymentRuntime(IAdcHostLifecycle host,string plan,string gateway,string l4)
+    private readonly string? gatewayListenerSettings;
+    internal AdcFileDeploymentRuntime(IAdcHostLifecycle host,string plan,string gateway,string l4,string? gatewayListenerSettings=null)
     {
         this.host=host;
         this.plan=Full(plan); this.gateway=Full(gateway); this.l4=Full(l4);
         var comparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
-        if (new[]{this.plan,this.gateway,this.l4}.Distinct(comparer).Count()!=3)
+        this.gatewayListenerSettings=gatewayListenerSettings is null?null:Full(gatewayListenerSettings);
+        var paths=new[]{this.plan,this.gateway,this.l4}.Concat(this.gatewayListenerSettings is null?Array.Empty<string>():new[]{this.gatewayListenerSettings}).ToArray();
+        if (paths.Distinct(comparer).Count()!=paths.Length)
             throw new InvalidDataException("Deployment files must be distinct.");
-        foreach(var path in new[]{this.plan,this.gateway,this.l4}) Check(path);
+        foreach(var path in paths) Check(path);
     }
     private static string Full(string path) => Path.IsPathFullyQualified(path)
         ? Path.GetFullPath(path) : throw new InvalidDataException("Deployment paths must be absolute.");
@@ -97,21 +100,29 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
             throw new InvalidDataException("Active file readback differs.");
     }
 
+    private void RequireSettings(AdcDeploymentBundle bundle)
+    {
+        if((gatewayListenerSettings is null)!=(bundle.Identity.GatewayListenerSettingsSha256 is null))
+            throw new InvalidDataException("Gateway listener settings must be included in the exact deployment snapshot.");
+    }
+    private AdcDeploymentBundle ReadActual()=>new(Read(plan,65536),Read(gateway,262144),Read(l4,262144),
+        host.ReadApprovedRevision(),gatewayListenerSettings is null?null:Read(gatewayListenerSettings,65536));
+
     public IDisposable AcquireAuthority()=>host.AcquireAuthority();
     public void Validate(AdcDeploymentBundle bundle)
     {
         host.RequireAuthority();
+        RequireSettings(bundle);
         host.ValidateShippingConfigurations(bundle);
     }
     public Observation Observe()
     {
         host.RequireAuthority();
-        var revision=host.ReadApprovedRevision();
-        var actual=new AdcDeploymentBundle(Read(plan,65536),Read(gateway,262144),Read(l4,262144),revision);
+        var actual=ReadActual();
         var ready=host.Probe(actual);
         host.RequireAuthority();
         // Probes cannot authorize a later or mixed filesystem snapshot.
-        var again=new AdcDeploymentBundle(Read(plan,65536),Read(gateway,262144),Read(l4,262144),host.ReadApprovedRevision());
+        var again=ReadActual();
         if(actual.Identity!=again.Identity) throw new InvalidDataException("Observed configuration changed during probes.");
         return new(actual.Identity,ready.GatewayReady,ready.L4Ready);
     }
@@ -126,6 +137,7 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
     public void ReplaceAndRestart(AdcDeploymentBundle bundle)
     {
         host.RequireAuthority();
+        RequireSettings(bundle);
         host.ValidateShippingConfigurations(bundle);
         if(host.ReadApprovedRevision()!=bundle.Identity.ApprovedRevision)
             throw new InvalidOperationException("Approved revision changed before restart.");
@@ -137,6 +149,10 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
         RequireStopped(); Replace(plan,bundle.PlanBytes());
         RequireStopped(); Replace(gateway,bundle.GatewayBytes());
         RequireStopped(); Replace(l4,bundle.L4Bytes());
+        if(gatewayListenerSettings is not null)
+        {
+            RequireStopped(); Replace(gatewayListenerSettings,bundle.GatewayListenerSettingsBytes()!);
+        }
         RequireStopped();
         if(host.ReadApprovedRevision()!=bundle.Identity.ApprovedRevision)
             throw new InvalidOperationException("Approved revision changed during replacement.");

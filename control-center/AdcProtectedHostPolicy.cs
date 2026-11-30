@@ -36,7 +36,8 @@ internal sealed class AdcHostApproval
     private static bool ValidSnapshot(Snapshot? s,string revision)=>s is not null&&
         s.ApprovedRevision==revision&&FleetRolloutJournal.IsDigest(s.PlanSha256)&&
         FleetRolloutJournal.IsDigest(s.ManifestBytesSha256)&&FleetRolloutJournal.IsDigest(s.GatewayConfigSha256)&&
-        FleetRolloutJournal.IsDigest(s.L4ConfigSha256);
+        FleetRolloutJournal.IsDigest(s.L4ConfigSha256) &&
+        (s.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256));
     internal Document Read()
     {
         PrivateDirectory(Path.GetDirectoryName(path)!);
@@ -44,11 +45,13 @@ internal sealed class AdcHostApproval
         if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(pin)))
             throw new InvalidDataException("Local deployment approval differs from provisioned digest.");
         var row=JsonSerializer.Deserialize<Document>(bytes,Json);
-        if(row is null||row.Schema!=2||row.Node is null||
+        if(row is null||row.Schema is not (2 or 3)||row.Node is null||
             !System.Text.RegularExpressions.Regex.IsMatch(row.Node,@"\A[A-Za-z0-9_-]{1,64}\z")||
             !FleetRolloutJournal.IsTransaction(row.Transaction)||row.Sequence<=0||row.MinimumFenceEpoch<0||
             !FleetRolloutJournal.IsDigest(row.ApprovedRevision)||
             !ValidSnapshot(row.Before,row.ApprovedRevision)||!ValidSnapshot(row.After,row.ApprovedRevision)||
+            (row.Schema==3)!=(row.Before.GatewayListenerSettingsSha256 is not null)||
+            (row.Schema==3)!=(row.After.GatewayListenerSettingsSha256 is not null)||
             row.Before.PlanSha256==row.After.PlanSha256||
             row.RouteReferences is null||row.RouteReferences.Length>4096||
             row.RouteReferences.Any(x=>x is null||!System.Text.RegularExpressions.Regex.IsMatch(x,@"\A[A-Za-z0-9_-]{1,64}\z"))||
@@ -220,15 +223,17 @@ internal sealed class AdcProtectedDeployment
     private readonly IReadOnlyDictionary<string,string> keys;
 
     internal AdcProtectedDeployment(AdcHostApproval approval,AdcProtectedHostPolicy policy,
-        string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,
+        string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,string listenerSettingsPath,
         string node,IReadOnlyDictionary<string,string> keys,AdcNativeServiceControl.Pin gatewayPin,
         AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout)
     {
         this.approval=approval;this.node=node;this.policy=policy;
         journal=new AdcDeploymentJournal(journalDirectory);
         this.keys=new Dictionary<string,string>(keys,StringComparer.Ordinal);
-        if(approval.Read().Node!=node)throw new InvalidOperationException("Host approval targets another node.");
-        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,node,keys,policy,gatewayPin,l4Pin,timeout);
+        var approved=approval.Read();
+        if(approved.Node!=node || approved.Schema!=3)
+            throw new InvalidOperationException("Native deployment requires a node-bound four-file approval.");
+        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,listenerSettingsPath,node,keys,policy,gatewayPin,l4Pin,timeout);
     }
     internal AdcDeploymentJournal.State Deploy(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
         FleetConfigSignature.SignedV2 grant)

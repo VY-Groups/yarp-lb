@@ -61,6 +61,7 @@ internal static class AdcFileDeploymentRuntimeTests
             var plan=Path.Combine(dir,"manifest.json");
             var gateway=Path.Combine(dir,"gateway.json");
             var l4=Path.Combine(dir,"l4.json");
+            var settings=Path.Combine(dir,"listeners.json");
             var revision=new string('A',64);
             var rows=new AdcListenerPlan.Entry[]{
                 new("gateway-http","127.0.0.1",18080,"HTTP"),new("gateway-https","127.0.0.1",18443,"HTTPS"),
@@ -69,7 +70,7 @@ internal static class AdcFileDeploymentRuntimeTests
                 JsonSerializer.SerializeToUtf8Bytes(new AdcListenerPlan.Document(1,[..rows,new("tcp","127.0.0.1",port,"TCP")]),
                     new JsonSerializerOptions(JsonSerializerDefaults.Web){WriteIndented=true}),
                 Encoding.UTF8.GetBytes("{ \"port\" : "+port+" }\n"),
-                Encoding.UTF8.GetBytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":"+port+"}],\"Udp\":[]}"),revision);
+                Encoding.UTF8.GetBytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":"+port+"}],\"Udp\":[]}"),revision,Encoding.UTF8.GetBytes("{\"testListenerPort\":"+port+"}"));
             var before=Make(19000); var after=Make(19001);
             void Seed(string path,byte[] data)
             {
@@ -77,13 +78,14 @@ internal static class AdcFileDeploymentRuntimeTests
                 if(OperatingSystem.IsLinux()) File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite);
             }
             Seed(plan,before.PlanBytes()); Seed(gateway,before.GatewayBytes()); Seed(l4,before.L4Bytes());
+            Seed(settings,before.GatewayListenerSettingsBytes()!);
             string Security(string path) => OperatingSystem.IsWindows()
                 ? new FileInfo(path).GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner|AccessControlSections.Group)
                     .GetSecurityDescriptorSddlForm(AccessControlSections.Access|AccessControlSections.Owner|AccessControlSections.Group)
                 : File.GetUnixFileMode(path).ToString();
-            var security=new[]{plan,gateway,l4}.Select(Security).ToArray();
+            var security=new[]{plan,gateway,l4,settings}.Select(Security).ToArray();
             var host=new Host(plan,gateway,l4,revision);
-            var runtime=new AdcFileDeploymentRuntime(host,plan,gateway,l4);
+            var runtime=new AdcFileDeploymentRuntime(host,plan,gateway,l4,settings);
             var journal=new AdcDeploymentJournal(dir);
             var backups=new AdcDeploymentBackupStore(dir);
             using var key=ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -101,16 +103,19 @@ internal static class AdcFileDeploymentRuntimeTests
                 "malformed partial application automatically restores from protected archive");
             Must(File.ReadAllBytes(plan).SequenceEqual(before.PlanBytes()) &&
                 File.ReadAllBytes(gateway).SequenceEqual(before.GatewayBytes()) &&
-                File.ReadAllBytes(l4).SequenceEqual(before.L4Bytes()),"all three active files restored byte-for-byte");
-            Must(security.SequenceEqual(new[]{plan,gateway,l4}.Select(Security)),"active file security metadata preserved");
+                File.ReadAllBytes(l4).SequenceEqual(before.L4Bytes()) &&
+                File.ReadAllBytes(settings).SequenceEqual(before.GatewayListenerSettingsBytes()!),"all four active files restored byte-for-byte");
+            Must(journal.Read()?.Schema==3,"four-file rollback uses schema 3 journal");
+            Must(security.SequenceEqual(new[]{plan,gateway,l4,settings}.Select(Security)),"active file security metadata preserved");
             Must(host.Calls.SequenceEqual(new[]{"stop-gateway","stop-l4","start-l4","start-gateway",
                 "stop-gateway","stop-l4","start-l4","start-gateway"}),"both services stopped before forward and rollback restart");
             id="rollout_1123456789ABCDEF01234567";
             grant=AdcDeploymentAuthorization.Sign(key.ExportPkcs8PrivateKeyPem(),id,"node",before,after,2,
                 DateTimeOffset.UtcNow.ToUnixTimeSeconds()+120);
             Must(coordinator.Deploy(id,before,after,[],grant).Phase==Phase.Committed &&
-                File.ReadAllBytes(l4).SequenceEqual(after.L4Bytes()),"successful deployment commits independently read active bytes");
-            Must(security.SequenceEqual(new[]{plan,gateway,l4}.Select(Security)),"successful replacement preserves security metadata");
+                File.ReadAllBytes(l4).SequenceEqual(after.L4Bytes()) &&
+                File.ReadAllBytes(settings).SequenceEqual(after.GatewayListenerSettingsBytes()!),"successful deployment commits independently read four active files");
+            Must(security.SequenceEqual(new[]{plan,gateway,l4,settings}.Select(Security)),"successful replacement preserves security metadata");
         }
         finally { Directory.Delete(root,true); }
     }

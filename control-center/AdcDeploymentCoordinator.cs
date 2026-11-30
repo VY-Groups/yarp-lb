@@ -12,11 +12,13 @@ using Phase = AdcDeploymentJournal.Phase;
 internal sealed class AdcDeploymentBundle
 {
     private readonly byte[] planBytes, gatewayBytes, l4Bytes;
+    private readonly byte[]? gatewayListenerSettingsBytes;
     internal AdcListenerPlan Plan { get; }
     internal Snapshot Identity { get; }
     internal byte[] PlanBytes() => (byte[])planBytes.Clone();
     internal byte[] GatewayBytes() => (byte[])gatewayBytes.Clone();
     internal byte[] L4Bytes() => (byte[])l4Bytes.Clone();
+    internal byte[]? GatewayListenerSettingsBytes() => gatewayListenerSettingsBytes is null ? null : (byte[])gatewayListenerSettingsBytes.Clone();
     private static byte[] Copy(byte[] bytes, int max)
     {
         if (bytes is null || bytes.Length < 1 || bytes.Length > max)
@@ -25,11 +27,15 @@ internal sealed class AdcDeploymentBundle
     }
     private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
-    internal AdcDeploymentBundle(byte[] plan, byte[] gateway, byte[] l4, string approvedRevision)
+    internal AdcDeploymentBundle(byte[] plan, byte[] gateway, byte[] l4, string approvedRevision,
+        byte[]? gatewayListenerSettings = null)
     {
         planBytes = Copy(plan, 65536);
         gatewayBytes = Copy(gateway, 262144);
         l4Bytes = Copy(l4, 262144);
+        gatewayListenerSettingsBytes = gatewayListenerSettings is null ? null : Copy(gatewayListenerSettings, 65536);
+        if(gatewayListenerSettingsBytes is not null && JsonNode.Parse(gatewayListenerSettingsBytes) is not JsonObject)
+            throw new InvalidDataException("Gateway listener settings must be a JSON object.");
         if (!FleetRolloutJournal.IsDigest(approvedRevision))
             throw new InvalidDataException("Invalid approved revision.");
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web)
@@ -39,7 +45,8 @@ internal sealed class AdcDeploymentBundle
         if (JsonNode.Parse(gatewayBytes) is not JsonObject || JsonNode.Parse(l4Bytes) is not JsonObject l4Config)
             throw new InvalidDataException("Both engine configurations must be JSON objects.");
         Plan.RequireL4(l4Config);
-        Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision, Digest(planBytes));
+        Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision, Digest(planBytes),
+            gatewayListenerSettingsBytes is null ? null : Digest(gatewayListenerSettingsBytes));
     }
 }
 
@@ -173,7 +180,7 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
         try { actual = runtime.Observe(); }
         catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or
             InvalidOperationException or System.ComponentModel.Win32Exception or
-            System.Net.Sockets.SocketException or OperationCanceledException)
+            OperationCanceledException)
         {
             // A failed process/socket/readiness inspection is not evidence of
             // successful restoration. Revalidate the pinned backup and the

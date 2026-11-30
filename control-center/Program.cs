@@ -2561,7 +2561,8 @@ app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateL
         ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
             GatewayListenerIsolation.AnyDestinationHealthy(proxy),
         planSha256 = loadedPlan.Fingerprint(),
-        gatewayConfigSha256 = Convert.ToHexString(SHA256.HashData(bytes))
+        gatewayConfigSha256 = Convert.ToHexString(SHA256.HashData(bytes)),
+        gatewayListenerSettingsSha256 = isolatedListeners.SettingsSha256
     });
 }).RequireAuthorization(policy => policy.RequireRole("Administrator", "Operator"));
 

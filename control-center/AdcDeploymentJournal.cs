@@ -13,7 +13,8 @@ internal sealed class AdcDeploymentJournal
 {
     internal enum Phase { Prepared, Applying, Verifying, RollingBack, Committed, RolledBack }
     internal sealed record Snapshot(string PlanSha256, string GatewayConfigSha256,
-        string L4ConfigSha256, string ApprovedRevision, string ManifestBytesSha256);
+        string L4ConfigSha256, string ApprovedRevision, string ManifestBytesSha256,
+        string? GatewayListenerSettingsSha256 = null);
     internal sealed record Observation(Snapshot Snapshot, bool GatewayReady, bool L4Ready);
     internal sealed record State(int Schema, string Transaction, long Sequence, Phase Phase,
         Snapshot Before, Snapshot After, Observation? Evidence);
@@ -121,15 +122,18 @@ internal sealed class AdcDeploymentJournal
     private static bool Valid(Snapshot? value) => value is not null &&
         FleetRolloutJournal.IsDigest(value.PlanSha256) && FleetRolloutJournal.IsDigest(value.GatewayConfigSha256) &&
         FleetRolloutJournal.IsDigest(value.L4ConfigSha256) && FleetRolloutJournal.IsDigest(value.ApprovedRevision) &&
-        FleetRolloutJournal.IsDigest(value.ManifestBytesSha256);
+        FleetRolloutJournal.IsDigest(value.ManifestBytesSha256) &&
+        (value.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(value.GatewayListenerSettingsSha256));
     private static bool Confirmed(Observation? evidence, Snapshot expected) =>
         evidence is { GatewayReady: true, L4Ready: true } && evidence.Snapshot == expected;
     private static bool Terminal(Phase phase) => phase is Phase.Committed or Phase.RolledBack;
 
     private static void Validate(State? value)
     {
-        if (value is null || value.Schema != 2 || !FleetRolloutJournal.IsTransaction(value.Transaction) ||
+        if (value is null || value.Schema is not (2 or 3) || !FleetRolloutJournal.IsTransaction(value.Transaction) ||
             value.Sequence <= 0 || !Enum.IsDefined(value.Phase) || !Valid(value.Before) || !Valid(value.After) ||
+            (value.Schema==3) != (value.Before.GatewayListenerSettingsSha256 is not null) ||
+            (value.Schema==3) != (value.After.GatewayListenerSettingsSha256 is not null) ||
             value.Before.PlanSha256 == value.After.PlanSha256 ||
             value.Before.ApprovedRevision != value.After.ApprovedRevision ||
             (value.Phase == Phase.Committed ? !Confirmed(value.Evidence, value.After) :
@@ -188,7 +192,8 @@ internal sealed class AdcDeploymentJournal
         if (!receipt.RollbackPlanCompatible || !receipt.RequiresServiceRestart ||
             receipt.ActivePlanSha256 != before.PlanSha256 || receipt.CandidatePlanSha256 != after.PlanSha256)
             throw new InvalidDataException("Deployment snapshots do not match a reversible listener transition.");
-        var next = new State(2, transaction, sequence, Phase.Prepared, before, after, null);
+        var next = new State(before.GatewayListenerSettingsSha256 is null ? 2 : 3,
+            transaction, sequence, Phase.Prepared, before, after, null);
         Validate(next);
         using var held = Lock();
         var previous = ReadLocked();

@@ -30,9 +30,14 @@ internal sealed class AdcManagementReadiness
         {
             using var doc=JsonDocument.Parse(bytes);
             var value=doc.RootElement;
+            int fields=expected.GatewayListenerSettingsSha256 is null?3:4;
             if(value.ValueKind!=JsonValueKind.Object ||
-                value.EnumerateObject().Select(x=>x.Name).Distinct(StringComparer.Ordinal).Count()!=3 ||
-                value.EnumerateObject().Count()!=3)return false;
+                value.EnumerateObject().Select(x=>x.Name).Distinct(StringComparer.Ordinal).Count()!=fields ||
+                value.EnumerateObject().Count()!=fields)return false;
+            if(expected.GatewayListenerSettingsSha256 is not null &&
+                (!value.TryGetProperty("gatewayListenerSettingsSha256",out var settings) ||
+                 settings.ValueKind!=JsonValueKind.String ||
+                 settings.GetString()!=expected.GatewayListenerSettingsSha256))return false;
             return value.TryGetProperty("ready",out var ready)&&ready.ValueKind==JsonValueKind.True &&
                 value.TryGetProperty("planSha256",out var plan)&&plan.ValueKind==JsonValueKind.String&&
                 plan.GetString()==expected.PlanSha256 &&
