@@ -86,7 +86,13 @@ public sealed class OfflineLicenseStore
         return license;
     }
 
-    public VerifiedLicense Import(ReadOnlySpan<byte> file, DateTimeOffset now)
+    public VerifiedLicense Import(ReadOnlySpan<byte> file, DateTimeOffset now) =>
+        Import(file, now, validateBeforeCommit: null);
+
+    // The caller can enforce product-specific entitlement policy while the
+    // installation lock is held and before the signed state is published.
+    public VerifiedLicense Import(ReadOnlySpan<byte> file, DateTimeOffset now,
+        Action<VerifiedLicense>? validateBeforeCommit)
     {
         using var gate = Enter();
         using var key = OpenKey();
@@ -98,6 +104,7 @@ public sealed class OfflineLicenseStore
         var next = verifier.Verify(file, Binding(key), effective, previous?.Checkpoint);
         if (next.Validity != LicenseValidity.Active)
             throw new InvalidDataException("Only currently active entitlements can be imported.");
+        validateBeforeCommit?.Invoke(next);
         // Copy only after complete verification; license and high-water
         // checkpoint are published together in one atomic file replacement.
         WriteState(key, new State(effective.ToUnixTimeSeconds(), Convert.ToBase64String(file)));
