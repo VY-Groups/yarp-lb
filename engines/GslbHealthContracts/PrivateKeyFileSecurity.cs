@@ -380,6 +380,36 @@ public static class PrivateKeyFileSecurity
         finally{file?.Dispose();directory?.Dispose();}
     }
 
+    public static void ValidateLinuxControllerConfigurationDirectory(string path,uint group)
+    {
+        if(!OperatingSystem.IsLinux()||GetEffectiveUid()!=0||group==0||!Path.IsPathFullyQualified(path))
+            throw new InvalidDataException("Root controller configuration directory required.");
+        const string purpose="ADC controller configuration directory";
+        var parts=Path.GetFullPath(path).Split('/',StringSplitOptions.RemoveEmptyEntries);
+        if(parts.Length<1)throw new InvalidDataException("Configuration directory required.");
+        SafeFileHandle directory=OpenLinux("/",LinuxReadOnly|LinuxDirectory|LinuxCloseOnExec,purpose,"parent");
+        try
+        {
+            for(int i=0;i<parts.Length;i++)
+            {
+                var next=OpenLinuxAt(directory,parts[i],LinuxReadOnly|LinuxDirectory|LinuxNoFollow|LinuxCloseOnExec,purpose,"directory");
+                directory.Dispose();directory=next;
+                var d=ValidateLinuxOpenedObject(directory,purpose,isDirectory:true);
+                if(d.OwnerUid!=0||(d.Mode&0x12)!=0)throw new InvalidDataException("Untrusted ADC configuration ancestor.");
+                RequireNoLinuxExtendedAcl(directory,"system.posix_acl_access");
+                if(i==parts.Length-1)
+                {
+                    const uint mask=LinuxStatxMode|LinuxStatxUid|LinuxStatxGid;
+                    if(StatxUnix(directory.DangerousGetHandle().ToInt32(),"",LinuxAtEmptyPath,mask,out d)!=0||
+                       (d.Mask&mask)!=mask||d.OwnerUid!=0||d.GroupGid!=group||(d.Mode&0xFFF)!=0x1E8)
+                        throw new InvalidDataException("ADC directory must be root:approved-group mode 0750.");
+                    RequireNoLinuxExtendedAcl(directory,"system.posix_acl_default");
+                }
+            }
+        }
+        finally{directory.Dispose();}
+    }
+
     private static void RequireNoLinuxExtendedAcl(SafeFileHandle handle,string name)
     {
         // ENODATA means no extended access ACL. Any other outcome, including
