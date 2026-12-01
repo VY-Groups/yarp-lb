@@ -53,13 +53,8 @@ try {
     $refused=$false
     try { & .\ops\adc\Provision-Identities.ps1 } catch { $refused=$true }
     if (-not $refused) { throw 'Existing installation accepted' }
-    foreach ($relative in @('shared\manifest.json','gateway\config\appsettings.json','gateway\config\listeners.json','l4\config\l4.json')) {
-        $path=Join-Path $root $relative
-        [IO.File]::WriteAllText($path,'test')
-        $acl=Get-Acl -LiteralPath $path
-        $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-        Set-Acl -LiteralPath $path -AclObject $acl
-    }
+    & python tests/AdcNative/bootstrap_import.py
+    if ($LASTEXITCODE -ne 0) { throw 'Shipping bootstrap import acceptance failed' }
     & dotnet control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll --disposable-provisioned-active-storage
     if ($LASTEXITCODE -ne 0) { throw 'Shipping active storage acceptance failed' }
     Write-Output 'PASS: real Windows virtual service registration, protected DACL separation, existing-install refusal'

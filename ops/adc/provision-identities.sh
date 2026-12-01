@@ -31,12 +31,16 @@ done
 mkdir -m 0700 -- "$root"
 chown root:root "$root"
 install -d -o root -g root -m 0700 "$root/controller"
-install -d -o root -g root -m 0700 "$root/controller/journal" "$root/controller/backup" "$root/controller/candidate" "$root/controller/secrets"
+install -d -o root -g root -m 0700 "$root/controller/journal" "$root/controller/backup" "$root/controller/candidate" "$root/controller/secrets" "$root/controller/import"
 install -d -o root -g "$shared" -m 0750 "$root/shared"
 for account in "$gw" "$l4"; do
     install -d -o root -g "$account" -m 0750 "$root/$account"
     install -d -o root -g "$account" -m 0750 "$root/$account/config"
-    install -d -o "$account" -g "$account" -m 0700 "$root/$account/secrets" "$root/$account/state"
+    install -d -o root -g "$account" -m 0750 "$root/$account/secrets"
+    install -d -o "$account" -g "$account" -m 0700 "$root/$account/state"
 done
-chmod 0711 "$root"
+# The no-follow private-file reader opens each directory for reading.
+# Grant only the two commissioned readers access to the root directory.
+chown root:"$shared" "$root"
+chmod 0750 "$root"
 echo 'ADC_IDENTITY_STORAGE_PROVISIONED: services not installed or started'

@@ -27,6 +27,14 @@ if(args.Length==4 && args[0]=="--disposable-real-adc-fence")
     AdcRealFenceAcceptance.Run(args[1],args[2],args[3]);
     return;
 }
+if(args.Length==2&&args[0]=="--adc-import-bootstrap")
+{
+    if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable commissioning fixture only.");
+    Environment.ExitCode=AdcCommissioningImport.Run(args);
+    return;
+}
 AdcListenerPlanTests.Run();
 AdcDeploymentJournalTests.Run();
 AdcDeploymentCoordinatorTests.Run();
