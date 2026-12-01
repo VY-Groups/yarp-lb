@@ -37,10 +37,21 @@ internal static class AdcProvisionedActiveStorageTests
         {
             var info=new FileInfo(gateway);
             var acl=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
-            var modified=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
-            modified.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(lId),FileSystemRights.ReadAndExecute,AccessControlType.Allow));
-            info.SetAccessControl(modified);
-            try{Reject(()=>Open());}finally{info.SetAccessControl(acl);}
+            var original=acl.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+            var injected=new FileSystemAccessRule(new SecurityIdentifier(lId),FileSystemRights.ReadAndExecute,AccessControlType.Allow);
+            acl.AddAccessRule(injected);
+            info.SetAccessControl(acl);
+            try{Reject(()=>Open());}
+            finally
+            {
+                // SetAccessControl persists modified sections only. Reapplying
+                // an untouched ACL object does not restore the injected ACE.
+                var restore=info.GetAccessControl(AccessControlSections.Access);
+                restore.RemoveAccessRuleSpecific(injected);
+                info.SetAccessControl(restore);
+                if(info.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access)!=original)
+                    throw new InvalidOperationException("Original Windows DACL was not restored.");
+            }
         }
         else
         {
