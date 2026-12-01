@@ -189,8 +189,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             for name in import_names:
                 shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
                 (source/name).chmod(0o600)
-            write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest() for name in import_names})
-            run([dotnet,controller,"--adc-import-bootstrap",hashlib.sha256((source/"import.json").read_bytes()).hexdigest()])
+            write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest().upper() for name in import_names})
+            run([dotnet,controller,"--adc-import-bootstrap",hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()])
             active={"manifest.json":commissioned/"shared/manifest.json",
                     "appsettings.json":role/"config/appsettings.json","listeners.json":role/"config/listeners.json",
                     "l4.json":commissioned/"gateway-l4/config/l4.json"}

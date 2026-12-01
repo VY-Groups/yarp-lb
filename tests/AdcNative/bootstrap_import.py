@@ -13,11 +13,11 @@ for name in names:
     data=("disposable:"+name).encode()
     path.write_bytes(data)
     if not windows:path.chmod(0o600)
-    hashes[name]=hashlib.sha256(data).hexdigest()
+    hashes[name]=hashlib.sha256(data).hexdigest().upper()
 manifest=source/"import.json"
 manifest.write_text(json.dumps(hashes),encoding="utf-8")
 if not windows:manifest.chmod(0o600)
-pin=hashlib.sha256(manifest.read_bytes()).hexdigest()
+pin=hashlib.sha256(manifest.read_bytes()).hexdigest().upper()
 cmd=["dotnet","control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll","--adc-import-bootstrap"]
 def invoke(digest,ok):
     r=subprocess.run(cmd+[digest],capture_output=True,text=True,timeout=30)

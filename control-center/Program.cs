@@ -136,13 +136,13 @@ if(adcManaged)
     var expected=AdcNativeServiceControl.Run("/usr/bin/id",["-u","--","gateway-gateway"],TimeSpan.FromSeconds(5)).Trim();
     if(AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!=expected)
         throw new InvalidOperationException("Unexpected managed ADC Gateway account.");
-    const string root="/var/lib/gatewaycore-adc";
-    const string role=root+"/gateway-gateway";
+    const string adcRoot="/var/lib/gatewaycore-adc";
+    const string role=adcRoot+"/gateway-gateway";
     var required=new Dictionary<string,string>{
         ["YARP_CONTROL_PLANE_DIR"]=role+"/state",
         ["YARP_RUNTIME_CONFIG_PATH"]=role+"/config/appsettings.json",
         ["YARP_LISTENERS_CONFIG_FILE"]=role+"/config/listeners.json",
-        ["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=root+"/shared/manifest.json",
+        ["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=adcRoot+"/shared/manifest.json",
         ["YARP_LINUX_DP_CERT_PFX_PATH"]=role+"/secrets/dp.pfx",
         ["YARP_LINUX_DP_CERT_PASSWORD_FILE"]=role+"/secrets/dp.password"};
     foreach(var (key,value) in required)
