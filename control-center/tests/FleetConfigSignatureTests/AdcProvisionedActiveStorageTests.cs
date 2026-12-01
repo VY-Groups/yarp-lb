@@ -37,6 +37,11 @@ internal static class AdcProvisionedActiveStorageTests
         {
             var info=new FileInfo(gateway);
             var acl=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
+            var original=acl.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+            var originalOwner=acl.GetOwner(typeof(SecurityIdentifier));
+            // Keep the binary descriptor because SDDL text does not preserve
+            // DACL control flags such as auto-inheritance.
+            var originalDescriptor=acl.GetSecurityDescriptorBinaryForm();
             var injected=new FileSystemAccessRule(new SecurityIdentifier(lId),FileSystemRights.ReadAndExecute,AccessControlType.Allow);
             acl.AddAccessRule(injected);
             info.SetAccessControl(acl);
@@ -46,9 +51,12 @@ internal static class AdcProvisionedActiveStorageTests
                 // Restore the complete saved DACL, not a rule object whose
                 // mask/inheritance flags may have been normalized by Windows.
                 // Setting the descriptor marks the Access section modified.
-                var restore=info.GetAccessControl(AccessControlSections.Access);
-                restore.SetSecurityDescriptorSddlForm(original,AccessControlSections.Access);
+                var restore=new FileSecurity();
+                restore.SetSecurityDescriptorBinaryForm(originalDescriptor,AccessControlSections.Access);
                 info.SetAccessControl(restore);
+                var observed=info.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                if(observed!=original||!Equals(originalOwner,info.GetAccessControl(AccessControlSections.Owner).GetOwner(typeof(SecurityIdentifier))))
+                    throw new InvalidOperationException("Original Windows DACL or owner was not restored. Expected "+original+"; observed "+observed);
             }
         }
         else
