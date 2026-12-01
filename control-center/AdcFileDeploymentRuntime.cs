@@ -27,9 +27,11 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
     private readonly IAdcHostLifecycle host;
     private readonly string plan, gateway, l4;
     private readonly string? gatewayListenerSettings;
-    internal AdcFileDeploymentRuntime(IAdcHostLifecycle host,string plan,string gateway,string l4,string? gatewayListenerSettings=null)
+    private readonly AdcProvisionedActiveStorage? provisioned;
+    internal AdcFileDeploymentRuntime(IAdcHostLifecycle host,string plan,string gateway,string l4,string? gatewayListenerSettings=null,
+        AdcProvisionedActiveStorage? provisioned=null)
     {
-        this.host=host;
+        this.host=host;this.provisioned=provisioned;
         this.plan=Full(plan); this.gateway=Full(gateway); this.l4=Full(l4);
         var comparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
         this.gatewayListenerSettings=gatewayListenerSettings is null?null:Full(gatewayListenerSettings);
@@ -40,8 +42,9 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
     }
     private static string Full(string path) => Path.IsPathFullyQualified(path)
         ? Path.GetFullPath(path) : throw new InvalidDataException("Deployment paths must be absolute.");
-    private static void Check(string path)
+    private void Check(string path)
     {
+        if(provisioned is not null){provisioned.Check(path);return;}
         var parent=Path.GetDirectoryName(path) ?? throw new InvalidDataException("Missing deployment parent.");
         if (OperatingSystem.IsWindows()) WindowsStateProtection.ValidateOfflineKeyRingDirectory(parent);
         else if (OperatingSystem.IsLinux()) PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(parent,"ADC active config");
@@ -49,16 +52,28 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
         using var checkedFile=PrivateKeyFileSecurity.OpenPrivateFileRead(path,"ADC active config",requireSingleLink:true);
     }
 
-    private static byte[] Read(string path,int max)
+    private byte[] Read(string path,int max)
     {
+        if(provisioned is not null)return provisioned.Read(path,max);
         Check(path);
         return PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"ADC active config",max,requireSingleLink:true);
     }
 
-    private static void Replace(string path,byte[] bytes)
+    private void Replace(string path,byte[] bytes)
     {
         Check(path);
-        if (OperatingSystem.IsWindows())
+        if(provisioned is not null)
+        {
+            // Preserve the commissioned inode and exact ACL/ownership rather
+            // than replacing it with a controller-created temporary file.
+            // Both engines are stopped and the durable archive covers partial writes.
+            using(var stream=new FileStream(path,FileMode.Open,FileAccess.Write,FileShare.None))
+            {
+                stream.Position=0;stream.Write(bytes);stream.SetLength(bytes.Length);stream.Flush(true);
+            }
+            Check(path);
+        }
+        else if (OperatingSystem.IsWindows())
         {
             var sections=AccessControlSections.Access|AccessControlSections.Owner|AccessControlSections.Group;
             var acl=new FileInfo(path).GetAccessControl(sections);

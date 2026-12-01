@@ -22,6 +22,7 @@ public static class PrivateKeyFileSecurity
     private const uint LinuxStatxMode = 0x0002;
     private const uint LinuxStatxNlink = 0x0004;
     private const uint LinuxStatxUid = 0x0008;
+    private const uint LinuxStatxGid = 0x0010;
     private const uint GenericRead = 0x80000000;
     private const uint ShareRead = 0x00000001;
     private const uint OpenExisting = 3;
@@ -334,6 +335,63 @@ public static class PrivateKeyFileSecurity
         ValidateLinuxOpenedObject(handle, purpose, isDirectory: false);
     }
 
+    /// <summary>ADC configuration only: root-owned 0640 file under root-owned
+    /// 0750 directory with the exact approved read group. Private key and
+    /// state APIs deliberately retain their existing stricter contracts.</summary>
+    public static FileStream OpenLinuxControllerConfiguration(string path,uint group)
+    {
+        if(!OperatingSystem.IsLinux()||GetEffectiveUid()!=0||group==0||
+            !Path.IsPathFullyQualified(path))
+            throw new InvalidDataException("Root controller and non-root configuration group required.");
+        const string purpose="ADC controller configuration";
+        var components=Path.GetFullPath(path).Split('/',StringSplitOptions.RemoveEmptyEntries);
+        if(components.Length<2)throw new InvalidDataException("Missing protected configuration parent.");
+        SafeFileHandle? directory=OpenLinux("/",LinuxReadOnly|LinuxDirectory|LinuxCloseOnExec,purpose,"parent");
+        SafeFileHandle? file=null;
+        try
+        {
+            for(int i=0;i<components.Length-1;i++)
+            {
+                var next=OpenLinuxAt(directory,components[i],LinuxReadOnly|LinuxDirectory|LinuxNoFollow|LinuxCloseOnExec,purpose,"directory");
+                directory.Dispose();directory=next;
+                var d=ValidateLinuxOpenedObject(directory,purpose,isDirectory:true);
+                // All ancestors must be root-owned and non-writable by peers.
+                // No sticky shared writable directory is accepted here.
+                if(d.OwnerUid!=0||(d.Mode&0x12)!=0)
+                    throw new InvalidDataException("Untrusted ADC configuration ancestor.");
+                RequireNoLinuxExtendedAcl(directory,"system.posix_acl_access");
+                if(i==components.Length-2)
+                {
+                    const uint mask=LinuxStatxMode|LinuxStatxUid|LinuxStatxGid;
+                    if(StatxUnix(directory.DangerousGetHandle().ToInt32(),"",LinuxAtEmptyPath,mask,out d)!=0||
+                        (d.Mask&mask)!=mask||d.OwnerUid!=0||d.GroupGid!=group||(d.Mode&0xFFF)!=0x1E8)
+                        throw new InvalidDataException("ADC configuration directory must be root:approved-group mode 0750.");
+                }
+            }
+            file=OpenLinuxAt(directory,components[^1],LinuxReadOnly|LinuxNonBlock|LinuxNoFollow|LinuxCloseOnExec,purpose,"file");
+            var m=ValidateLinuxOpenedObject(file,purpose,isDirectory:false,allowGroupOrOtherRead:true,requireSingleLink:true);
+            const uint required=LinuxStatxMode|LinuxStatxUid|LinuxStatxGid|LinuxStatxNlink;
+            if(StatxUnix(file.DangerousGetHandle().ToInt32(),"",LinuxAtEmptyPath,required,out m)!=0||
+                (m.Mask&required)!=required||m.OwnerUid!=0||m.GroupGid!=group||(m.Mode&0xFFF)!=0x1A0||m.LinkCount!=1)
+                throw new InvalidDataException("ADC active configuration must be root:approved-group mode 0640.");
+            RequireNoLinuxExtendedAcl(file,"system.posix_acl_access");
+            var stream=new FileStream(file,FileAccess.Read);file=null;return stream;
+        }
+        finally{file?.Dispose();directory?.Dispose();}
+    }
+
+    private static void RequireNoLinuxExtendedAcl(SafeFileHandle handle,string name)
+    {
+        // ENODATA means no extended access ACL. Any other outcome, including
+        // an unsupported filesystem, is unverified and fails closed.
+        var length=GetFileXattr(handle.DangerousGetHandle().ToInt32(),name,IntPtr.Zero,UIntPtr.Zero);
+        if(length.ToInt64()!=-1||Marshal.GetLastPInvokeError()!=61)
+            throw new InvalidDataException("ADC controller configuration must use only the commissioned Unix mode ACL.");
+    }
+
+    [DllImport("libc",EntryPoint="fgetxattr",SetLastError=true,CharSet=CharSet.Ansi)]
+    private static extern IntPtr GetFileXattr(int fd,string name,IntPtr value,UIntPtr size);
+
     private static SafeFileHandle OpenLinuxNoFollow(string path, string purpose)
     {
         var absolute = Path.GetFullPath(path);
@@ -480,6 +538,7 @@ public static class PrivateKeyFileSecurity
         [FieldOffset(0)] public uint Mask;
         [FieldOffset(16)] public uint LinkCount;
         [FieldOffset(20)] public uint OwnerUid;
+        [FieldOffset(24)] public uint GroupGid;
         [FieldOffset(28)] public ushort Mode;
     }
 

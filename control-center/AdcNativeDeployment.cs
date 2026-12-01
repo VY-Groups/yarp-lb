@@ -109,10 +109,10 @@ internal sealed class AdcNativeDeployment
     internal AdcNativeDeployment(string journalDirectory,string backupDirectory,
         string manifestPath,string gatewayPath,string l4Path,string listenerSettingsPath,string localNode,
         IReadOnlyDictionary<string,string> pinnedKeys,IAdcDeploymentHostPolicy policy,
-        Pin gatewayPin,Pin l4Pin,TimeSpan nativeTimeout)
+        Pin gatewayPin,Pin l4Pin,TimeSpan nativeTimeout,AdcProvisionedActiveStorage? provisioned=null)
     {
         var host=new AdcNativeHostLifecycle(policy,gatewayPin,l4Pin,nativeTimeout);
-        var files=new AdcFileDeploymentRuntime(host,manifestPath,gatewayPath,l4Path,listenerSettingsPath);
+        var files=new AdcFileDeploymentRuntime(host,manifestPath,gatewayPath,l4Path,listenerSettingsPath,provisioned);
         coordinator=new(new AdcDeploymentJournal(journalDirectory),new AdcDeploymentBackupStore(backupDirectory),
             files,localNode,new Dictionary<string,string>(pinnedKeys,StringComparer.Ordinal));
     }

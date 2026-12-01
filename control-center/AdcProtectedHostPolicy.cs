@@ -226,7 +226,7 @@ internal sealed class AdcProtectedDeployment
     internal AdcProtectedDeployment(AdcHostApproval approval,AdcProtectedHostPolicy policy,
         string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,string listenerSettingsPath,
         string node,IReadOnlyDictionary<string,string> keys,AdcNativeServiceControl.Pin gatewayPin,
-        AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout)
+        AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout,AdcProvisionedActiveStorage? provisioned=null)
     {
         this.approval=approval;this.node=node;this.policy=policy;
         journal=new AdcDeploymentJournal(journalDirectory);
@@ -234,7 +234,7 @@ internal sealed class AdcProtectedDeployment
         var approved=approval.Read();
         if(approved.Node!=node || approved.Schema!=3)
             throw new InvalidOperationException("Native deployment requires a node-bound four-file approval.");
-        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,listenerSettingsPath,node,keys,policy,gatewayPin,l4Pin,timeout);
+        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,listenerSettingsPath,node,keys,policy,gatewayPin,l4Pin,timeout,provisioned);
     }
     internal AdcDeploymentJournal.State Deploy(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
         FleetConfigSignature.SignedV2 grant)

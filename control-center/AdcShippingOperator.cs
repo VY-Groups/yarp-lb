@@ -58,8 +58,11 @@ internal static class AdcShippingOperator
         }
         finally{CryptographicOperations.ZeroMemory(bytes);}
     }
-    private static AdcDeploymentBundle Bundle(BundleFiles f,string revision)=>
-        new(Read(f.Manifest,65536),Read(f.Gateway,262144),Read(f.L4,262144),revision,Read(f.ListenerSettings,65536));
+    private static AdcDeploymentBundle Bundle(BundleFiles f,string revision,AdcProvisionedActiveStorage? active=null)
+    {
+        byte[] Load(string path,int limit)=>active is null?Read(path,limit):active.Read(path,limit);
+        return new(Load(f.Manifest,65536),Load(f.Gateway,262144),Load(f.L4,262144),revision,Load(f.ListenerSettings,65536));
+    }
 
     private static X509Certificate2 Root(PinnedFile file,List<X509Certificate2> owned)
     {
@@ -110,7 +113,7 @@ internal static class AdcShippingOperator
         if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
-        if(cfg.Schema!=1 || cfg.SigningKeys is not {Count:>=1 and <=16} ||
+        if(cfg.Schema is not (1 or 2) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
             cfg.SigningKeys.Any(x=>x.Key!=FleetConfigSignature.KeyIdFromPublicKey(x.Value)) ||
             cfg.Active is null||cfg.Candidate is null||cfg.Management is null||cfg.Approval is null||
             cfg.GatewayService is null||cfg.L4Service is null)
@@ -142,6 +145,13 @@ internal static class AdcShippingOperator
             Console.WriteLine("ADC_INDEPENDENT_SERVICE_PRINCIPALS_VERIFIED");
             return 0;
         }
+        AdcProvisionedActiveStorage? provisioned=null;
+        if(cfg.Schema==2)
+        {
+            var identities=AdcNativeServiceControl.VerifyIndependentConfigured(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
+            provisioned=new(cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,
+                identities.Gateway,identities.L4);
+        }
         var owned=new List<X509Certificate2>();
         try
         {
@@ -160,11 +170,11 @@ internal static class AdcShippingOperator
                 GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1]=="recover");
             var runtime=new AdcProtectedDeployment(approval,policy,cfg.JournalDirectory,cfg.BackupDirectory,
                 cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,cfg.Node,
-                cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
+                cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30),provisioned);
             AdcDeploymentJournal.State state;
             if(args[1]=="deploy")
             {
-                var before=Bundle(cfg.Active,approved.ApprovedRevision);
+                var before=Bundle(cfg.Active,approved.ApprovedRevision,provisioned);
                 var after=Bundle(cfg.Candidate,approved.ApprovedRevision);
                 approval.RequireBundle(before);approval.RequireBundle(after);
                 if(before.Identity!=approved.Before||after.Identity!=approved.After)
@@ -187,7 +197,7 @@ internal static class AdcShippingOperator
                 state=runtime.Deploy(approved.Transaction,before,after,grant);
             }
             else state=runtime.Recover(approved.Transaction,approved.Sequence,
-                ()=> (Bundle(cfg.Active,approved.ApprovedRevision),Bundle(cfg.Candidate,approved.ApprovedRevision)));
+                ()=> (Bundle(cfg.Active,approved.ApprovedRevision,provisioned),Bundle(cfg.Candidate,approved.ApprovedRevision)));
             Console.WriteLine("ADC_DEPLOYMENT_"+state.Phase.ToString().ToUpperInvariant());
             return state.Phase is AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack?0:78;
         }

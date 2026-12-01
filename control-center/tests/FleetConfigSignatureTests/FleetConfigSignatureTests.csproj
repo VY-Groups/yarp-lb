@@ -16,6 +16,7 @@
     <Compile Include="../../AdcLoadedConfiguration.cs" Link="AdcLoadedConfiguration.cs" />
     <Compile Include="../../AdcProtectedHostPolicy.cs" Link="AdcProtectedHostPolicy.cs" />
     <Compile Include="../../AdcHostPathLayout.cs" Link="AdcHostPathLayout.cs" />
+    <Compile Include="../../AdcProvisionedActiveStorage.cs" Link="AdcProvisionedActiveStorage.cs" />
     <Compile Include="../../AdcFenceLifecycle.cs" Link="AdcFenceLifecycle.cs" />
     <Compile Include="../../FleetQuorum.cs" Link="FleetQuorum.cs" />
     <Compile Include="../../GatewayAgent/EngineConfigContract.cs" Link="EngineConfigContract.cs" />
