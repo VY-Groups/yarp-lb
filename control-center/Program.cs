@@ -160,12 +160,25 @@ if(adcManaged)
         if(!string.Equals(Environment.GetEnvironmentVariable(key),value,
             windowsAdc?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
             throw new InvalidOperationException("Managed ADC Gateway fixed environment mismatch.");
-    foreach(var key in new[]{"YARP_RUNTIME_CONFIG_PATH","YARP_LISTENERS_CONFIG_FILE","GATEWAYCORE_ADC_LISTENER_PLAN_FILE"})
+    if(windowsAdc)
     {
-        using var stream=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.OpenPrivateFileRead(required[key],
-            "ADC managed configuration",allowGroupOrOtherRead:!windowsAdc,requireSingleLink:true);
-        if(!windowsAdc&&File.GetUnixFileMode(required[key])!=(UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead))
-            throw new InvalidOperationException("Managed ADC configuration mode mismatch.");
+        var gatewayPrincipal=new System.Security.Principal.NTAccount("NT SERVICE","GatewayCoreYarp")
+            .Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value;
+        var l4Principal=new System.Security.Principal.NTAccount("NT SERVICE","GatewayCoreL4")
+            .Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value;
+        _=new AdcProvisionedActiveStorage(required["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"],
+            required["YARP_RUNTIME_CONFIG_PATH"],Path.Combine(adcRoot,"l4","config","l4.json"),
+            required["YARP_LISTENERS_CONFIG_FILE"],gatewayPrincipal,l4Principal,gatewayOnly:true);
+    }
+    else
+    {
+        foreach(var key in new[]{"YARP_RUNTIME_CONFIG_PATH","YARP_LISTENERS_CONFIG_FILE","GATEWAYCORE_ADC_LISTENER_PLAN_FILE"})
+        {
+            using var stream=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.OpenPrivateFileRead(required[key],
+                "ADC managed configuration",allowGroupOrOtherRead:true,requireSingleLink:true);
+            if(File.GetUnixFileMode(required[key])!=(UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead))
+                throw new InvalidOperationException("Managed ADC configuration mode mismatch.");
+        }
     }
 }
 var privateDir = ec2Lab ? Ec2WorkflowLab.PrivateDirectory()
