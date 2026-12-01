@@ -80,11 +80,20 @@ internal static class AdcNativeDualEngineAcceptance
         var candidate=Path.Combine(state,"candidate");
         var journalDir=Path.Combine(state,"journal");
         var secrets=Path.Combine(state,"secrets");
-        AdcDeploymentBundle Read(string directory)=>new(
-            File.ReadAllBytes(Path.Combine(directory,"manifest.json")),
-            File.ReadAllBytes(Path.Combine(directory,"appsettings.json")),
-            File.ReadAllBytes(Path.Combine(directory,"l4.json")),revision,
-            File.ReadAllBytes(Path.Combine(directory,"listeners.json")));
+        var separate=Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")=="true";
+        if(separate&&!OperatingSystem.IsLinux())throw new InvalidOperationException("Linux independent fixture required.");
+        var activePaths=separate?new[]{
+            "/var/lib/gatewaycore-adc/shared/manifest.json",
+            "/var/lib/gatewaycore-adc/gateway-gateway/config/appsettings.json",
+            "/var/lib/gatewaycore-adc/gateway-l4/config/l4.json",
+            "/var/lib/gatewaycore-adc/gateway-gateway/config/listeners.json"}:
+            new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}.Select(name=>Path.Combine(config,name)).ToArray();
+        AdcDeploymentBundle Read(string directory)
+        {
+            var paths=directory==config?activePaths:new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}
+                .Select(name=>Path.Combine(directory,name)).ToArray();
+            return new(File.ReadAllBytes(paths[0]),File.ReadAllBytes(paths[1]),File.ReadAllBytes(paths[2]),revision,File.ReadAllBytes(paths[3]));
+        }
         var before=Read(config);var after=Read(candidate);
         var timeout=TimeSpan.FromSeconds(30);
         AdcNativeServiceControl.ProcessIdentity Identity(Engine engine)
@@ -96,6 +105,13 @@ internal static class AdcNativeDualEngineAcceptance
             new(AdcNativeServiceControl.Inspect(engine,timeout).DefinitionSha256,identity.ExecutablePath);
         var oldGateway=Identity(Engine.Gateway);var oldL4=Identity(Engine.L4);
         var gatewayPin=Pin(Engine.Gateway,oldGateway);var l4Pin=Pin(Engine.L4,oldL4);
+        AdcProvisionedActiveStorage? provisioned=null;
+        if(separate)
+        {
+            AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
+            var ids=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,timeout);
+            provisioned=new(activePaths[0],activePaths[1],activePaths[2],activePaths[3],ids.Gateway,ids.L4);
+        }
         using var root=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"ca.crt"));
         using var traffic=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"traffic.crt"));
         using var admin=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"management.crt"));
@@ -198,9 +214,8 @@ internal static class AdcNativeDualEngineAcceptance
             Console.WriteLine("ADC_NATIVE_DUAL_"+operation.ToUpperInvariant()+"_PASS");
             return;
         }
-        var runtime=new AdcNativeDeployment(journalDir,journalDir,Path.Combine(config,"manifest.json"),
-            Path.Combine(config,"appsettings.json"),Path.Combine(config,"l4.json"),Path.Combine(config,"listeners.json"),
-            node,keys,policy,gatewayPin,l4Pin,timeout);
+        var runtime=new AdcNativeDeployment(journalDir,journalDir,activePaths[0],activePaths[1],activePaths[2],activePaths[3],
+            node,keys,policy,gatewayPin,l4Pin,timeout,provisioned);
         bool failed=false;
         try{runtime.Deploy(tx,before,after,["vip-http"],grant);}
         catch(InvalidOperationException ex) when(operation=="rollback")
@@ -214,6 +229,7 @@ internal static class AdcNativeDualEngineAcceptance
             "both actual engines and authenticated startup evidence verified");
         Must(Read(config).Identity==expectedBundle.Identity,"all four active files match expected exact bytes");
         Must(Identity(Engine.Gateway)!=oldGateway&&Identity(Engine.L4)!=oldL4,"both native services restarted with new process identities");
+        if(separate)AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
         Console.WriteLine("ADC_NATIVE_DUAL_"+operation.ToUpperInvariant()+"_PASS");
     }
 }
