@@ -70,6 +70,14 @@ internal static class AdcCommercialCommissioning
             throw new InvalidOperationException("Active site-bound controller ADC entitlement required.");
         return license.FleetScope();
     }
+    private static void RequireControllerAllocation(VerifiedLicense candidate)
+    {
+        if(candidate.Validity!=LicenseValidity.Active||candidate.SiteId is null||
+            !candidate.Allows("l7")||!candidate.Allows("l4")||
+            !candidate.Allows("ha")||!candidate.Allows("fleet"))
+            throw new InvalidOperationException("Active site-bound controller ADC entitlement required.");
+        _=FleetQuorum.DeploymentScope(candidate.LicenseId,candidate.CustomerId,candidate.DeploymentId);
+    }
     private static FleetQuorum OpenQuorum(string scope,bool writable)
     {
         // Validate every file before the existing TLS/peer parser opens it.
@@ -158,7 +166,8 @@ internal static class AdcCommercialCommissioning
                 {
                     RequireDigest(bytes,pin);
                     using var license=OpenLicense();
-                    license.Import(bytes,false);
+                    // Validate controller requirements before the signed state is committed.
+                    license.Import(bytes,false,RequireControllerAllocation);
                     _=Scope(license);
                 }
                 finally{CryptographicOperations.ZeroMemory(bytes);}
