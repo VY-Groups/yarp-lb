@@ -44,13 +44,15 @@ internal static class AdcProvisionedActiveStorageTests
             try{Reject(()=>Open());}
             finally
             {
-                // SetAccessControl persists modified sections only. Reapplying
-                // an untouched ACL object does not restore the injected ACE.
+                // Restore the complete saved DACL, not a rule object whose
+                // mask/inheritance flags may have been normalized by Windows.
+                // Setting the descriptor marks the Access section modified.
                 var restore=info.GetAccessControl(AccessControlSections.Access);
-                restore.RemoveAccessRuleSpecific(injected);
+                restore.SetSecurityDescriptorSddlForm(original,AccessControlSections.Access);
                 info.SetAccessControl(restore);
-                if(info.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access)!=original)
-                    throw new InvalidOperationException("Original Windows DACL was not restored.");
+                var observed=info.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                if(observed!=original)
+                    throw new InvalidOperationException("Original Windows DACL was not restored. Expected "+original+"; observed "+observed);
             }
         }
         else
