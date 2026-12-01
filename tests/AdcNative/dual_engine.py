@@ -181,7 +181,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 # The workflow parent is PowerShell 7, whose PSModulePath
                 # can prevent Windows PowerShell 5.1 loading its own modules.
                 legacy_env=dict(os.environ)
-                legacy_env.pop("PSModulePath",None)
+                legacy_env["PSModulePath"]=os.pathsep.join([
+                    str(pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/Modules"),
+                    str(pathlib.Path(os.environ["ProgramFiles"])/"WindowsPowerShell/Modules")])
                 run([pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe",
                      "-NoProfile","-NonInteractive","-File",repo/"ops/adc/Provision-Identities.ps1"],env=legacy_env)
                 created.extend(names)
