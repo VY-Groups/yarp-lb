@@ -15,7 +15,7 @@ internal static class AdcShippingOperator
     internal sealed record PinnedFile(string Path,string Sha256);
     internal sealed record BundleFiles(string Manifest,string Gateway,string L4,string ListenerSettings);
     internal sealed record ManagementFiles(PinnedFile ClientCertificate,PinnedFile ClientKey,
-        PinnedFile Root,string ServerSha256,string SessionFile);
+        PinnedFile Root,string ServerSha256,string SessionFile,PinnedFile? InitialCredentials=null);
     internal sealed record Session(string SessionToken,string PrivacyToken);
     internal sealed record ProbeFile(string Id,string Path,byte[] Request,byte[] Expected,
         string? CertificateSha256,PinnedFile? Root);
@@ -128,9 +128,12 @@ internal static class AdcShippingOperator
         if(cfg.Management.ClientCertificate is null||cfg.Management.ClientKey is null||
             cfg.Management.Root is null||cfg.BeforeProbes is null||cfg.AfterProbes is null)
             throw new InvalidDataException("Incomplete protected operator inputs.");
+        if(cfg.Management.InitialCredentials is not null&&!activation)
+            throw new InvalidDataException("Initial credentials forbidden for ordinary deployment.");
         var inputs=new List<string>{args[2],cfg.Approval.Path,cfg.GrantFile,
             cfg.Management.ClientCertificate.Path,cfg.Management.ClientKey.Path,
             cfg.Management.Root.Path,cfg.Management.SessionFile};
+        if(cfg.Management.InitialCredentials is { } initialCredentials)inputs.Add(initialCredentials.Path);
         foreach(var probe in cfg.BeforeProbes.Concat(cfg.AfterProbes))
         {
             if(probe is null)throw new InvalidDataException("Missing protected probe.");
@@ -163,7 +166,8 @@ internal static class AdcShippingOperator
                 {
                     var session=Parse<Session>(Read(cfg.Management.SessionFile,32768));
                     return(session.SessionToken,session.PrivacyToken);
-                });
+                },cfg.Management.InitialCredentials is { } first?
+                    new AdcInitialManagementSession(()=>Parse<AdcInitialManagementSession.ApprovedInput>(ReadPinned(first,16384))):null);
             var beforeProbes=Probes(cfg.BeforeProbes,owned);
             var afterProbes=Probes(cfg.AfterProbes,owned);
             AdcProtocolReadiness Select(AdcDeploymentBundle b)=>
