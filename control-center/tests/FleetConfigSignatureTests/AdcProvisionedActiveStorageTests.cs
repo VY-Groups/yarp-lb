@@ -37,9 +37,9 @@ internal static class AdcProvisionedActiveStorageTests
         {
             var info=new FileInfo(gateway);
             var acl=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
+            var originalOwner=acl.GetOwner(typeof(SecurityIdentifier));
             // Keep the binary descriptor because SDDL text does not preserve
             // DACL control flags such as auto-inheritance.
-            var originalOwner=acl.GetOwner(typeof(SecurityIdentifier));
             var originalDescriptor=acl.GetSecurityDescriptorBinaryForm();
             var injected=new FileSystemAccessRule(new SecurityIdentifier(lId),FileSystemRights.ReadAndExecute,AccessControlType.Allow);
             acl.AddAccessRule(injected);
