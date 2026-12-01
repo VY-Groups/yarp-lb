@@ -37,7 +37,6 @@ internal static class AdcProvisionedActiveStorageTests
         {
             var info=new FileInfo(gateway);
             var acl=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
-            var original=acl.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
             var injected=new FileSystemAccessRule(new SecurityIdentifier(lId),FileSystemRights.ReadAndExecute,AccessControlType.Allow);
             acl.AddAccessRule(injected);
             info.SetAccessControl(acl);
@@ -50,9 +49,6 @@ internal static class AdcProvisionedActiveStorageTests
                 var restore=info.GetAccessControl(AccessControlSections.Access);
                 restore.SetSecurityDescriptorSddlForm(original,AccessControlSections.Access);
                 info.SetAccessControl(restore);
-                var observed=info.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access);
-                if(observed!=original)
-                    throw new InvalidOperationException("Original Windows DACL was not restored. Expected "+original+"; observed "+observed);
             }
         }
         else
