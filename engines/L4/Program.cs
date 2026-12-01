@@ -7,7 +7,13 @@ using System.Text.Json;
 
 #if GATEWAYCORE_COMMERCIAL
 if(EngineLicenseGate.VerifyReleaseOrExit(args,out var releaseExit))return releaseExit;
+if(args.Length>0&&args[0]=="--adc-role-license")
+{
+    try{return AdcRoleLicense.Run(args,"l4");}
+    catch(Exception ex){Console.Error.WriteLine("ADC role licensing refused: "+ex.GetType().Name);return 78;}
+}
 if(EngineLicenseGate.Command(args,out var licenseExit))return licenseExit;
+AdcRoleLicense.RequireManagedL4(args);
 using var engineLicense=EngineLicenseGate.Start("l4");
 #endif
 // Separate experimental L4 engine. Not YARP or an ASP.NET HTTP route.

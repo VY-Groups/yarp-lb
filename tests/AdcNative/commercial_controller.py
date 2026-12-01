@@ -63,3 +63,41 @@ for user in ("gateway-gateway","gateway-l4"):
     run(["runuser","-u",user,"--","test","!","-r",ctl/"commercial-license/installation.key"])
 command("verify",marker="ADC_CONTROLLER_AUTHORITY_VERIFIED")
 print("PASS: separate controller identity, signed allocation, protected quorum import and actual majority")
+
+# Role commands run as the actual permanent users with the verified commercial
+# binaries, not as the installer. Only public requests/envelopes cross roles.
+app_root=pathlib.Path("/opt/gatewaycore-adc-commercial-ci")
+if app_root.exists():raise RuntimeError("Existing commercial payload root")
+app_root.mkdir(mode=0o755);app_root.chmod(0o755)
+for role,user,exe in (("gateway","gateway-gateway","GatewayCoreYarp.dll"),("l4","gateway-l4","L4Proxy.dll")):
+    dest=app_root/role
+    shutil.copytree(build/role,dest)
+    for child in [dest,*dest.rglob("*")]:
+        if child.is_symlink():raise RuntimeError("Linked commercial payload")
+        child.chmod(0o755 if child.is_dir() or child.stat().st_mode&0o111 else 0o644)
+    state=root/user/"state"
+    exchange=state/"license-exchange"
+    def role_command(*args,ok=True,marker=None):
+        run(["runuser","-u",user,"--","dotnet",dest/exe,"--adc-role-license",*args],ok,marker)
+    run(["dotnet",dest/exe,"--adc-role-license","init"],ok=False)
+    role_command("init",marker="ADC_ROLE_LICENSE_IDENTITY_READY")
+    role_command("init",ok=False)
+    role_command("request",marker="ADC_ROLE_LICENSE_REQUEST_READY")
+    role_command("request",ok=False)
+    request=exchange/"activation.gcr"
+    signed=exchange/"activation.lic"
+    run(["dotnet",issuer,"--ci-adc-fleet-license",build/"keys",request,signed,"dc"])
+    shutil.chown(signed,user=user,group=user);signed.chmod(0o600)
+    pin=digest(signed)
+    role_command("import",pin,"F"*64,ok=False)
+    role_command("verify",cfg["scope"],ok=False)
+    role_command("import","0"*64,cfg["scope"],ok=False)
+    role_command("import",pin,cfg["scope"],marker="ADC_ROLE_LICENSE_ACTIVE")
+    role_command("verify",cfg["scope"],marker="ADC_ROLE_LICENSE_VERIFIED")
+    other="gateway-l4" if role=="gateway" else "gateway-gateway"
+    run(["runuser","-u",other,"--","test","!","-r",state/"commercial-license/installation.key"])
+    # A controller-bound license cannot activate the traffic engine.
+    signed.write_bytes(envelope.read_bytes())
+    role_command("import",digest(signed),cfg["scope"],ok=False)
+    role_command("verify",cfg["scope"],marker="ADC_ROLE_LICENSE_VERIFIED")
+print("ADC_LINUX_INDEPENDENT_ROLE_LICENSES_PASS")
