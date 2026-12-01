@@ -13,7 +13,7 @@ internal sealed class AdcNativeServiceControl
     internal enum Engine { Gateway, L4 }
     internal sealed record Pin(string DefinitionSha256,string ExecutablePath);
     internal sealed record Status(string DefinitionSha256,string State,int Pid,string ConfiguredExecutablePath,string Principal,
-        string? StartupMode=null,string? ManualDefinition=null,string? AutomaticDefinition=null);
+        string? StartupMode=null,string? ManualDefinition=null,string? AutomaticDefinition=null,string? ManagedScope=null);
     internal sealed record ProcessIdentity(int Pid,long StartUtcTicks,string ExecutablePath);
     private readonly Engine engine;
     private readonly Pin pin;
@@ -96,15 +96,18 @@ internal sealed class AdcNativeServiceControl
                 "if($null -eq $p){throw 'Missing service process'}; "+
                 "$o=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; "+
                 "if($o.ReturnValue -ne 0 -or $o.Sid -ne $sid){throw 'Service process principal mismatch'} }; "+
+                "$scope=@($r.Environment|Where-Object {$_ -cmatch '^GATEWAYCORE_ADC_LICENSE_SCOPE=[A-F0-9]{64}$'}); "+
+                "$managed=@($r.Environment|Where-Object {$_ -cmatch '^GATEWAYCORE_ADC_MANAGED_RUNTIME=1$'}); "+
+                "$bound=if($scope.Count -eq 1 -and $managed.Count -eq 1){$scope[0].Substring($scope[0].IndexOf('=')+1)}else{$null}; "+
                 "$actual=$d|ConvertTo-Json -Compress -Depth 5; $d.start='Manual'; $manual=$d|ConvertTo-Json -Compress -Depth 5; "+
                 "$d.start='Auto'; $automatic=$d|ConvertTo-Json -Compress -Depth 5; "+
-                "[ordered]@{definition=$actual;manual=$manual;automatic=$automatic;startup=$s.StartMode;state=$s.State;pid=[int]$s.ProcessId;executable=$exe;principal=$sid}|ConvertTo-Json -Compress";
+                "[ordered]@{definition=$actual;manual=$manual;automatic=$automatic;startup=$s.StartMode;scope=$bound;state=$s.State;pid=[int]$s.ProcessId;executable=$exe;principal=$sid}|ConvertTo-Json -Compress";
             using var json=JsonDocument.Parse(Run(Ps(),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],timeout));
             var row=json.RootElement;
             return new(Digest(row.GetProperty("definition").GetString()!),row.GetProperty("state").GetString()!,
                 row.GetProperty("pid").GetInt32(),row.GetProperty("executable").GetString()!,
                 row.GetProperty("principal").GetString()!,
-                row.GetProperty("startup").GetString(),Digest(row.GetProperty("manual").GetString()!),Digest(row.GetProperty("automatic").GetString()!));
+                row.GetProperty("startup").GetString(),Digest(row.GetProperty("manual").GetString()!),Digest(row.GetProperty("automatic").GetString()!),row.GetProperty("scope").GetString());
         }
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
         var output=Run(Systemctl,["--no-ask-password","show",name,"--no-pager","--all",
@@ -162,10 +165,21 @@ internal sealed class AdcNativeServiceControl
             if(values.Length!=4||values.Any(value=>!uint.TryParse(value,out uint actual)||actual!=uid))
                 throw new InvalidOperationException("Running systemd service UID differs from configured identity.");
         }
+        var env=Get("Environment").Split(' ',StringSplitOptions.RemoveEmptyEntries);
+        var scopes=env.Where(x=>x.StartsWith("GATEWAYCORE_ADC_LICENSE_SCOPE=",StringComparison.Ordinal)).ToArray();
+        var modes=env.Where(x=>x.StartsWith("GATEWAYCORE_ADC_MANAGED_RUNTIME=",StringComparison.Ordinal)).ToArray();
+        var bound=scopes.Length==1&&modes.Length==1&&modes[0]=="GATEWAYCORE_ADC_MANAGED_RUNTIME=1"?
+            scopes[0]["GATEWAYCORE_ADC_LICENSE_SCOPE=".Length..]:null;
         return new(Digest(definition),Get("ActiveState")+"/"+Get("SubState"),pid,configuredExecutable,
-            uid.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            uid.ToString(System.Globalization.CultureInfo.InvariantCulture),ManagedScope:bound);
     }
 
+    internal static void RequireManagedScope(Engine engine,Pin approved,string scope,TimeSpan timeout)
+    {
+        var s=Inspect(engine,timeout);
+        if(!FleetRolloutJournal.IsDigest(scope)||s.DefinitionSha256!=approved.DefinitionSha256||s.ManagedScope!=scope)
+            throw new InvalidOperationException("Approved service definition must bind the exact controller licensed scope.");
+    }
     internal static (Pin Current,bool Enabled) BootState(Engine engine,Pin manual,TimeSpan timeout)
     {
         var s=Inspect(engine,timeout);

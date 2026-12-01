@@ -158,6 +158,11 @@ internal static class AdcShippingOperator
             var gatewayPin=boot?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
             var l4Pin=boot?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
             var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30));
+            if(requireProvisioned)
+            {
+                AdcNativeServiceControl.RequireManagedScope(AdcNativeServiceControl.Engine.Gateway,gatewayPin,quorum.Scope,TimeSpan.FromSeconds(30));
+                AdcNativeServiceControl.RequireManagedScope(AdcNativeServiceControl.Engine.L4,l4Pin,quorum.Scope,TimeSpan.FromSeconds(30));
+            }
             provisioned=new(cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,
                 identities.Gateway,identities.L4);
         }

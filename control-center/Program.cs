@@ -273,7 +273,9 @@ if (args.Length == 1 && args[0] == "--windows-prepare-state")
 if (!OperatingSystem.IsLinux() || ec2Lab)
     Directory.CreateDirectory(privateDir);
 #if GATEWAYCORE_COMMERCIAL
-var commercialLicense = new CommercialLicenseRuntime(Path.Combine(privateDir, "commercial-license"));
+var managedLicenseScope=adcManaged?
+    Environment.GetEnvironmentVariable("GATEWAYCORE_ADC_LICENSE_SCOPE")??throw new InvalidDataException("Managed Gateway licensed scope required."):null;
+var commercialLicense = new CommercialLicenseRuntime(Path.Combine(privateDir, "commercial-license"),managedLicenseScope);
 if (args.Length == 1 && args[0] == "--license-init")
 {
     commercialLicense.Initialize();
