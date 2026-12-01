@@ -1,5 +1,24 @@
 internal static class AdcNativeServiceControlTests
 {
+    internal static void PrincipalContract()
+    {
+        static void Reject(string g,string l,string c,bool windows)
+        {
+            try{AdcNativeServiceControl.RequireIndependentPrincipals(g,l,c,windows);}
+            catch(InvalidDataException){return;}
+            throw new Exception("FAIL: shared or privileged engine principal accepted");
+        }
+        AdcNativeServiceControl.RequireIndependentPrincipals("1001","1002","0",false);
+        Reject("1001","1001","0",false);
+        Reject("1001","1002","1002",false);
+        Reject("0","1002","1003",false);
+        AdcNativeServiceControl.RequireIndependentPrincipals("S-1-5-80-1","S-1-5-80-2","S-1-5-18",true);
+        Reject("S-1-5-19","S-1-5-80-2","S-1-5-18",true);
+        Reject("S-1-5-80-1","S-1-5-80-1","S-1-5-18",true);
+        Reject("S-1-5-80-1","S-1-5-80-2","S-1-5-80-2",true);
+        Console.WriteLine("PASS: canonical distinct non-shared native principal contract");
+    }
+
     internal static void QuiesceDisposableL4(string pinJson)
     {
         if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
@@ -24,6 +43,8 @@ internal static class AdcNativeServiceControlTests
         var timeout=TimeSpan.FromSeconds(30);
         var observed=AdcNativeServiceControl.Inspect(engine,timeout);
         if(observed.Pid<=0)throw new InvalidOperationException("Disposable service must already be running.");
+        if(string.IsNullOrWhiteSpace(observed.Principal))
+            throw new InvalidOperationException("Native service principal was not verified.");
         var identity=AdcNativeServiceControl.Identify(observed.Pid);
         var pin=new AdcNativeServiceControl.Pin(observed.DefinitionSha256,identity.ExecutablePath);
         // Only the CI fixture may derive pins from the just-created service.

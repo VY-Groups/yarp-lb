@@ -12,7 +12,7 @@ internal sealed class AdcNativeServiceControl
 {
     internal enum Engine { Gateway, L4 }
     internal sealed record Pin(string DefinitionSha256,string ExecutablePath);
-    internal sealed record Status(string DefinitionSha256,string State,int Pid,string ConfiguredExecutablePath);
+    internal sealed record Status(string DefinitionSha256,string State,int Pid,string ConfiguredExecutablePath,string Principal);
     internal sealed record ProcessIdentity(int Pid,long StartUtcTicks,string ExecutablePath);
     private readonly Engine engine;
     private readonly Pin pin;
@@ -86,11 +86,21 @@ internal sealed class AdcNativeServiceControl
                 "else{throw 'Unsupported service executable path'}; "+
                 "$d=[ordered]@{path=$s.PathName;account=$s.StartName;type=$s.ServiceType;"+
                 "start=$s.StartMode;environment=@($r.Environment);dependencies=@($r.DependOnService)}; "+
-                "[ordered]@{definition=($d|ConvertTo-Json -Compress -Depth 5);state=$s.State;pid=[int]$s.ProcessId;executable=$exe}|ConvertTo-Json -Compress";
+                "$account=[string]$s.StartName; "+
+                "if($account -eq 'LocalSystem'){$account='NT AUTHORITY\\SYSTEM'}; "+
+                "if($account.StartsWith('.\\')){$account=$env:COMPUTERNAME+$account.Substring(1)}; "+
+                "$sid=([Security.Principal.NTAccount]::new($account)).Translate([Security.Principal.SecurityIdentifier]).Value; "+
+                "if($s.State -eq 'Running'){ "+
+                "$p=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$s.ProcessId); "+
+                "if($null -eq $p){throw 'Missing service process'}; "+
+                "$o=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; "+
+                "if($o.ReturnValue -ne 0 -or $o.Sid -ne $sid){throw 'Service process principal mismatch'} }; "+
+                "[ordered]@{definition=($d|ConvertTo-Json -Compress -Depth 5);state=$s.State;pid=[int]$s.ProcessId;executable=$exe;principal=$sid}|ConvertTo-Json -Compress";
             using var json=JsonDocument.Parse(Run(Ps(),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],timeout));
             var row=json.RootElement;
             return new(Digest(row.GetProperty("definition").GetString()!),row.GetProperty("state").GetString()!,
-                row.GetProperty("pid").GetInt32(),row.GetProperty("executable").GetString()!);
+                row.GetProperty("pid").GetInt32(),row.GetProperty("executable").GetString()!,
+                row.GetProperty("principal").GetString()!);
         }
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
         var output=Run(Systemctl,["--no-ask-password","show",name,"--no-pager","--all",
@@ -134,7 +144,22 @@ internal sealed class AdcNativeServiceControl
         if(!int.TryParse(Get("MainPID"),System.Globalization.NumberStyles.None,
             System.Globalization.CultureInfo.InvariantCulture,out int pid)||pid<0)
             throw new InvalidDataException("Invalid systemd PID.");
-        return new(Digest(definition),Get("ActiveState")+"/"+Get("SubState"),pid,configuredExecutable);
+        var uidText=Run("/usr/bin/id",["-u","--",Get("User")],timeout).Trim();
+        if(!uint.TryParse(uidText,System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,out uint uid))
+            throw new InvalidDataException("Unresolved systemd service UID.");
+        if(Get("ActiveState")=="active"&&Get("SubState")=="running")
+        {
+            if(pid<=0)throw new InvalidDataException("Missing running service PID.");
+            var uidRows=File.ReadLines("/proc/"+pid.ToString(System.Globalization.CultureInfo.InvariantCulture)+"/status")
+                .Where(line=>line.StartsWith("Uid:",StringComparison.Ordinal)).ToArray();
+            if(uidRows.Length!=1)throw new InvalidDataException("Missing running service credentials.");
+            var values=uidRows[0][4..].Split((char[]?)null,StringSplitOptions.RemoveEmptyEntries);
+            if(values.Length!=4||values.Any(value=>!uint.TryParse(value,out uint actual)||actual!=uid))
+                throw new InvalidOperationException("Running systemd service UID differs from configured identity.");
+        }
+        return new(Digest(definition),Get("ActiveState")+"/"+Get("SubState"),pid,configuredExecutable,
+            uid.ToString(System.Globalization.CultureInfo.InvariantCulture));
     }
 
     private static string CanonicalExecutablePath(string path)
@@ -154,6 +179,41 @@ internal sealed class AdcNativeServiceControl
         if(!string.Equals(expected,configured,Windows?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
             throw new InvalidOperationException("Native service executable differs from locally approved pin.");
         return state;
+    }
+
+    // Production identity preflight is independent from the existing
+    // same-principal disposable deployment fixture. Compare canonical OS
+    // identifiers, never display names which may alias one account.
+    internal static void RequireIndependentPrincipals(string gateway,string l4,string controller,bool windows)
+    {
+        if(string.IsNullOrWhiteSpace(gateway)||string.IsNullOrWhiteSpace(l4)||string.IsNullOrWhiteSpace(controller)||
+            gateway==l4||gateway==controller||l4==controller||
+            (windows?(gateway is "S-1-5-18" or "S-1-5-19" or "S-1-5-20"||
+                      l4 is "S-1-5-18" or "S-1-5-19" or "S-1-5-20"):
+                     gateway=="0"||l4=="0"))
+            throw new InvalidDataException("Independent non-shared Gateway and L4 service principals required.");
+    }
+
+    internal static string CurrentPrincipal(TimeSpan timeout)
+    {
+        if(Windows)
+        {
+            using var identity=System.Security.Principal.WindowsIdentity.GetCurrent();
+            return identity.User?.Value??throw new InvalidDataException("Controller SID unavailable.");
+        }
+        return Run("/usr/bin/id",["-u"],timeout).Trim();
+    }
+
+    internal static void VerifyIndependentRunning(Pin gatewayPin,Pin l4Pin,TimeSpan timeout)
+    {
+        var gateway=new AdcNativeServiceControl(Engine.Gateway,gatewayPin,()=>{},timeout);
+        var l4=new AdcNativeServiceControl(Engine.L4,l4Pin,()=>{},timeout);
+        var g=gateway.RunningIdentity();var l=l4.RunningIdentity();
+        var gs=gateway.Read();var ls=l4.Read();
+        if(!Running(gs)||!Running(ls)||gs.Pid!=g.Pid||ls.Pid!=l.Pid||
+            gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l)
+            throw new InvalidOperationException("Service principal observation changed.");
+        RequireIndependentPrincipals(gs.Principal,ls.Principal,CurrentPrincipal(timeout),Windows);
     }
 
     private static bool Stopped(Status s)=>s.Pid==0 &&
@@ -179,7 +239,7 @@ internal sealed class AdcNativeServiceControl
             Windows?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
             throw new InvalidOperationException("Running service executable differs from pin.");
         var after=Read();
-        if(!Running(after)||after.Pid!=identity.Pid||Identify(after.Pid)!=identity)
+        if(!Running(after)||after.Pid!=identity.Pid||after.Principal!=before.Principal||Identify(after.Pid)!=identity)
             throw new InvalidOperationException("Native service identity changed during inspection.");
         return identity;
     }

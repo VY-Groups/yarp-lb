@@ -107,8 +107,8 @@ internal static class AdcShippingOperator
 
     internal static int Run(string[] args,FleetQuorum quorum)
     {
-        if(args.Length!=4||args[1] is not ("deploy" or "recover"))
-            throw new InvalidDataException("Expected --adc-deploy deploy|recover protected-policy-path SHA256.");
+        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities"))
+            throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
         if(cfg.Schema!=1 || cfg.SigningKeys is not {Count:>=1 and <=16} ||
             cfg.SigningKeys.Any(x=>x.Key!=FleetConfigSignature.KeyIdFromPublicKey(x.Value)) ||
@@ -136,6 +136,12 @@ internal static class AdcShippingOperator
         var approved=approval.Read();
         if(approved.Schema!=3||approved.Node!=cfg.Node)
             throw new InvalidDataException("Node-bound four-file approval required.");
+        if(args[1]=="verify-identities")
+        {
+            AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
+            Console.WriteLine("ADC_INDEPENDENT_SERVICE_PRINCIPALS_VERIFIED");
+            return 0;
+        }
         var owned=new List<X509Certificate2>();
         try
         {
