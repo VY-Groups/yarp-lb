@@ -1,0 +1,35 @@
+name: ADC signed Windows role license acceptance
+on:
+  pull_request:
+    paths:
+      - 'control-center/**'
+      - 'engines/L4/**'
+      - 'src/**'
+      - 'ops/adc/**'
+      - 'tests/AdcNative/**'
+      - 'tests/OfflineLicensing/**'
+      - '.github/workflows/adc-windows-role-license.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'control-center/**'
+      - 'engines/L4/**'
+      - 'src/**'
+      - 'ops/adc/**'
+      - 'tests/AdcNative/**'
+      - 'tests/OfflineLicensing/**'
+      - '.github/workflows/adc-windows-role-license.yml'
+permissions:
+  contents: read
+jobs:
+  signed-scm-dpapi:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build and exercise independently signed commercial SCM payloads
+        shell: powershell
+        run: .\tests\AdcNative\windows_role_license.ps1

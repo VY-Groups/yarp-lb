@@ -38,7 +38,8 @@ OPERATOR_REFERENCES = (
 COMMON.update({name:name for name in OPERATOR_REFERENCES})
 HANDOFF_TOP_LEVEL = ("README.md","control-center","ops","engines",".github")
 PLATFORM = {
-    "win-x64": {"ops/adc/Provision-Identities.ps1": "ops/adc/Provision-Identities.ps1"},
+    "win-x64": {"ops/adc/Provision-Identities.ps1": "ops/adc/Provision-Identities.ps1",
+                "ops/adc/Invoke-RoleLicense.ps1": "ops/adc/Invoke-RoleLicense.ps1"},
     "linux-x64": {"ops/systemd/gatewaycore-yarp.service": "ops/systemd/gatewaycore-yarp.service",
                   "ops/adc/provision-identities.sh": "ops/adc/provision-identities.sh"},
 }

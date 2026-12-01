@@ -1,0 +1,118 @@
+#Requires -Version 5.1
+#Requires -RunAsAdministrator
+$ErrorActionPreference='Stop'
+if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'Hosted runner only'}
+$install=Join-Path $env:ProgramFiles 'GatewayCore\ADC'
+$root=Join-Path $env:ProgramData 'GatewayCoreADC'
+$names=@('GatewayCoreYarp','GatewayCoreL4')
+$fixture=Join-Path $env:RUNNER_TEMP ('adc-role-'+[Guid]::NewGuid().ToString('N'))
+if((Test-Path $install) -or (Test-Path $root)){throw 'Existing fixture root'}
+foreach($name in $names){if(Get-Service $name -ErrorAction SilentlyContinue){throw 'Existing service'}}
+function Invoke-Dotnet([string[]]$Arguments){
+    & dotnet @Arguments
+    if($LASTEXITCODE -ne 0){throw 'dotnet fixture failed'}
+}
+function Must($ok,$message){if(-not $ok){throw $message}}
+function RoleJob($role,$command,$pin,$scope,$ok){
+    $parameters=@{Role=$role;Command=$command}
+    if($pin){$parameters.Pin=$pin}
+    if($scope){$parameters.Scope=$scope}
+    $passed=$false
+    try{& .\ops\adc\Invoke-RoleLicense.ps1 @parameters;$passed=$true}catch{if($ok){throw}}
+    Must ($passed -eq $ok) "Unexpected $role $command outcome"
+    $name=if($role -eq 'gateway'){'GatewayCoreYarp'}else{'GatewayCoreL4'}
+    $s=Get-CimInstance Win32_Service -Filter "Name='$name'"
+    Must ($s.State -eq 'Stopped' -and $s.StartMode -eq 'Disabled' -and $s.ProcessId -eq 0) 'Service not restored disabled/stopped'
+    Must (-not (Test-Path (Join-Path $root "$role\config\license-job.json"))) 'Job not removed after confirmed stop'
+    Must (-not (Test-Path (Join-Path $root "$role\config\appsettings.json"))) 'Traffic configuration unexpectedly created'
+    Must (-not (Test-Path (Join-Path $root "$role\config\l4.json"))) 'L4 configuration unexpectedly created'
+}
+try{
+    New-Item -ItemType Directory -Path $fixture | Out-Null
+    $issuer=Join-Path $fixture 'issuer'
+    $keys=Join-Path $fixture 'entitlement'
+    $release=Join-Path $fixture 'release'
+    Invoke-Dotnet @('build','tests/OfflineLicensing/OfflineLicensing.csproj','-c','Release','-o',$issuer)
+    $dll=Join-Path $issuer 'OfflineLicensing.dll'
+    Invoke-Dotnet @($dll,'--ci-engine-key',$keys)
+    Invoke-Dotnet @($dll,'--ci-release-key',$release)
+    foreach($role in @('gateway','l4')){
+        $project=if($role -eq 'gateway'){'control-center/GatewayCoreYarp.csproj'}else{'engines/L4/L4Proxy.csproj'}
+        $package=Join-Path $install $role
+        Invoke-Dotnet @('publish',$project,'-c','Release','-o',$package,
+            '-p:GatewayCoreCommercial=true',"-p:GatewayCoreTrustFile=$keys\trust.json",
+            '-p:GatewayCoreReleasePackage=true',"-p:GatewayCoreReleaseTrustFile=$release\release-trust.json",
+            "-p:GatewayCoreReleaseSourceCommit=$env:GITHUB_SHA")
+        Invoke-Dotnet @($dll,'--ci-release-manifest',$release,$package,$env:GITHUB_SHA)
+        $exe=Join-Path $package $(if($role -eq 'gateway'){'GatewayCoreYarp.exe'}else{'L4Proxy.exe'})
+        & $exe --verify-release
+        Must ($LASTEXITCODE -eq 0) 'Signed payload refused'
+    }
+    & .\ops\adc\Provision-Identities.ps1
+    $sha=[Security.Cryptography.SHA256]::Create()
+    try{$scope=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(('engine-ci','ci','ci' -join [char]10))))).Replace('-','')}finally{$sha.Dispose()}
+    $licenses=@{}
+    $keyHashes=@{}
+    foreach($role in @('gateway','l4')){
+        RoleJob $role 'init' $null $null $true
+        RoleJob $role 'init' $null $null $false
+        RoleJob $role 'request' $null $null $true
+        RoleJob $role 'request' $null $null $false
+        $base=Join-Path $root $(if($role -eq 'gateway'){'gateway\state\ControlPlane'}else{'l4\state'})
+        $exchange=Join-Path $base 'license-exchange'
+        $key=Join-Path $base 'commercial-license\installation.key'
+        $keyHashes[$role]=(Get-FileHash -LiteralPath $key -Algorithm SHA256).Hash
+        $envelope=Join-Path $fixture "$role.lic"
+        Invoke-Dotnet @($dll,'--ci-adc-fleet-license',$keys,(Join-Path $exchange 'activation.gcr'),$envelope,'dc')
+        $licenses[$role]=$envelope
+        Copy-Item -LiteralPath $envelope -Destination (Join-Path $exchange 'activation.lic')
+        $pin=(Get-FileHash -LiteralPath $envelope -Algorithm SHA256).Hash
+        RoleJob $role 'import' $pin ('F'*64) $false
+        RoleJob $role 'verify' $null $scope $false
+        RoleJob $role 'import' ('0'*64) $scope $false
+        RoleJob $role 'import' $pin $scope $true
+        RoleJob $role 'verify' $null $scope $true
+        RoleJob $role 'verify' $null $scope $true
+        Must ((Get-FileHash -LiteralPath $key -Algorithm SHA256).Hash -eq $keyHashes[$role]) 'DPAPI identity changed across real SCM starts'
+    }
+    Must ($keyHashes.gateway -ne $keyHashes.l4) 'Shared DPAPI key'
+    foreach($role in @('gateway','l4')){
+        $other=if($role -eq 'gateway'){'l4'}else{'gateway'}
+        $base=Join-Path $root $(if($role -eq 'gateway'){'gateway\state\ControlPlane'}else{'l4\state'})
+        $envelope=$licenses[$other]
+        Copy-Item -LiteralPath $envelope -Destination (Join-Path $base 'license-exchange\activation.lic') -Force
+        RoleJob $role 'import' ((Get-FileHash $envelope).Hash) $scope $false
+        RoleJob $role 'verify' $null $scope $true
+        $state=Join-Path $root "$role\state"
+        $receipt=Get-ChildItem -LiteralPath $state -Filter 'license-job-*.json' | Select-Object -First 1
+        $original=(Get-FileHash $receipt.FullName).Hash
+        $row=Get-Content $receipt.FullName -Raw | ConvertFrom-Json
+        $job=Join-Path $root "$role\config\license-job.json"
+        $doc=@{command='verify';nonce=$row.nonce;pin=$null;scope=$scope}|ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($job,$doc,[Text.UTF8Encoding]::new($false))
+        $acl=Get-Acl $job;$acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'));Set-Acl $job $acl
+        $name=if($role -eq 'gateway'){'GatewayCoreYarp'}else{'GatewayCoreL4'}
+        try{
+            Set-Service $name -StartupType Manual
+            try{Start-Service $name -ErrorAction Stop}catch{}
+            (Get-Service $name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(35))
+        }finally{
+            Set-Service $name -StartupType Disabled
+            if((Get-Service $name).Status -ne 'Stopped'){Stop-Service $name}
+        }
+        Must ((Get-FileHash $receipt.FullName).Hash -eq $original) 'Replay modified prior receipt'
+        Must ((Get-Service $name).Status -eq 'Stopped') 'Replay service still running'
+        Remove-Item $job
+    }
+    Write-Output 'ADC_SIGNED_WINDOWS_SCM_DPAPI_ACCEPTANCE_PASS'
+}finally{
+    foreach($name in $names){
+        if(Get-Service $name -ErrorAction SilentlyContinue){
+            Set-Service $name -StartupType Disabled
+            if((Get-Service $name).Status -ne 'Stopped'){Stop-Service $name}
+            & sc.exe delete $name | Out-Null
+            if($LASTEXITCODE -ne 0){throw 'Fixture service deletion failed'}
+        }
+    }
+    foreach($path in @($root,$install,$fixture)){if(Test-Path $path){Remove-Item -LiteralPath $path -Recurse -Force}}
+}
