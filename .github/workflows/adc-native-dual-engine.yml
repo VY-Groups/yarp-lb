@@ -90,6 +90,13 @@ jobs:
       - name: Native Windows SCM signed deployment and rollback
         if: runner.os == 'Windows'
         run: python tests/AdcNative/dual_engine.py
+      - name: Independent Windows identities with commissioned credentials and actual rollback
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:GC_ADC_SEPARATE_IDENTITIES='true'
+          python tests/AdcNative/dual_engine.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Native Linux systemd signed deployment and rollback
         if: runner.os == 'Linux'
         shell: bash

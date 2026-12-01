@@ -87,6 +87,16 @@ function New-ProtectedDirectory([string]$Path, [hashtable[]]$Readers = @()) {
 }
 foreach ($path in @($root,$gateway,$l4)) { Assert-Ordinary $path }
 if (Test-Path -LiteralPath $root) { throw 'Existing ADC state: reviewed migration required' }
+# Elevated fresh-install preflight: do not create a second identity store
+# alongside any existing product-family ControlPlane directory.
+foreach ($old in Get-ChildItem -LiteralPath $env:ProgramData -Directory -Force) {
+    if ($old.Name.EndsWith('Yarp',[StringComparison]::OrdinalIgnoreCase)) {
+        Assert-Ordinary $old.FullName
+        $oldState=Join-Path $old.FullName 'ControlPlane'
+        Assert-Ordinary $oldState
+        if (Test-Path -LiteralPath $oldState) { throw 'Existing Gateway state: reviewed migration required' }
+    }
+}
 foreach ($name in $names) {
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw 'Existing service: reviewed migration required' }
 }
@@ -134,6 +144,21 @@ try {
         New-ProtectedDirectory (Join-Path $base 'config') @(@{Sid=$row.Sid;Rights='ReadAndExecute';Inherit=$inherit})
         New-ProtectedDirectory (Join-Path $base 'secrets') @(@{Sid=$row.Sid;Rights='ReadAndExecute';Inherit=$inherit})
         New-ProtectedDirectory (Join-Path $base 'state') @(@{Sid=$row.Sid;Rights='Modify';Inherit=$inherit})
+    }
+    # Only fixed service environment; leave both disabled. No credentials
+    # are passed in environment variables or on a command line.
+    $common=@("GATEWAYCORE_ADC_LISTENER_PLAN_FILE=$(Join-Path $root 'shared\manifest.json')")
+    $gatewayEnvironment=$common+@(
+        'ASPNETCORE_ENVIRONMENT=Production',
+        'GATEWAYCORE_ADC_MANAGED_RUNTIME=1',
+        "YARP_CONTROL_PLANE_DIR=$(Join-Path $root 'gateway\state\ControlPlane')",
+        "YARP_RUNTIME_CONFIG_PATH=$(Join-Path $root 'gateway\config\appsettings.json')",
+        "YARP_LISTENERS_CONFIG_FILE=$(Join-Path $root 'gateway\config\listeners.json')")
+    foreach ($row in @(@{Name=$names[0];Values=$gatewayEnvironment},@{Name=$names[1];Values=$common})) {
+        $key="HKLM:\SYSTEM\CurrentControlSet\Services\$($row.Name)"
+        New-ItemProperty -LiteralPath $key -Name Environment -PropertyType MultiString -Value ([string[]]$row.Values) -Force | Out-Null
+        $actual=@((Get-ItemProperty -LiteralPath $key -Name Environment).Environment)
+        if (@(Compare-Object $row.Values $actual -SyncWindow 0).Count) { throw 'SCM environment readback differs' }
     }
     Write-Output 'ADC_IDENTITY_STORAGE_PROVISIONED: services registered disabled; no startup'
 } catch {
