@@ -29,6 +29,38 @@ function Invoke-ServiceCommand([string[]]$Arguments) {
     $output = & $sc @Arguments 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Native service operation $($Arguments[0]) failed (exit $LASTEXITCODE): $output" }
 }
+if (-not ('AdcVirtualServiceAccount' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class AdcVirtualServiceAccount {
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern IntPtr OpenSCManager(string machine,string database,uint access);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern IntPtr OpenService(IntPtr manager,string name,uint access);
+    [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    private static extern bool ChangeServiceConfig(IntPtr service,uint type,uint start,uint error,
+        string binary,string group,IntPtr tag,string dependencies,string account,IntPtr password,string display);
+    [DllImport("advapi32.dll", SetLastError=true)]
+    private static extern bool CloseServiceHandle(IntPtr handle);
+    public static void Assign(string name) {
+        if(name!="GatewayCoreYarp" && name!="GatewayCoreL4") throw new ArgumentException("Unexpected service");
+        IntPtr manager=OpenSCManager(null,null,1);
+        if(manager==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+        try {
+            IntPtr service=OpenService(manager,name,2);
+            if(service==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
+            try {
+                if(!ChangeServiceConfig(service,0xffffffff,0xffffffff,0xffffffff,null,null,IntPtr.Zero,
+                    null,@"NT SERVICE\"+name,IntPtr.Zero,null))
+                    throw new Win32Exception(Marshal.GetLastWin32Error());
+            } finally { CloseServiceHandle(service); }
+        } finally { CloseServiceHandle(manager); }
+    }
+}
+'@
+}
 function New-ProtectedDirectory([string]$Path, [hashtable[]]$Readers = @()) {
     Assert-Ordinary $Path
     if (Test-Path -LiteralPath $Path) { throw 'Existing ADC directory refused' }
@@ -75,19 +107,10 @@ try {
         New-Service -Name $entry.Name -BinaryPathName $entry.Binary -StartupType Disabled | Out-Null
         $created += $entry.Name
         Invoke-ServiceCommand @('sidtype',$entry.Name,'unrestricted')
-        # Windows PowerShell 5.1 drops empty native arguments. Preserve the
-        # required empty password using a fixed ProcessStartInfo command line.
-        $info = [Diagnostics.ProcessStartInfo]::new()
-        $info.FileName = $sc
-        $info.Arguments = 'config '+$entry.Name+' obj= "NT SERVICE\'+$entry.Name+'" password= ""'
-        $info.UseShellExecute = $false
-        $info.RedirectStandardOutput = $true
-        $process = [Diagnostics.Process]::Start($info)
-        try {
-            $output = $process.StandardOutput.ReadToEnd()
-            $process.WaitForExit()
-            if ($process.ExitCode -ne 0) { throw "Virtual account assignment failed (exit $($process.ExitCode)): $output" }
-        } finally { $process.Dispose() }
+        # Virtual accounts have no password. Pass a native NULL pointer,
+        # not a shell-encoded empty password (SCM returned ERROR_INVALID_SERVICE_ACCOUNT).
+        [AdcVirtualServiceAccount]::Assign($entry.Name)
+
     }
     $ids = @{}
     foreach ($name in $names) {
