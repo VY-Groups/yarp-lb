@@ -12,7 +12,8 @@ internal sealed class AdcNativeServiceControl
 {
     internal enum Engine { Gateway, L4 }
     internal sealed record Pin(string DefinitionSha256,string ExecutablePath);
-    internal sealed record Status(string DefinitionSha256,string State,int Pid,string ConfiguredExecutablePath,string Principal);
+    internal sealed record Status(string DefinitionSha256,string State,int Pid,string ConfiguredExecutablePath,string Principal,
+        string? StartupMode=null,string? ManualDefinition=null,string? AutomaticDefinition=null);
     internal sealed record ProcessIdentity(int Pid,long StartUtcTicks,string ExecutablePath);
     private readonly Engine engine;
     private readonly Pin pin;
@@ -95,12 +96,15 @@ internal sealed class AdcNativeServiceControl
                 "if($null -eq $p){throw 'Missing service process'}; "+
                 "$o=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; "+
                 "if($o.ReturnValue -ne 0 -or $o.Sid -ne $sid){throw 'Service process principal mismatch'} }; "+
-                "[ordered]@{definition=($d|ConvertTo-Json -Compress -Depth 5);state=$s.State;pid=[int]$s.ProcessId;executable=$exe;principal=$sid}|ConvertTo-Json -Compress";
+                "$actual=$d|ConvertTo-Json -Compress -Depth 5; $d.start='Manual'; $manual=$d|ConvertTo-Json -Compress -Depth 5; "+
+                "$d.start='Auto'; $automatic=$d|ConvertTo-Json -Compress -Depth 5; "+
+                "[ordered]@{definition=$actual;manual=$manual;automatic=$automatic;startup=$s.StartMode;state=$s.State;pid=[int]$s.ProcessId;executable=$exe;principal=$sid}|ConvertTo-Json -Compress";
             using var json=JsonDocument.Parse(Run(Ps(),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],timeout));
             var row=json.RootElement;
             return new(Digest(row.GetProperty("definition").GetString()!),row.GetProperty("state").GetString()!,
                 row.GetProperty("pid").GetInt32(),row.GetProperty("executable").GetString()!,
-                row.GetProperty("principal").GetString()!);
+                row.GetProperty("principal").GetString()!,
+                row.GetProperty("startup").GetString(),Digest(row.GetProperty("manual").GetString()!),Digest(row.GetProperty("automatic").GetString()!));
         }
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
         var output=Run(Systemctl,["--no-ask-password","show",name,"--no-pager","--all",
@@ -160,6 +164,36 @@ internal sealed class AdcNativeServiceControl
         }
         return new(Digest(definition),Get("ActiveState")+"/"+Get("SubState"),pid,configuredExecutable,
             uid.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    }
+
+    internal static (Pin Current,bool Enabled) BootState(Engine engine,Pin manual,TimeSpan timeout)
+    {
+        var s=Inspect(engine,timeout);
+        var comparison=Windows?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+        if(!string.Equals(CanonicalExecutablePath(s.ConfiguredExecutablePath),CanonicalExecutablePath(manual.ExecutablePath),comparison))
+            throw new InvalidOperationException("Boot configuration executable differs.");
+        if(Windows)
+        {
+            if(s.ManualDefinition!=manual.DefinitionSha256||s.StartupMode is not ("Manual" or "Auto")||
+               s.DefinitionSha256!=(s.StartupMode=="Auto"?s.AutomaticDefinition:s.ManualDefinition))
+                throw new InvalidOperationException("Boot configuration differs beyond approved startup mode.");
+            return(new(s.DefinitionSha256,manual.ExecutablePath),s.StartupMode=="Auto");
+        }
+        if(s.DefinitionSha256!=manual.DefinitionSha256)
+            throw new InvalidOperationException("systemd definition differs from approval.");
+        var mode=Run(Systemctl,["--no-ask-password","show",Name(engine),"--property=UnitFileState","--value"],timeout).Trim();
+        if(mode is not ("enabled" or "disabled"))
+            throw new InvalidOperationException("Unsupported initial boot policy.");
+        return(manual,mode=="enabled");
+    }
+    internal static void SetBoot(Engine engine,Pin manual,bool enable,TimeSpan timeout)
+    {
+        var before=BootState(engine,manual,timeout);
+        if(before.Enabled==enable)return;
+        _=Windows?Run(Sc(),["config",Name(engine),"start=",enable?"auto":"demand"],timeout):
+            Run(Systemctl,["--no-ask-password",enable?"enable":"disable",Name(engine)],timeout);
+        var after=BootState(engine,manual,timeout);
+        if(after.Enabled!=enable)throw new InvalidOperationException("Boot mode readback differs.");
     }
 
     private static string CanonicalExecutablePath(string path)

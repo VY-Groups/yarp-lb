@@ -176,7 +176,7 @@ internal static class AdcCommercialCommissioning
                 }
                 Console.WriteLine("ADC_CONTROLLER_AUTHORITY_VERIFIED");
                 break;
-            case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation",var policy,var digest]:
+            case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot",var policy,var digest]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                     return AdcShippingOperator.Run(["--adc-deploy",args[1],policy,digest],quorum,requireProvisioned:true);
