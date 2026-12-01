@@ -38,7 +38,9 @@ internal static class AdcProvisionedActiveStorageTests
             var info=new FileInfo(gateway);
             var acl=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
             var original=acl.GetSecurityDescriptorSddlForm(AccessControlSections.Access);
-            var originalOwner=acl.GetOwner(typeof(SecurityIdentifier));
+            // Keep the binary descriptor because SDDL text does not preserve
+            // DACL control flags such as auto-inheritance.
+            var originalDescriptor=acl.GetSecurityDescriptorBinaryForm();
             var injected=new FileSystemAccessRule(new SecurityIdentifier(lId),FileSystemRights.ReadAndExecute,AccessControlType.Allow);
             acl.AddAccessRule(injected);
             info.SetAccessControl(acl);
@@ -48,24 +50,12 @@ internal static class AdcProvisionedActiveStorageTests
                 // Restore the complete saved DACL, not a rule object whose
                 // mask/inheritance flags may have been normalized by Windows.
                 // Setting the descriptor marks the Access section modified.
-                var restore=info.GetAccessControl(AccessControlSections.Access);
-                restore.SetSecurityDescriptorSddlForm(original,AccessControlSections.Access);
+                var restore=new FileSecurity();
+                restore.SetSecurityDescriptorBinaryForm(originalDescriptor,AccessControlSections.Access);
                 info.SetAccessControl(restore);
-                var observed=info.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner);
-                // Windows may add the DACL auto-inherited bookkeeping bit on write.
-                // Compare every other descriptor flag, ACL revision and ordered ACE byte.
-                var before=new RawSecurityDescriptor(original);
-                var after=new RawSecurityDescriptor(observed.GetSecurityDescriptorSddlForm(AccessControlSections.Access));
-                var mask=~ControlFlags.DiscretionaryAclAutoInherited;
-                static byte[] AclBytes(RawAcl value)
-                {
-                    var bytes=new byte[value.BinaryLength];value.GetBinaryForm(bytes,0);return bytes;
-                }
-                if((before.ControlFlags&mask)!=(after.ControlFlags&mask)||
-                    before.DiscretionaryAcl is null||after.DiscretionaryAcl is null||
-                    !AclBytes(before.DiscretionaryAcl).AsSpan().SequenceEqual(AclBytes(after.DiscretionaryAcl))||
-                    !Equals(originalOwner,observed.GetOwner(typeof(SecurityIdentifier))))
-                    throw new InvalidOperationException("Original Windows DACL or owner was not restored.");
+                var observed=info.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+                if(observed!=original)
+                    throw new InvalidOperationException("Original Windows DACL was not restored. Expected "+original+"; observed "+observed);
             }
         }
         else
