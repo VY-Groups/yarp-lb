@@ -22,6 +22,7 @@ internal static class AdcProvisionedActiveStorageTests
         foreach(var path in new[]{manifest,gateway,l,settings})
             if(!File.Exists(path))throw new Exception("Fixture must provision four files first.");
         AdcProvisionedActiveStorage Open()=>new(manifest,gateway,l,settings,gId,lId);
+        AdcProvisionedActiveStorage GatewayOnly()=>new(manifest,gateway,l,settings,gId,lId,gatewayOnly:true);
         static void Reject(Action action)
         {
             try{action();}catch(InvalidDataException){return;}
@@ -31,6 +32,11 @@ internal static class AdcProvisionedActiveStorageTests
         foreach(var path in new[]{manifest,gateway,l,settings})
             if(!storage.Read(path,4096).AsSpan().SequenceEqual(File.ReadAllBytes(path)))
                 throw new Exception("FAIL: provisioned storage read differs.");
+        var gatewayStorage=GatewayOnly();
+        foreach(var path in new[]{manifest,gateway,settings})
+            if(!gatewayStorage.Read(path,4096).AsSpan().SequenceEqual(File.ReadAllBytes(path)))
+                throw new Exception("FAIL: Gateway-only provisioned storage read differs.");
+        Reject(()=>gatewayStorage.Read(l,4096));
         Reject(()=>storage.Read(Path.Combine(root,"controller","secrets","grant"),4096));
         Reject(()=>storage.Read(manifest,1));
         if(windows)
@@ -44,7 +50,7 @@ internal static class AdcProvisionedActiveStorageTests
             var injected=new FileSystemAccessRule(new SecurityIdentifier(lId),FileSystemRights.ReadAndExecute,AccessControlType.Allow);
             acl.AddAccessRule(injected);
             info.SetAccessControl(acl);
-            try{Reject(()=>Open());}
+            try{Reject(()=>Open());Reject(()=>GatewayOnly());}
             finally
             {
                 // Restore the complete saved DACL, not a rule object whose
@@ -72,7 +78,7 @@ internal static class AdcProvisionedActiveStorageTests
         {
             var mode=File.GetUnixFileMode(gateway);
             File.SetUnixFileMode(gateway,mode|UnixFileMode.GroupWrite);
-            try{Reject(()=>Open());}finally{File.SetUnixFileMode(gateway,mode);}
+            try{Reject(()=>Open());Reject(()=>GatewayOnly());}finally{File.SetUnixFileMode(gateway,mode);}
         }
         _=Open();
         Console.WriteLine("PASS: actual provisioned active configuration reads and cross-role/writable file refusal");
