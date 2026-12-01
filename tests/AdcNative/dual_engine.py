@@ -283,6 +283,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     raise RuntimeError("unsupported systemd working directory")
                 unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in (dotnet,app/(exe+".dll"),*args))+"\n"
                 unit+="".join("Environment="+quote(k+"="+v)+"\n" for k,v in env.items())
+                unit+="\n[Install]\nWantedBy=multi-user.target\n"
                 path=pathlib.Path("/run/systemd/system")/name
                 with path.open("x") as stream:stream.write(unit)
                 path.chmod(0o644);created.append(name)
@@ -353,6 +354,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         for f in candidate.iterdir():
             if active[f.name].read_bytes()!=f.read_bytes():raise RuntimeError("commit bytes differ: "+f.name)
         wait(readiness,"authenticated readiness after commit")
+        run([dotnet,controller,"--disposable-native-boot"],timeout=120)
+        print("PASS: actual Windows/Linux native boot-mode enable/restore with services left running",flush=True)
         print("PASS: actual SCM/systemd dual-engine signed transaction, automatic rollback and positive HTTP/3",flush=True)
         if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
