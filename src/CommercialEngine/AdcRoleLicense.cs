@@ -36,10 +36,10 @@ internal static class AdcRoleLicense
             throw new InvalidOperationException("Unexpected ADC role identity.");
         PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(State(role),"ADC role state");
     }
-    internal static void RequireManagedL4(string[] args)
+    internal static string? RequireManagedL4(string[] args)
     {
         var setting=Environment.GetEnvironmentVariable("GATEWAYCORE_ADC_MANAGED_RUNTIME");
-        if(setting is null)return;
+        if(setting is null)return null;
         if(setting!="1")throw new InvalidDataException("Unsupported managed L4 mode.");
         RequireRole("l4");
         if(args.Length!=1||args[0]!="/var/lib/gatewaycore-adc/gateway-l4/config/l4.json"||
@@ -47,6 +47,9 @@ internal static class AdcRoleLicense
            Environment.GetEnvironmentVariable("GATEWAYCORE_ENGINE_LICENSE_DIR")!=DirectoryFor("l4"))
             throw new InvalidDataException("Fixed managed L4 runtime and license paths required.");
         PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(DirectoryFor("l4"),"ADC L4 license");
+        var scope=Environment.GetEnvironmentVariable("GATEWAYCORE_ADC_LICENSE_SCOPE");
+        if(!Digest(scope))throw new InvalidDataException("Independently approved managed L4 deployment scope required.");
+        return scope;
     }
     private static void CreatePrivate(string directory)
     {

@@ -101,3 +101,75 @@ for role,user,exe in (("gateway","gateway-gateway","GatewayCoreYarp.dll"),("l4",
     role_command("import",digest(signed),cfg["scope"],ok=False)
     role_command("verify",cfg["scope"],marker="ADC_ROLE_LICENSE_VERIFIED")
 print("ADC_LINUX_INDEPENDENT_ROLE_LICENSES_PASS")
+
+# Exercise real commercial L4 traffic, not only license command dispatch.
+import socket,threading,time,signal
+user="gateway-l4"
+state=root/user/"state"
+license_dir=state/"commercial-license"
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0));return sock.getsockname()[1]
+ports=set()
+while len(ports)<5:ports.add(free_port())
+http,https,admin,metrics,front=sorted(ports)
+backend=socket.socket()
+backend.bind(("127.0.0.1",0));backend.listen()
+backend.settimeout(.5)
+stop=threading.Event()
+def echo():
+    while not stop.is_set():
+        try: conn,_=backend.accept()
+        except socket.timeout:continue
+        with conn:
+            conn.settimeout(2)
+            try:
+                data=conn.recv(1024)
+                if data:conn.sendall(data)
+            except OSError:pass
+thread=threading.Thread(target=echo,daemon=True);thread.start()
+def config_file(path,doc,group):
+    path.write_text(json.dumps(doc));shutil.chown(path,user="root",group=group);path.chmod(0o640)
+l4config=root/user/"config/l4.json"
+plan=root/"shared/manifest.json"
+config_file(l4config,{"Tcp":[{"Name":"tcp","ListenHost":"127.0.0.1","ListenPort":front,
+    "Backends":[{"Host":"127.0.0.1","Port":backend.getsockname()[1],"Weight":1}]}],"Udp":[]},user)
+config_file(plan,{"version":1,"listeners":[{"id":name,"ip":ip,"port":port,"protocol":proto}
+    for name,ip,port,proto in (("http","127.0.0.1",http,"HTTP"),("https","127.0.0.1",https,"HTTPS"),
+    ("admin","127.0.0.2",admin,"ADMIN"),("metrics","127.0.0.2",metrics,"METRICS"),("tcp","127.0.0.1",front,"TCP"))]},"gateway-adc-read")
+env=dict(os.environ,GATEWAYCORE_ADC_MANAGED_RUNTIME="1",GATEWAYCORE_ADC_LISTENER_PLAN_FILE=str(plan),
+         GATEWAYCORE_ENGINE_LICENSE_DIR=str(license_dir),GATEWAYCORE_ADC_LICENSE_SCOPE=cfg["scope"])
+cmd=["runuser","-u",user,"--","dotnet",str(app_root/"l4/L4Proxy.dll"),str(l4config)]
+def refused(overrides=None):
+    r=subprocess.run(cmd,env=dict(env,**(overrides or {})),capture_output=True,text=True,timeout=15)
+    if r.returncode==0 or "L4_ENGINE_READY" in r.stdout:raise RuntimeError("Unexpected managed L4 startup")
+    with socket.socket() as probe:
+        probe.settimeout(.5)
+        assert probe.connect_ex(("127.0.0.1",front))!=0
+try:
+    refused({"GATEWAYCORE_ADC_LICENSE_SCOPE":"F"*64})
+    refused({"GATEWAYCORE_ENGINE_LICENSE_DIR":str(root/"gateway-gateway/state/commercial-license")})
+    # Temporarily isolate the actual L4 store; do not synthesize a license.
+    saved=state/"commercial-license-fixture-backup"
+    license_dir.rename(saved)
+    try:refused()
+    finally:saved.rename(license_dir)
+    proc=subprocess.Popen(cmd,env=env,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,start_new_session=True)
+    try:
+        deadline=time.monotonic()+15
+        while True:
+            if proc.poll() is not None:raise RuntimeError(proc.stdout.read())
+            try:
+                with socket.create_connection(("127.0.0.1",front),timeout=1) as sock:
+                    sock.sendall(b"managed-l4")
+                    if sock.recv(1024)==b"managed-l4":break
+            except OSError:pass
+            if time.monotonic()>=deadline:raise RuntimeError("Managed L4 readiness failed")
+            time.sleep(.2)
+        print("ADC_MANAGED_COMMERCIAL_L4_TRAFFIC_PASS",flush=True)
+    finally:
+        if proc.poll() is None:os.killpg(proc.pid,signal.SIGTERM)
+        proc.communicate(timeout=15)
+finally:
+    stop.set();thread.join(timeout=2);backend.close()
+    l4config.unlink();plan.unlink()

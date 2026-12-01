@@ -133,6 +133,14 @@ internal sealed class EngineLicenseGate : IDisposable
             return System.Text.Encoding.ASCII.GetString(store.CreateInstallationProof(challenge,DateTimeOffset.UtcNow));
         }
     }
+    // In-memory scope check for managed traffic, including the watchdog.
+    public bool AllowsManagedScope(string scope)
+    {
+        var value=Volatile.Read(ref snapshot);
+        if(value is null||!Allows("ha")||!Allows("fleet")||value.License.SiteId is null)return false;
+        return Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+            value.License.LicenseId+"\n"+value.License.CustomerId+"\n"+value.License.DeploymentId)))==scope;
+    }
     public bool Allows(string feature)
     {
         var value=Volatile.Read(ref snapshot);

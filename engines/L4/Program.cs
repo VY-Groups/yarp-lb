@@ -13,8 +13,10 @@ if(args.Length>0&&args[0]=="--adc-role-license")
     catch(Exception ex){Console.Error.WriteLine("ADC role licensing refused: "+ex.GetType().Name);return 78;}
 }
 if(EngineLicenseGate.Command(args,out var licenseExit))return licenseExit;
-AdcRoleLicense.RequireManagedL4(args);
+var managedScope=AdcRoleLicense.RequireManagedL4(args);
 using var engineLicense=EngineLicenseGate.Start("l4");
+if(managedScope is not null&&!engineLicense.AllowsManagedScope(managedScope))
+    throw new InvalidOperationException("Managed L4 licensed scope differs.");
 #endif
 // Separate experimental L4 engine. Not YARP or an ASP.NET HTTP route.
 if (args.Length != 1 || !File.Exists(args[0]))
@@ -83,7 +85,7 @@ async Task WatchEntitlement()
     {
         while(await timer.WaitForNextTickAsync(stop.Token))
         {
-            if(engineLicense.Allows("l4"))continue;
+            if(engineLicense.Allows("l4")&&(managedScope is null||engineLicense.AllowsManagedScope(managedScope)))continue;
             Interlocked.Exchange(ref entitlementLost,1);
             Console.Error.WriteLine("L4_ENTITLEMENT_LOST: terminating established flows and listeners");
             forceTcpStop.Cancel();
