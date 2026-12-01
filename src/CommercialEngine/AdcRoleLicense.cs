@@ -109,10 +109,10 @@ internal static class AdcRoleLicense
             throw new InvalidOperationException("Unexpected ADC role identity.");
         PrivateDirectory(State(role),role);
     }
-    internal static void RequireManagedL4(string[] args)
+    internal static string? RequireManagedL4(string[] args)
     {
         var setting=Environment.GetEnvironmentVariable("GATEWAYCORE_ADC_MANAGED_RUNTIME");
-        if(setting is null)return;
+        if(setting is null)return null;
         if(setting!="1")throw new InvalidDataException("Unsupported managed L4 mode.");
         RequireRole("l4");
         var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
@@ -121,6 +121,9 @@ internal static class AdcRoleLicense
            !string.Equals(Environment.GetEnvironmentVariable("GATEWAYCORE_ENGINE_LICENSE_DIR"),DirectoryFor("l4"),comparison))
             throw new InvalidDataException("Fixed managed L4 runtime and license paths required.");
         PrivateDirectory(DirectoryFor("l4"),"l4");
+        var scope=Environment.GetEnvironmentVariable("GATEWAYCORE_ADC_LICENSE_SCOPE");
+        if(!Digest(scope))throw new InvalidDataException("Independently approved managed L4 deployment scope required.");
+        return scope;
     }
     private static void CreatePrivate(string directory,string role)
     {
