@@ -51,7 +51,9 @@ Set-Acl -LiteralPath $job -AclObject $acl
 $confirmedStopped=$false
 try{
     Set-Service -Name $name -StartupType Manual
-    Start-Service -Name $name
+    # Accept only a fresh matching receipt and confirmed stop.
+    $receipt=$null
+    try{Start-Service -Name $name -ErrorAction Stop}catch{Write-Verbose 'SCM one-shot start returned before receipt confirmation'}
     $deadline=[DateTime]::UtcNow.AddSeconds(45)
     do{
         if(Test-Path -LiteralPath $result){
