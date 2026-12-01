@@ -78,6 +78,14 @@ internal sealed class AdcInitialActivation
         Console.WriteLine("ADC_INITIAL_ACTIVATION_"+(r.Outcome=="activated"?"COMMITTED":"ROLLED_BACK"));
         return r.Outcome=="activated"?0:78;
     }
+    internal void RequireCommitted()
+    {
+        var a=approval.Read();var r=Read(a);
+        if(r is not {Outcome:"activated",Released:true})
+            throw new InvalidOperationException("Released committed activation required for boot enablement.");
+        if(readActive().Identity!=a.Before)
+            throw new InvalidOperationException("Committed activation configuration changed.");
+    }
     internal int Run(bool recovery)
     {
         var a=approval.Read();
