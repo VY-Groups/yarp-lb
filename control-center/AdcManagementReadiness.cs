@@ -12,8 +12,10 @@ internal sealed class AdcManagementReadiness
     private readonly string serverPin;
     private readonly X509Certificate2? root;
     private readonly Func<(string Session,string Privacy)> credentials;
+    private readonly AdcInitialManagementSession? initialSession;
     internal AdcManagementReadiness(X509Certificate2 clientCertificate,string serverPin,
-        X509Certificate2? root,Func<(string Session,string Privacy)> credentials)
+        X509Certificate2? root,Func<(string Session,string Privacy)> credentials,
+        AdcInitialManagementSession? initialSession=null)
     {
         if(!clientCertificate.HasPrivateKey || !FleetRolloutJournal.IsDigest(serverPin))
             throw new InvalidDataException("Management TLS credentials invalid.");
@@ -21,6 +23,7 @@ internal sealed class AdcManagementReadiness
         this.serverPin=serverPin;
         this.root=root;
         this.credentials=credentials;
+        this.initialSession=initialSession;
     }
 
     internal static bool Matches(byte[] bytes,AdcDeploymentJournal.Snapshot expected)
@@ -50,13 +53,10 @@ internal sealed class AdcManagementReadiness
     private static bool CookieValue(string value)=>value is {Length:>0 and <=8192} &&
         value.All(c=>c>=0x21&&c<=0x7e&&c is not ('"' or ',' or ';' or '\\'));
 
-    internal async Task<bool> VerifyAsync(AdcDeploymentBundle observed,CancellationToken cancellationToken)
+    private SocketsHttpHandler CreateHandler(CookieContainer? cookies=null)
     {
-        var admin=observed.Plan.Entries.Single(x=>x.Protocol=="ADMIN");
-        var (session,privacy)=credentials();
-        if(!CookieValue(session)||!CookieValue(privacy))return false;
-        var target=new UriBuilder("https",admin.Ip,admin.Port,"/admin/api/adc-deployment-readiness").Uri;
-        using var handler=new SocketsHttpHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=false};
+        var handler=new SocketsHttpHandler{AllowAutoRedirect=false,UseProxy=false,UseCookies=cookies is not null};
+        if(cookies is not null)handler.CookieContainer=cookies;
         handler.SslOptions.ClientCertificates=new X509CertificateCollection{clientCertificate};
         if(root is not null)
         {
@@ -69,7 +69,24 @@ internal sealed class AdcManagementReadiness
         handler.SslOptions.RemoteCertificateValidationCallback=(_,cert,_,errors)=>
             errors==System.Net.Security.SslPolicyErrors.None&&cert is not null&&
             Convert.ToHexString(SHA256.HashData(cert.GetRawCertData()))==serverPin;
+        return handler;
+    }
+    internal async Task<bool> VerifyAsync(AdcDeploymentBundle observed,CancellationToken cancellationToken)
+    {
+        var admin=observed.Plan.Entries.Single(x=>x.Protocol=="ADMIN");
+        var target=new UriBuilder("https",admin.Ip,admin.Port,"/admin/api/adc-deployment-readiness").Uri;
+        using var handler=CreateHandler();
         using var http=new HttpClient(handler){Timeout=Timeout.InfiniteTimeSpan};
+        (string session,string privacy) tokens;
+        try
+        {
+            tokens=initialSession is null?credentials():
+                await initialSession.GetAsync(target,CreateHandler,cancellationToken);
+        }
+        catch(Exception ex) when(ex is IOException or HttpRequestException or InvalidDataException or OperationCanceledException)
+        {return false;}
+        var (session,privacy)=tokens;
+        if(!CookieValue(session)||!CookieValue(privacy))return false;
         using var request=new HttpRequestMessage(HttpMethod.Get,target)
         {Version=HttpVersion.Version11,VersionPolicy=HttpVersionPolicy.RequestVersionExact};
         request.Headers.Add("Cookie","GatewayCoreYarpAdmin="+session+"; GatewayCorePrivacy="+privacy);
