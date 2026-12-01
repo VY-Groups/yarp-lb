@@ -111,12 +111,14 @@ internal sealed class CommercialLicenseRuntime : BackgroundService
     }
 
     public byte[] Request() { lock (sync) return store.ExportActivationRequest(); }
-    public VerifiedLicense Import(byte[] bytes, bool revoke)
+    public VerifiedLicense Import(byte[] bytes, bool revoke, Action<VerifiedLicense>? validateBeforeCommit = null)
     {
         lock (sync)
         {
+            if(revoke&&validateBeforeCommit is not null)
+                throw new ArgumentException("Import policy cannot be applied to a revocation.",nameof(validateBeforeCommit));
             var result = revoke ? store.ImportRevocation(bytes, DateTimeOffset.UtcNow)
-                : store.Import(bytes, DateTimeOffset.UtcNow);
+                : store.Import(bytes, DateTimeOffset.UtcNow, validateBeforeCommit);
             // Apply the exact committed result; do not depend on a second
             // disk read that could fail and accidentally retain old admission.
             ApplyVerified(result);
