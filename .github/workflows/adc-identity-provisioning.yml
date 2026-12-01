@@ -33,8 +33,13 @@ jobs:
           key: ${{ runner.os }}-gc-nuget-v1-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', 'global.json', 'NuGet.config', 'nuget.config') }}
           restore-keys: |
             ${{ runner.os }}-gc-nuget-v1-
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build shipping active storage acceptance
+        run: dotnet build control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj -c Release
       - name: Provision actual service identities and verify OS access
-        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/AdcNative/provision_identities_linux.sh
+        run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH bash tests/AdcNative/provision_identities_linux.sh
   windows-identities:
     runs-on: windows-2022
     timeout-minutes: 20
@@ -56,6 +61,8 @@ jobs:
           dotnet publish control-center/GatewayCoreYarp.csproj -c Release -p:UseAppHost=true -o artifacts/adc-provision/gateway
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           dotnet publish engines/L4/L4Proxy.csproj -c Release -p:UseAppHost=true -o artifacts/adc-provision/l4
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          dotnet build control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj -c Release
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Register actual virtual accounts and verify DACLs
         shell: powershell
