@@ -108,12 +108,12 @@ internal static class AdcShippingOperator
             TimeSpan.FromSeconds(5));
     }
 
-    internal static int Run(string[] args,FleetQuorum quorum)
+    internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false)
     {
         if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
-        if(cfg.Schema is not (1 or 2) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
+        if((requireProvisioned&&cfg.Schema!=2)||cfg.Schema is not (1 or 2) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
             cfg.SigningKeys.Any(x=>x.Key!=FleetConfigSignature.KeyIdFromPublicKey(x.Value)) ||
             cfg.Active is null||cfg.Candidate is null||cfg.Management is null||cfg.Approval is null||
             cfg.GatewayService is null||cfg.L4Service is null)

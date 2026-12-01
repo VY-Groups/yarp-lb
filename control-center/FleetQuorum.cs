@@ -292,6 +292,11 @@ internal sealed class FleetQuorum : IDisposable
             throw new InvalidOperationException("No consistent authenticated Raft majority.");
         return answers[0];
     }
+    // A commissioning check must not acquire or mutate an existing fence.
+    internal async Task VerifyAvailability(CancellationToken token)
+    {
+        _=await Read(token);
+    }
     internal async Task<Fence> Acquire(string transaction,long minimumEpoch,CancellationToken token=default)
     {
         if(!writable || !Tx(transaction) || minimumEpoch<0)throw new InvalidOperationException("Unauthorized quorum acquisition.");

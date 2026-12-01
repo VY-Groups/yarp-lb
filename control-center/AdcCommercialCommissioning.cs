@@ -1,0 +1,199 @@
+#if GATEWAYCORE_COMMERCIAL
+using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using GatewayCore.Gslb.Contracts;
+using GatewayCore.Licensing;
+
+// Privileged controller has its own installation identity. Never copy an
+// engine's installation.key or state (Windows DPAPI is user-scoped).
+internal static class AdcCommercialCommissioning
+{
+    private static string Controller=>Path.Combine(AdcCommissioningImport.Root,"controller");
+    private static string LicenseDir=>Path.Combine(Controller,"commercial-license");
+    private static string QuorumDir=>Path.Combine(Controller,"quorum");
+    private static string Staging=>Path.Combine(Controller,"authority-import");
+    private static string QuorumConfig=>Path.Combine(QuorumDir,"quorum.json");
+    private static readonly string[] QuorumNames=["quorum.json","ca.pem","client.pem","client.key"];
+    private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
+    {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
+    private static void RequireController()
+    {
+        if(OperatingSystem.IsWindows())
+        {
+            using var id=WindowsIdentity.GetCurrent();
+            if(!new WindowsPrincipal(id).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new InvalidDataException("Elevated permanent controller account required.");
+        }
+        else if(!OperatingSystem.IsLinux()||AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!="0")
+            throw new InvalidDataException("Root controller required.");
+        AdcHostApproval.PrivateDirectory(Controller);
+    }
+    private static void CreatePrivate(string path)
+    {
+        if(Path.Exists(path)||new DirectoryInfo(path).LinkTarget is not null)
+            throw new InvalidDataException("Existing controller directory refused.");
+        if(OperatingSystem.IsWindows())WindowsStateProtection.CreateNewOfflinePrivateDirectory(path);
+        else Directory.CreateDirectory(path,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+        AdcHostApproval.PrivateDirectory(path);
+    }
+    private static byte[] Read(string directory,string name,int max)
+    {
+        AdcHostApproval.PrivateDirectory(directory);
+        return PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(directory,name),
+            "ADC controller authority input",max,requireSingleLink:true);
+    }
+    private static void Write(string directory,string name,byte[] bytes)
+    {
+        AdcHostApproval.PrivateDirectory(directory);
+        var opt=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+        if(!OperatingSystem.IsWindows())opt.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+        using var stream=new FileStream(Path.Combine(directory,name),opt);
+        stream.Write(bytes);stream.Flush(true);
+    }
+    private static void RequireDigest(byte[] value,string pin)
+    {
+        if(!FleetRolloutJournal.IsDigest(pin)||
+            !CryptographicOperations.FixedTimeEquals(SHA256.HashData(value),Convert.FromHexString(pin)))
+            throw new InvalidDataException("Independent authority input digest mismatch.");
+    }
+    private static CommercialLicenseRuntime OpenLicense()
+    {
+        AdcHostApproval.PrivateDirectory(LicenseDir);
+        return new CommercialLicenseRuntime(LicenseDir);
+    }
+    private static string Scope(CommercialLicenseRuntime license)
+    {
+        license.Refresh();
+        if(!license.Allows("l7")||!license.Allows("l4")||!license.Allows("ha")||!license.Allows("fleet"))
+            throw new InvalidOperationException("Active site-bound controller ADC entitlement required.");
+        return license.FleetScope();
+    }
+    private static void RequireControllerAllocation(VerifiedLicense candidate)
+    {
+        if(candidate.Validity!=LicenseValidity.Active||candidate.SiteId is null||
+            !candidate.Allows("l7")||!candidate.Allows("l4")||
+            !candidate.Allows("ha")||!candidate.Allows("fleet"))
+            throw new InvalidOperationException("Active site-bound controller ADC entitlement required.");
+        _=FleetQuorum.DeploymentScope(candidate.LicenseId,candidate.CustomerId,candidate.DeploymentId);
+    }
+    private static FleetQuorum OpenQuorum(string scope,bool writable)
+    {
+        // Validate every file before the existing TLS/peer parser opens it.
+        // Directory is controller-only; neither engine can change its files.
+        foreach(var name in QuorumNames)
+        {
+            var bytes=Read(QuorumDir,name,name=="quorum.json"?16384:65536);
+            try{if(name=="quorum.json")ValidateSettings(bytes,scope);}
+            finally{CryptographicOperations.ZeroMemory(bytes);}
+        }
+        return FleetQuorum.Open(QuorumConfig,writable)??throw new InvalidDataException("Missing commissioned quorum.");
+    }
+    private static void ValidateSettings(byte[] bytes,string scope)
+    {
+        if(!StrictJsonPropertyNames.HasNoDuplicates(bytes))
+            throw new InvalidDataException("Ambiguous quorum settings.");
+        var settings=JsonSerializer.Deserialize<FleetQuorum.Settings>(bytes,Json)
+            ??throw new InvalidDataException("Missing quorum settings.");
+        var compare=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+        if(settings.Scope!=scope||
+            !string.Equals(settings.CaFile,Path.Combine(QuorumDir,"ca.pem"),compare)||
+            !string.Equals(settings.CertFile,Path.Combine(QuorumDir,"client.pem"),compare)||
+            !string.Equals(settings.KeyFile,Path.Combine(QuorumDir,"client.key"),compare))
+            throw new InvalidDataException("Quorum must bind to the licensed scope and fixed controller paths.");
+    }
+    private static void ImportQuorum(string pin)
+    {
+        using var license=OpenLicense();
+        var scope=Scope(license);
+        var manifest=Read(Staging,"quorum-import.json",16384);
+        RequireDigest(manifest,pin);
+        if(!StrictJsonPropertyNames.HasNoDuplicates(manifest))throw new InvalidDataException("Ambiguous quorum manifest.");
+        var hashes=JsonSerializer.Deserialize<Dictionary<string,string>>(manifest)
+            ??throw new InvalidDataException("Missing quorum import manifest.");
+        if(!hashes.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(QuorumNames))
+            throw new InvalidDataException("Exact quorum inventory required.");
+        var staged=new Dictionary<string,byte[]>(StringComparer.Ordinal);
+        bool created=false;
+        try
+        {
+            foreach(var name in QuorumNames)
+            {
+                var bytes=Read(Staging,name,name=="quorum.json"?16384:65536);
+                staged.Add(name,bytes);RequireDigest(bytes,hashes[name]);
+            }
+            ValidateSettings(staged["quorum.json"],scope);
+            CreatePrivate(QuorumDir);created=true;
+            foreach(var (name,bytes) in staged)Write(QuorumDir,name,bytes);
+            // Validate actual PEM pairing, three distinct endpoint pins and
+            // cluster/member IDs using the shipping parser, no fence mutation.
+            using var quorum=OpenQuorum(scope,false);
+            Console.WriteLine("ADC_CONTROLLER_QUORUM_IMPORTED");
+        }
+        catch
+        {
+            if(created)
+            {
+                foreach(var name in QuorumNames)File.Delete(Path.Combine(QuorumDir,name));
+                Directory.Delete(QuorumDir);
+            }
+            throw;
+        }
+        finally{foreach(var bytes in staged.Values)CryptographicOperations.ZeroMemory(bytes);}
+    }
+    internal static int Run(string[] args)
+    {
+        RequireController();
+        switch(args)
+        {
+            case ["--adc-controller","prepare"]:
+                CreatePrivate(Staging);
+                Console.WriteLine("ADC_CONTROLLER_AUTHORITY_STAGING_READY");
+                break;
+            case ["--adc-controller","license-init"]:
+                CreatePrivate(LicenseDir);
+                using(var license=OpenLicense())license.Initialize();
+                Console.WriteLine("ADC_CONTROLLER_LICENSE_IDENTITY_READY");
+                break;
+            case ["--adc-controller","license-request"]:
+                using(var license=OpenLicense())Write(Staging,"controller.gcr",license.Request());
+                Console.WriteLine("ADC_CONTROLLER_LICENSE_REQUEST_READY");
+                break;
+            case ["--adc-controller","license-import",var pin]:
+                var bytes=Read(Staging,"controller.lic",OfflineLicenseVerifier.MaxLicenseBytes);
+                try
+                {
+                    RequireDigest(bytes,pin);
+                    using var license=OpenLicense();
+                    // Validate all controller requirements before OfflineLicenseStore
+                    // commits the candidate state. A rejected allocation must leave
+                    // an existing valid controller license byte-for-byte intact.
+                    license.Import(bytes,false,RequireControllerAllocation);
+                    _=Scope(license);
+                }
+                finally{CryptographicOperations.ZeroMemory(bytes);}
+                Console.WriteLine("ADC_CONTROLLER_LICENSE_ACTIVE");
+                break;
+            case ["--adc-controller","quorum-import",var pin]:
+                ImportQuorum(pin);
+                break;
+            case ["--adc-controller","verify"]:
+                using(var license=OpenLicense())
+                using(var quorum=OpenQuorum(Scope(license),false))
+                {
+                    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    quorum.VerifyAvailability(timeout.Token).GetAwaiter().GetResult();
+                }
+                Console.WriteLine("ADC_CONTROLLER_AUTHORITY_VERIFIED");
+                break;
+            case ["--adc-controller","deploy" or "recover" or "verify-identities",var policy,var digest]:
+                using(var license=OpenLicense())
+                using(var quorum=OpenQuorum(Scope(license),true))
+                    return AdcShippingOperator.Run(["--adc-deploy",args[1],policy,digest],quorum,requireProvisioned:true);
+            default:throw new InvalidDataException("Unsupported ADC controller commissioning command.");
+        }
+        return 0;
+    }
+}
+#endif
