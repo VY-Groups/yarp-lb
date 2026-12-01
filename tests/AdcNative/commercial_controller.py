@@ -34,6 +34,18 @@ run(["dotnet",issuer,"--ci-adc-fleet-license",build/"keys",staging/"controller.g
 envelope.chmod(0o600)
 command("license-import","0"*64,ok=False)
 command("license-import",digest(envelope),marker="ADC_CONTROLLER_LICENSE_ACTIVE")
+state_file=ctl/"commercial-license/license.state"
+previous_state=state_file.read_bytes()
+accepted_license=envelope.read_bytes()
+underfeatured=staging/"underfeatured-controller.lic"
+run(["dotnet",issuer,"--ci-adc-controller-underfeatured-license",build/"keys",
+     staging/"controller.gcr",underfeatured,"dc"])
+underfeatured.chmod(0o600)
+envelope.write_bytes(underfeatured.read_bytes())
+command("license-import",digest(envelope),ok=False)
+if state_file.read_bytes()!=previous_state:
+    raise RuntimeError("Rejected under-featured controller allocation changed committed state")
+envelope.write_bytes(accepted_license)
 cfg=json.loads(pathlib.Path(os.environ["GC_ADC_QUORUM_CONFIG"]).read_text())
 for field,name in (("caFile","ca.pem"),("certFile","client.pem"),("keyFile","client.key")):
     shutil.copyfile(cfg[field],staging/name)
