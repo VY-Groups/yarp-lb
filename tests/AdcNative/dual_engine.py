@@ -178,7 +178,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 shutil.copytree(gateway,app_root/"gateway")
                 shutil.copytree(l4,app_root/"l4")
                 gateway=app_root/"gateway";l4=app_root/"l4"
-                run(["powershell.exe","-NoProfile","-NonInteractive","-File",repo/"ops/adc/Provision-Identities.ps1"])
+                # The workflow parent is PowerShell 7, whose PSModulePath
+                # can prevent Windows PowerShell 5.1 loading its own modules.
+                legacy_env=dict(os.environ)
+                legacy_env.pop("PSModulePath",None)
+                run([pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe",
+                     "-NoProfile","-NonInteractive","-File",repo/"ops/adc/Provision-Identities.ps1"],env=legacy_env)
                 created.extend(names)
             else:
                 run(["bash",repo/"ops/adc/provision-identities.sh"])
