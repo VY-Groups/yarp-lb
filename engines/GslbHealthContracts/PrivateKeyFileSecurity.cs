@@ -380,6 +380,51 @@ public static class PrivateKeyFileSecurity
         finally{file?.Dispose();directory?.Dispose();}
     }
 
+    /// <summary>
+    /// Opens a fixed managed-engine configuration as its non-root service
+    /// identity and binds access to the exact commissioned group on the opened
+    /// inode. Shared-group membership alone is never sufficient for role files.
+    /// </summary>
+    public static FileStream OpenLinuxManagedConfiguration(string path,uint group)
+    {
+        if(!OperatingSystem.IsLinux()||GetEffectiveUid()==0||group==0||!Path.IsPathFullyQualified(path))
+            throw new InvalidDataException("Dedicated non-root ADC service and approved group required.");
+        const string purpose="ADC managed configuration";
+        var components=Path.GetFullPath(path).Split('/',StringSplitOptions.RemoveEmptyEntries);
+        if(components.Length<2)throw new InvalidDataException("Managed configuration parent required.");
+        SafeFileHandle directory=OpenLinux("/",LinuxReadOnly|LinuxDirectory|LinuxCloseOnExec,purpose,"parent");
+        SafeFileHandle? file=null;
+        try
+        {
+            for(int i=0;i<components.Length-1;i++)
+            {
+                var next=OpenLinuxAt(directory,components[i],LinuxReadOnly|LinuxDirectory|LinuxNoFollow|LinuxCloseOnExec,purpose,"directory");
+                directory.Dispose();directory=next;
+                var d=ValidateLinuxOpenedObject(directory,purpose,isDirectory:true);
+                if(d.OwnerUid!=0||(d.Mode&0x12)!=0)
+                    throw new InvalidDataException("Untrusted ADC managed configuration ancestor.");
+                RequireNoLinuxExtendedAcl(directory,"system.posix_acl_access");
+                if(i==components.Length-2)
+                {
+                    const uint mask=LinuxStatxMode|LinuxStatxUid|LinuxStatxGid;
+                    if(StatxUnix(directory.DangerousGetHandle().ToInt32(),"",LinuxAtEmptyPath,mask,out d)!=0||
+                        (d.Mask&mask)!=mask||d.OwnerUid!=0||d.GroupGid!=group||(d.Mode&0xFFF)!=0x1E8)
+                        throw new InvalidDataException("ADC managed configuration parent must be root:approved-group mode 0750.");
+                    RequireNoLinuxExtendedAcl(directory,"system.posix_acl_default");
+                }
+            }
+            file=OpenLinuxAt(directory,components[^1],LinuxReadOnly|LinuxNonBlock|LinuxNoFollow|LinuxCloseOnExec,purpose,"file");
+            var m=ValidateLinuxOpenedObject(file,purpose,isDirectory:false,allowGroupOrOtherRead:true,requireSingleLink:true);
+            const uint required=LinuxStatxMode|LinuxStatxUid|LinuxStatxGid|LinuxStatxNlink;
+            if(StatxUnix(file.DangerousGetHandle().ToInt32(),"",LinuxAtEmptyPath,required,out m)!=0||
+                (m.Mask&required)!=required||m.OwnerUid!=0||m.GroupGid!=group||(m.Mode&0xFFF)!=0x1A0||m.LinkCount!=1)
+                throw new InvalidDataException("ADC managed configuration must be root:approved-group mode 0640.");
+            RequireNoLinuxExtendedAcl(file,"system.posix_acl_access");
+            var stream=new FileStream(file,FileAccess.Read);file=null;return stream;
+        }
+        finally{file?.Dispose();directory.Dispose();}
+    }
+
     public static void ValidateLinuxControllerConfigurationDirectory(string path,uint group)
     {
         if(!OperatingSystem.IsLinux()||GetEffectiveUid()!=0||group==0||!Path.IsPathFullyQualified(path))

@@ -148,13 +148,23 @@ if(adcManaged)
     foreach(var (key,value) in required)
         if(Environment.GetEnvironmentVariable(key)!=value)
             throw new InvalidOperationException("Managed ADC Gateway fixed environment mismatch.");
-    foreach(var key in new[]{"YARP_RUNTIME_CONFIG_PATH","YARP_LISTENERS_CONFIG_FILE","GATEWAYCORE_ADC_LISTENER_PLAN_FILE"})
+    uint AdcGroupId(string name)
     {
-        using var stream=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.OpenPrivateFileRead(required[key],
-            "ADC managed configuration",allowGroupOrOtherRead:true,requireSingleLink:true);
-        if(File.GetUnixFileMode(required[key])!=(UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead))
-            throw new InvalidOperationException("Managed ADC configuration mode mismatch.");
+        var row=AdcNativeServiceControl.Run("/usr/bin/getent",["group",name],TimeSpan.FromSeconds(5)).Trim().Split(':');
+        if(row.Length!=4||string.IsNullOrEmpty(row[2]))
+            throw new InvalidOperationException("Managed ADC approved group is unavailable.");
+        return uint.Parse(row[2],System.Globalization.CultureInfo.InvariantCulture);
     }
+    var gatewayConfigGroup=AdcGroupId("gateway-gateway");
+    var sharedConfigGroup=AdcGroupId("gateway-adc-read");
+    var configGroups=new Dictionary<string,uint>(StringComparer.Ordinal)
+    {
+        ["YARP_RUNTIME_CONFIG_PATH"]=gatewayConfigGroup,
+        ["YARP_LISTENERS_CONFIG_FILE"]=gatewayConfigGroup,
+        ["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=sharedConfigGroup
+    };
+    foreach(var (key,group) in configGroups)
+        using(GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.OpenLinuxManagedConfiguration(required[key],group)) { }
 }
 var privateDir = ec2Lab ? Ec2WorkflowLab.PrivateDirectory()
     : OperatingSystem.IsLinux() ? LinuxKeyProtection.InitializeStateDirectory()

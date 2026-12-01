@@ -4,6 +4,7 @@ real authenticated Gateway management readiness and exact HTTP/3/TCP/UDP.
 Not a commercial license, distributed authority or separate-principal test.
 """
 import hashlib
+import grp
 import http.server
 import http.cookiejar
 import json
@@ -268,6 +269,24 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run(["systemctl","daemon-reload"])
         install(names[0],gateway,"GatewayCoreYarp",gw_env)
         install(names[1],l4,"L4Proxy",l4_env,[active["l4.json"]])
+        if separate:
+            # Both engine identities belong to the shared read group. That
+            # membership must not let Gateway consume an L4/shared-group
+            # reassignment of its role-specific configuration.
+            config_path=active["appsettings.json"]
+            original=os.stat(config_path)
+            try:
+                os.chown(config_path,0,grp.getgrnam("gateway-adc-read").gr_gid)
+                probe_env=dict(os.environ);probe_env.update(gw_env)
+                try:
+                    probe=run(["runuser","-u","gateway-gateway","--",dotnet,gateway/"GatewayCoreYarp.dll"],
+                              False,timeout=15,env=probe_env)
+                except subprocess.TimeoutExpired as ex:
+                    raise RuntimeError("Managed Gateway accepted a shared-group configuration and stayed running") from ex
+                if probe.returncode==0 or "root:approved-group mode 0640" not in (probe.stdout+probe.stderr):
+                    raise RuntimeError("Managed Gateway did not reject a shared-group role configuration")
+            finally:
+                os.chown(config_path,original.st_uid,original.st_gid)
         for name in reversed(names):
             r=native("start",name)
             if r.returncode:
