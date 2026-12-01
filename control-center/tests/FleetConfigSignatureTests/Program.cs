@@ -53,6 +53,7 @@ if(args.Length==1&&args[0]=="--disposable-provisioned-active-storage")
 AdcHostPathLayoutTests.Run();
 AdcNativeServiceControlTests.PrincipalContract();
 AdcFenceLifecycleTests.Run();
+AdcInitialActivationTests.Run();
 using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 var privatePem = key.ExportPkcs8PrivateKeyPem();
 var publicPem = key.ExportSubjectPublicKeyInfoPem();
