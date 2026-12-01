@@ -7,6 +7,11 @@ using System.Text.Json;
 
 #if GATEWAYCORE_COMMERCIAL
 if(EngineLicenseGate.VerifyReleaseOrExit(args,out var releaseExit))return releaseExit;
+if(AdcRoleLicense.HasWindowsJob("l4"))
+{
+    try{return await AdcRoleLicense.RunWindowsJob("l4");}
+    catch(Exception ex){Console.Error.WriteLine("ADC SCM role job refused: "+ex.GetType().Name);return 78;}
+}
 if(args.Length>0&&args[0]=="--adc-role-license")
 {
     try{return AdcRoleLicense.Run(args,"l4");}

@@ -154,7 +154,10 @@ try {
         "YARP_CONTROL_PLANE_DIR=$(Join-Path $root 'gateway\state\ControlPlane')",
         "YARP_RUNTIME_CONFIG_PATH=$(Join-Path $root 'gateway\config\appsettings.json')",
         "YARP_LISTENERS_CONFIG_FILE=$(Join-Path $root 'gateway\config\listeners.json')")
-    foreach ($row in @(@{Name=$names[0];Values=$gatewayEnvironment},@{Name=$names[1];Values=$common})) {
+    $l4Environment=$common+@(
+        'GATEWAYCORE_ADC_MANAGED_RUNTIME=1',
+        "GATEWAYCORE_ENGINE_LICENSE_DIR=$(Join-Path $root 'l4\state\commercial-license')")
+    foreach ($row in @(@{Name=$names[0];Values=$gatewayEnvironment},@{Name=$names[1];Values=$l4Environment})) {
         $key="HKLM:\SYSTEM\CurrentControlSet\Services\$($row.Name)"
         New-ItemProperty -LiteralPath $key -Name Environment -PropertyType MultiString -Value ([string[]]$row.Values) -Force | Out-Null
         $actual=@((Get-ItemProperty -LiteralPath $key -Name Environment).Environment)
