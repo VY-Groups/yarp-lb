@@ -1,7 +1,7 @@
 """Hosted, disposable native Gateway + L4 transaction acceptance.
-Both real engines, local fixture authority, real signed four-file coordinator,
-real authenticated Gateway management readiness and exact HTTP/3/TCP/UDP.
-Not a commercial license, distributed authority or separate-principal test.
+Both real engines, signed four-file coordinator, authenticated management,
+and exact HTTP/3/TCP/UDP. Commercial Linux acceptance also runs with distinct
+provisioned service identities and a controller-only Raft credential.
 """
 import hashlib
 import http.server
@@ -33,7 +33,6 @@ if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
 controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
-if separate and commercial:raise RuntimeError("Separate ordinary fixture only")
 if commercial and windows:raise RuntimeError("licensed quorum fixture is Linux-only")
 gateway=pathlib.Path(commercial)/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
 l4=pathlib.Path(commercial)/"l4" if commercial else repo/"artifacts/adc-native/l4"
@@ -188,7 +187,11 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                      "-NoProfile","-NonInteractive","-File",repo/"ops/adc/Provision-Identities.ps1"],env=legacy_env)
                 created.extend(names)
             else:
-                run(["bash",repo/"ops/adc/provision-identities.sh"])
+                # The licensed quorum harness commissions the controller and
+                # both role identities before dispatching this native fixture.
+                # Ordinary independent-identity acceptance commissions here.
+                if not commercial:
+                    run(["bash",repo/"ops/adc/provision-identities.sh"])
             role=commissioned/("gateway" if windows else "gateway-gateway")
             engine_state=role/"state"/"ControlPlane" if windows else role/"state"
             engine_secrets=role/"secrets"
@@ -240,7 +243,6 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 shutil.copyfile(q[field],dest);dest.chmod(0o600);q[field]=str(dest)
             quorum=sec/"quorum.json";write(quorum,q)
             os.environ["GC_ADC_QUORUM_CONFIG"]=str(quorum)
-            gw_env["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=str(quorum)
             commercial_root=pathlib.Path(commercial)
             agent=commercial_root/"agent/GatewayCoreGatewayAgent.dll"
             fixture=commercial_root/"fixture/OfflineLicensing.dll"
@@ -254,9 +256,17 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run([dotnet,binary,"--license-request",request],env=env)
                 run([dotnet,fixture,kind,keys,request,envelope,feature])
                 run([dotnet,binary,"--license-import",envelope],env=env)
-            license_engine(agent,state/"commercial-license","gateway","--ci-adc-fleet-license","dc")
-            l4_store=state/"l4-license"
-            license_engine(l4/"L4Proxy.dll",l4_store,"l4","--ci-engine-license","l4")
+            if separate:
+                # commercial_controller.py has already issued and verified
+                # each license under its permanent, distinct service identity.
+                l4_store=commissioned/"gateway-l4/state/commercial-license"
+                for account,store in (("gateway-gateway",engine_state/"commercial-license"),
+                                      ("gateway-l4",l4_store)):
+                    run(["runuser","-u",account,"--","test","-r",store/"license.state"])
+            else:
+                license_engine(agent,state/"commercial-license","gateway","--ci-adc-fleet-license","dc")
+                l4_store=state/"l4-license"
+                license_engine(l4/"L4Proxy.dll",l4_store,"l4","--ci-engine-license","l4")
             l4_env["GATEWAYCORE_ENGINE_LICENSE_DIR"]=str(l4_store)
         def install(name,app,exe,env,args=()):
             if windows:
@@ -303,8 +313,6 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     ])
                     if separate:
                         public_environment.append(("GATEWAYCORE_ADC_MANAGED_RUNTIME","1"))
-                    if commercial:
-                        public_environment.append(("GATEWAYCORE_FLEET_QUORUM_CONFIG",quorum))
                 elif name==names[1]:
                     if commercial:
                         public_environment.append(("GATEWAYCORE_ENGINE_LICENSE_DIR",l4_store))
