@@ -203,7 +203,8 @@ internal static class AdcShippingOperator
                 var initial=new AdcInitialActivation(cfg.LockDirectory,args[3],quorum.Scope,approval,new AdcRaftFence(quorum),
                     require=>new AdcNativeHostLifecycle(new AdcActivationHostPolicy(approval,require,beforeProbes,management,
                         GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4),cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
-                    Active,()=>AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)));
+                    Active,()=>AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
+                    ()=>AdcNativeServiceControl.InspectStoppedBaseline(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)));
                 if(boot)
                 {
                     void Majority()

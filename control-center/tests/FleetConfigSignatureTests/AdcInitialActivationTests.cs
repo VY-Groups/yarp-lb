@@ -39,8 +39,8 @@ internal static class AdcInitialActivationTests
         public void RequireAuthority()=>Require();
         public string ReadApprovedRevision()=>new string('A',64);
         public void ValidateShippingConfigurations(AdcDeploymentBundle b)=>Require();
-        public bool GatewayStopped()=>!Gateway;
-        public bool L4Stopped()=>!L4;
+        public bool GatewayStopped(){Require();return !Gateway;}
+        public bool L4Stopped(){Require();return !L4;}
         public void StartL4(){Require();Calls.Add("start-l4");L4=true;}
         public void StartGateway()
         {
@@ -76,8 +76,8 @@ internal static class AdcInitialActivationTests
         public void RequireAuthority()=>require();
         public string ReadApprovedRevision()=>new string('A',64);
         public void ValidateShippingConfigurations(AdcDeploymentBundle b)=>require();
-        public bool GatewayStopped()=>!File.Exists(Marker("gateway"));
-        public bool L4Stopped()=>!File.Exists(Marker("l4"));
+        public bool GatewayStopped(){require();return !File.Exists(Marker("gateway"));}
+        public bool L4Stopped(){require();return !File.Exists(Marker("l4"));}
         public void StartL4()
         {
             Start("l4");
@@ -136,7 +136,7 @@ internal static class AdcInitialActivationTests
             ()=>{
                 if(!File.Exists(Path.Combine(directory,"gateway.running"))||!File.Exists(Path.Combine(directory,"l4.running")))
                     throw new InvalidOperationException("Fixture host not running.");
-            });
+            },()=>!File.Exists(Path.Combine(directory,"gateway.running"))&&!File.Exists(Path.Combine(directory,"l4.running")));
         return activation.Run(operation=="recover");
     }
     internal static void Run()
@@ -169,9 +169,13 @@ internal static class AdcInitialActivationTests
                 var a=new AdcHostApproval(path,pin);
                 var f=new Fence{LoseAcquire=scenario=="lost-acquire",LoseRelease=scenario=="lost-release"};
                 var h=new Host{Fence=f,FailStart=scenario=="startup",FailProbe=scenario=="readiness",LoseDuringStart=scenario=="partition"};
-                AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>before,()=>{});
+                AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>before,()=>{},()=>!h.Gateway&&!h.L4);
                 Reject(()=>Open().Run(true));
                 Must(f.Acquires==0,"activation recovery cannot acquire an absent transaction");
+                h.Gateway=true;
+                Reject(()=>Open().Run(false));
+                Must(f.Acquires==0&&h.Calls.Count==0&&h.Gateway,"running baseline refused without fence or service mutation");
+                h.Gateway=false;
                 if(scenario is "success" or "startup" or "readiness")
                 {
                     var success=scenario=="success";

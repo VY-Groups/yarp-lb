@@ -286,6 +286,16 @@ internal sealed class AdcNativeServiceControl
             throw new InvalidOperationException("Native service process identity unavailable.");
         return new(pid,process.StartTime.ToUniversalTime().Ticks,Path.GetFullPath(path));
     }
+    // Read-only stopped-baseline inspection before distributed acquisition.
+    // No service mutation or unfenced lifecycle adapter is returned.
+    internal static bool InspectStoppedBaseline(Pin gatewayPin,Pin l4Pin,TimeSpan timeout)
+    {
+        var gateway=new AdcNativeServiceControl(Engine.Gateway,gatewayPin,()=>{},timeout);
+        var l4=new AdcNativeServiceControl(Engine.L4,l4Pin,()=>{},timeout);
+        var g=gateway.Read();var l=l4.Read();
+        RequireIndependentPrincipals(g.Principal,l.Principal,CurrentPrincipal(timeout),Windows);
+        return Stopped(g)&&Stopped(l);
+    }
     internal bool IsStopped()=>Stopped(Read());
     internal ProcessIdentity RunningIdentity()
     {

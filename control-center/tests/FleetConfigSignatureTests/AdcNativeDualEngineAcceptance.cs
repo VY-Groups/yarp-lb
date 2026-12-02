@@ -258,6 +258,7 @@ internal static class AdcNativeDualEngineAcceptance
                 var expectedStatus=refused?78:0;
                 Must(status==expectedStatus,"signed initial activation returned expected outcome");
                 var receiptFile=Path.Combine(journalDir,"adc-initial-activation-"+tx+".json");
+                Must(File.Exists(receiptFile),"activation reached durable transaction, not merely preflight refusal");
                 var terminalBytes=File.ReadAllBytes(receiptFile);
                 using var proof=JsonDocument.Parse(terminalBytes);
                 var row=proof.RootElement;
