@@ -254,7 +254,9 @@ internal static class AdcNativeDualEngineAcceptance
             if(activation)
             {
                 var refused=operation=="activation-rollback";
-                var status=Operator("activate");
+                // Exercise the shipping combined commissioning command, not
+                // separate test-only activation and startup-mode transitions.
+                var status=Operator("complete-initial-install");
                 var expectedStatus=refused?78:0;
                 Must(status==expectedStatus,"signed initial activation returned expected outcome");
                 var receiptFile=Path.Combine(journalDir,"adc-initial-activation-"+tx+".json");
@@ -279,6 +281,39 @@ internal static class AdcNativeDualEngineAcceptance
                     Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"recovery leaves native services stopped");
                 else
                     Must(Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,"recovery leaves running processes unchanged");
+                var bootReceipt=Path.Combine(journalDir,"adc-boot-"+tx+".json");
+                bool BootEnabled(Engine e,AdcNativeServiceControl.Pin pin)=>
+                    AdcNativeServiceControl.BootState(e,pin,timeout).Enabled;
+                if(refused)
+                {
+                    Must(!File.Exists(bootReceipt)&&!BootEnabled(Engine.Gateway,gatewayPin)&&!BootEnabled(Engine.L4,l4Pin),
+                        "refused initial installation never enables automatic startup");
+                }
+                else
+                {
+                    // Both startup settings and the durable receipt must be
+                    // published by the production complete-install command.
+                    Must(File.Exists(bootReceipt),"complete initial installation produced durable boot receipt");
+                    var bootBytes=File.ReadAllBytes(bootReceipt);
+                    using var bootProof=JsonDocument.Parse(bootBytes);
+                    Must(bootProof.RootElement.GetProperty("transaction").GetString()==tx&&
+                         bootProof.RootElement.GetProperty("state").GetString()=="enabled"&&
+                         BootEnabled(Engine.Gateway,gatewayPin)&&BootEnabled(Engine.L4,l4Pin),
+                         "licensed initial installation enabled both native services at boot");
+                    Must(Operator("recover-boot")==0&&File.ReadAllBytes(bootReceipt).SequenceEqual(bootBytes)&&
+                         Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,
+                         "shipping boot receipt recovery is idempotent without process mutation");
+                    Must(Read(config).Identity==before.Identity&&BootEnabled(Engine.Gateway,gatewayPin)&&BootEnabled(Engine.L4,l4Pin),
+                        "automatic startup preserves licensed active configuration");
+                    Console.WriteLine("ADC_LICENSED_COMPLETE_INITIAL_INSTALL_PASS");
+                    // Reset only the disposable fixture's startup policy
+                    // for the later independent boot-interruption scenario.
+                    // Do not edit or recycle either production receipt.
+                    AdcNativeServiceControl.SetBoot(Engine.Gateway,gatewayPin,false,timeout);
+                    AdcNativeServiceControl.SetBoot(Engine.L4,l4Pin,false,timeout);
+                    Must(!BootEnabled(Engine.Gateway,gatewayPin)&&!BootEnabled(Engine.L4,l4Pin),
+                        "disposable test teardown restored manual startup");
+                }
                 Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
                 return;
             }
