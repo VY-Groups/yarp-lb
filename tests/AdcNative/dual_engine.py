@@ -315,7 +315,10 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     raise RuntimeError("Unexpected service environment; refusing unit publication")
                 unit+="".join("Environment="+quote(key+"="+str(value))+"\n"
                               for key,value in public_environment)
-                path=pathlib.Path("/run/systemd/system")/name
+                # Boot-policy acceptance requires persistent, installable units.
+                # Only the independently commissioned disposable fixture uses them.
+                if separate:unit+="[Install]\nWantedBy=multi-user.target\n"
+                path=pathlib.Path("/etc/systemd/system" if separate else "/run/systemd/system")/name
                 with path.open("x") as stream:stream.write(unit)
                 path.chmod(0o644);created.append(name)
                 run(["systemd-analyze","verify",str(path)])
@@ -466,6 +469,19 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         wait(readiness,"authenticated readiness after commit")
         print("PASS: actual SCM/systemd dual-engine signed transaction, automatic rollback and positive HTTP/3",flush=True)
         if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
+        if separate:
+            boot_state=state/"journal"/"boot-interrupted"
+            r=run([dotnet,controller,"--disposable-native-boot-recovery","interrupt",boot_state],False,timeout=180)
+            if r.returncode!=79:raise RuntimeError("Boot interruption fixture did not exit at the durable checkpoint")
+            r=run([dotnet,controller,"--disposable-native-boot-recovery","recover",boot_state],timeout=180)
+            if "ADC_NATIVE_BOOT_INTERRUPTION_RECOVERY_PASS" not in r.stdout:
+                raise RuntimeError("Interrupted native boot policy recovery was not proven")
+            wait(readiness,"authenticated readiness after boot-policy recovery")
+            r=run([dotnet,controller,"--disposable-native-boot-recovery","enable",state/"journal"/"boot-enabled"],timeout=180)
+            if "ADC_NATIVE_BOOT_TRANSACTION_PASS" not in r.stdout:
+                raise RuntimeError("Native boot transaction not proven")
+            wait(readiness,"authenticated readiness after automatic startup transaction")
+            print("ADC_NATIVE_BOOT_INTERRUPTION_AND_TRANSACTION_PASS",flush=True)
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
         for name in created:
@@ -475,7 +491,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             if windows:run(["sc.exe","delete",name])
             else:
                 run(["journalctl","--no-pager","-u",name,"-n","40"],False)
-                (pathlib.Path("/run/systemd/system")/name).unlink()
+                if separate:run(["systemctl","disable",name])
+                (pathlib.Path("/etc/systemd/system" if separate else "/run/systemd/system")/name).unlink()
         if created and not windows:run(["systemctl","daemon-reload"])
         if initialized and windows:shutil.rmtree(state.parent)
         # Provisioning is confined to a fresh hosted VM; never remove the
