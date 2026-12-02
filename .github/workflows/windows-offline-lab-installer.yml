@@ -41,7 +41,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: windows-offline-installer-${{ github.event.pull_request.number || github.ref }}
+  group: windows-offline-installer-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   setup:
@@ -65,7 +65,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-gc-nuget-v1-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', 'NuGet.config', 'nuget.config') }}
+          key: ${{ runner.os }}-gc-nuget-v1-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', 'global.json', 'NuGet.config', 'nuget.config') }}
           restore-keys: |
             ${{ runner.os }}-gc-nuget-v1-
       - uses: actions/setup-dotnet@v4

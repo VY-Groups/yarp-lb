@@ -12,7 +12,7 @@ internal sealed class AdcProvisionedActiveStorage
     private readonly StringComparer comparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
 
     internal AdcProvisionedActiveStorage(string manifest,string gateway,string l4,string listeners,
-        string gatewayPrincipal,string l4Principal)
+        string gatewayPrincipal,string l4Principal,bool gatewayOnly=false)
     {
         string root=OperatingSystem.IsWindows()?Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"GatewayCoreADC"):
@@ -28,9 +28,9 @@ internal sealed class AdcProvisionedActiveStorage
         {
             [actual[0]]=[gatewayPrincipal,l4Principal],
             [actual[1]]=[gatewayPrincipal],
-            [actual[2]]=[l4Principal],
             [actual[3]]=[gatewayPrincipal]
         };
+        if(!gatewayOnly)readers[actual[2]]=[l4Principal];
         if(windows)
         {
             string Sid(string name)=>new NTAccount("NT SERVICE",name).Translate(typeof(SecurityIdentifier)).Value;
@@ -58,7 +58,9 @@ internal sealed class AdcProvisionedActiveStorage
             }
             groups[actual[0]]=sharedGid;groups[actual[1]]=g;groups[actual[2]]=k;groups[actual[3]]=g;
         }
-        foreach(var path in actual)using(Open(path)){}
+        foreach(var path in actual)
+            if(readers.ContainsKey(path))
+                using(Open(path)){}
     }
 
     private static readonly string[] Administrators=["S-1-5-18","S-1-5-32-544"];
