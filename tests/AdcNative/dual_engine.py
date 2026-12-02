@@ -367,11 +367,38 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     raise RuntimeError("Managed Gateway did not reject a shared-group role configuration")
             finally:
                 os.chown(config_path,original.st_uid,original.st_gid)
-        for name in reversed(names):
-            r=native("start",name)
-            if r.returncode:
-                if not windows:print(run(["systemctl","status","--no-pager",name],False).stdout,flush=True)
-                raise RuntimeError(r.stdout+r.stderr)
+        licensed_initial=bool(commercial and separate)
+        approved_input=None
+        if licensed_initial:
+            # Approve the exact public privacy revision from this source
+            # before services start. Confirm it against the live API later.
+            raw=(repo/"control-center/ManagementPrivacyPolicy.cs").read_text().split('private const string RawText = """\n',1)[1].split('\n        """;',1)[0]
+            if any(line and not line.startswith("        ") for line in raw.splitlines()):
+                raise RuntimeError("Unexpected policy literal indentation")
+            notice="\n".join(line[8:] if line else "" for line in raw.split("\n"))
+            approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
+                            "email":"native-ci@example.invalid","privacyVersion":hashlib.sha256(notice.encode()).hexdigest().upper()}
+            wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
+            files(candidate,tcp,vip,"signed-initial-activation")
+            rewrite(candidate)
+            def activate(op,seq,approved):
+                r=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine",op,str(state),str(seq)],
+                                 input=json.dumps(approved),capture_output=True,text=True,timeout=420)
+                if approved["password"] in r.stdout or approved["password"] in r.stderr:
+                    raise RuntimeError("Activation leaked approved input")
+                print(r.stdout,flush=True)
+                if r.returncode or "ADC_NATIVE_"+op.upper().replace("-","_")+"_PASS" not in r.stdout:
+                    raise RuntimeError("Signed activation acceptance failed: "+r.stderr[-4000:])
+            activate("activation-rollback",101,dict(approved_input,privacyVersion=wrong_version))
+            if not all(stopped(name) for name in names):
+                raise RuntimeError("Signed refusal did not restore stopped services")
+            activate("activation-commit",102,approved_input)
+        else:
+            for name in reversed(names):
+                r=native("start",name)
+                if r.returncode:
+                    if not windows:print(run(["systemctl","status","--no-pager",name],False).stdout,flush=True)
+                    raise RuntimeError(r.stdout+r.stderr)
         base=f"http://127.0.0.1:{http_port}"
         context=ssl.create_default_context(cafile=str(sec/"ca.crt"))
         context.load_cert_chain(str(sec/"client.crt"),str(sec/"client.key"))
@@ -406,10 +433,14 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         # Exercise the shipping initial-session class on the live pinned
         # management listener, not a simulated login or a pre-minted cookie.
         initial_session=admin_call("GET","/admin/api/session")
-        if initial_session["initialized"]:
-            raise RuntimeError("Expected fresh management state")
-        approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
-                        "email":"native-ci@example.invalid","privacyVersion":initial_session["privacyVersion"]}
+        if licensed_initial:
+            if not initial_session["initialized"] or initial_session["privacyVersion"]!=approved_input["privacyVersion"]:
+                raise RuntimeError("Signed stopped-baseline activation did not establish approved administrator")
+        else:
+            if initial_session["initialized"]:
+                raise RuntimeError("Expected fresh management state")
+            approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
+                            "email":"native-ci@example.invalid","privacyVersion":initial_session["privacyVersion"]}
         def initial_management(scenario,approved):
             result=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine","initial-management",
                                    str(state),str(scenario)],input=json.dumps(approved),capture_output=True,
@@ -424,7 +455,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
         initial_management(0,dict(approved_input,privacyVersion=wrong_version))
         initial_management(3,approved_input)
-        if admin_call("GET","/admin/api/session")["initialized"]:
+        if admin_call("GET","/admin/api/session")["initialized"]!=licensed_initial:
             raise RuntimeError("Unapproved management input mutated account state")
         initial_management(1,approved_input)
         if not admin_call("GET","/admin/api/session")["initialized"]:

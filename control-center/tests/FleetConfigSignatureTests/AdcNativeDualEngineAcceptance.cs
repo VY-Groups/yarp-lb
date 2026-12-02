@@ -72,7 +72,8 @@ internal static class AdcNativeDualEngineAcceptance
             }
             return;
         }
-        if(operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
+        var activation=operation is "activation-rollback" or "activation-commit";
+        if(!activation&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
         long sequence=long.Parse(argument,System.Globalization.CultureInfo.InvariantCulture);
         const string node="native-ci";
         var revision=new string('A',64);
@@ -132,12 +133,24 @@ internal static class AdcNativeDualEngineAcceptance
         }
         AdcNativeServiceControl.Pin Pin(Engine engine,AdcNativeServiceControl.ProcessIdentity identity)=>
             new(AdcNativeServiceControl.Inspect(engine,timeout).DefinitionSha256,identity.ExecutablePath);
-        var oldGateway=Identity(Engine.Gateway);var oldL4=Identity(Engine.L4);
-        var gatewayPin=Pin(Engine.Gateway,oldGateway);var l4Pin=Pin(Engine.L4,oldL4);
+        var commercial=Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT");
+        if(activation&&(!separate||commercial is null||!OperatingSystem.IsLinux()))
+            throw new InvalidOperationException("Signed commissioned Linux activation fixture required.");
+        AdcNativeServiceControl.Pin StoppedPin(Engine engine)
+        {
+            var observed=AdcNativeServiceControl.Inspect(engine,timeout);
+            if(observed.Pid!=0||observed.State is not ("inactive/dead" or "failed/failed"))
+                throw new InvalidOperationException("Expected exact stopped activation baseline.");
+            return new(observed.DefinitionSha256,observed.ConfiguredExecutablePath);
+        }
+        var oldGateway=activation?null:Identity(Engine.Gateway);
+        var oldL4=activation?null:Identity(Engine.L4);
+        var gatewayPin=activation?StoppedPin(Engine.Gateway):Pin(Engine.Gateway,oldGateway!);
+        var l4Pin=activation?StoppedPin(Engine.L4):Pin(Engine.L4,oldL4!);
         AdcProvisionedActiveStorage? provisioned=null;
         if(separate)
         {
-            AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
+            if(!activation)AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
             var ids=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,timeout);
             provisioned=new(activePaths[0],activePaths[1],activePaths[2],activePaths[3],ids.Gateway,ids.L4);
         }
@@ -167,7 +180,6 @@ internal static class AdcNativeDualEngineAcceptance
         var tx="rollout_"+Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
         var grant=AdcDeploymentAuthorization.Sign(signing.ExportPkcs8PrivateKeyPem(),tx,node,before,after,sequence,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300);
-        var commercial=Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT");
         if(commercial is not null)
         {
             if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG") is null)
@@ -194,7 +206,18 @@ internal static class AdcNativeDualEngineAcceptance
                 Probe("gateway-https","/api/identity",[],expected,Hash(traffic)),
                 Probe("vip-http","/api/identity",[],expected),Probe("tcp","",echo,echo),Probe("udp","",echo,echo)];
             var sessionPath=Path.Combine(secrets,"shipping-session.json");
-            if(!File.Exists(sessionPath))
+            object? initialPin=null;
+            if(activation)
+            {
+                // Pin independently supplied disposable input. Never mint a
+                // session or pass credential values through argv or logs.
+                var approved=JsonSerializer.Deserialize<AdcInitialManagementSession.ApprovedInput>(Console.In.ReadToEnd(),json)
+                    ??throw new InvalidDataException("Missing initial activation input.");
+                var inputPath=Path.Combine(secrets,"activation-input-"+sequence+".json");
+                Write(inputPath,approved);
+                initialPin=PinFile(inputPath);
+            }
+            if(!activation&&!File.Exists(sessionPath))
             {
                 using var session=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(secrets,"session.json")));
                 Write(sessionPath,new {sessionToken=session.RootElement.GetProperty("session").GetString(),
@@ -210,7 +233,8 @@ internal static class AdcNativeDualEngineAcceptance
                 gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
-                    serverSha256=Hash(admin),sessionFile=sessionPath},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false});
+                    serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
+                    purpose=activation?"initial-activation":null});
             int Operator(string command)
             {
                 var info=new ProcessStartInfo("dotnet"){UseShellExecute=false};
@@ -226,6 +250,36 @@ internal static class AdcNativeDualEngineAcceptance
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
                 if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
                 return child.ExitCode;
+            }
+            if(activation)
+            {
+                var refused=operation=="activation-rollback";
+                var status=Operator("activate");
+                var expectedStatus=refused?78:0;
+                Must(status==expectedStatus,"signed initial activation returned expected outcome");
+                var receiptFile=Path.Combine(journalDir,"adc-initial-activation-"+tx+".json");
+                var terminalBytes=File.ReadAllBytes(receiptFile);
+                using var proof=JsonDocument.Parse(terminalBytes);
+                var row=proof.RootElement;
+                Must(row.GetProperty("transaction").GetString()==tx&&row.GetProperty("epoch").GetInt64()>0&&
+                    row.GetProperty("released").GetBoolean()&&row.GetProperty("outcome").GetString()==(refused?"rolled-back":"activated"),
+                    "durable signed activation receipt and real fence release");
+                Must(Read(config).Identity==before.Identity,"initial activation preserves all active bytes");
+                if(refused)
+                {
+                    Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"both native services restored to stopped baseline");
+                }
+                else AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
+                var activatedGateway=refused?null:Identity(Engine.Gateway);
+                var activatedL4=refused?null:Identity(Engine.L4);
+                Must(Operator("recover-activation")==expectedStatus&&File.ReadAllBytes(receiptFile).SequenceEqual(terminalBytes),
+                    "terminal activation recovery is idempotent");
+                if(refused)
+                    Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"recovery leaves native services stopped");
+                else
+                    Must(Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,"recovery leaves running processes unchanged");
+                Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
+                return;
             }
             var exit=Operator("deploy");
             var terminal=new AdcDeploymentJournal(journalDir).Read();
