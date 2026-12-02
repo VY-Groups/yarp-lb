@@ -13,6 +13,7 @@
     <Compile Include="../../AdcSocketOwnership.cs" Link="AdcSocketOwnership.cs" />
     <Compile Include="../../AdcNativeDeployment.cs" Link="AdcNativeDeployment.cs" />
     <Compile Include="../../AdcManagementReadiness.cs" Link="AdcManagementReadiness.cs" />
+    <Compile Include="../../AdcInitialManagementSession.cs" Link="AdcInitialManagementSession.cs" />
     <Compile Include="../../AdcLoadedConfiguration.cs" Link="AdcLoadedConfiguration.cs" />
     <Compile Include="../../AdcProtectedHostPolicy.cs" Link="AdcProtectedHostPolicy.cs" />
     <Compile Include="../../AdcHostPathLayout.cs" Link="AdcHostPathLayout.cs" />
