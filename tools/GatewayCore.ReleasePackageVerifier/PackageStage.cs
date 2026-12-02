@@ -56,6 +56,82 @@ internal static class PackageStage
         }
     }
 
+    // Fresh fixed-path publication only. The independently authenticated
+    // installer must invoke this before commissioning any native services.
+    // No existing installation is replaced, no candidate is executed, and
+    // license/customer state is deliberately outside this operation.
+    [SupportedOSPlatform("windows")]
+    internal static void InstallWindows(string source, Action<string> verify)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+            throw new UnauthorizedAccessException("Elevated package publication required.");
+        source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
+        RequirePrivateDirectory(source, false);
+        VerifyProtectedTree(source);
+        verify(source);
+        var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (string.IsNullOrWhiteSpace(programFiles) || !Path.IsPathFullyQualified(programFiles))
+            throw new InvalidDataException("Fixed Program Files location required.");
+        var parent = Path.Combine(programFiles, "GatewayCore");
+        var destination = Path.Combine(parent, "ADC");
+        static bool Contains(string outer, string inner)
+        {
+            var relative = Path.GetRelativePath(outer, inner);
+            return !Path.IsPathFullyQualified(relative) && relative != ".." &&
+                !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal);
+        }
+        if (Contains(parent, source) || Contains(source, parent))
+            throw new InvalidDataException("Package extraction must be separate from the installation.");
+        if (Path.Exists(destination) || new FileInfo(destination).LinkTarget is not null)
+            throw new InvalidDataException("Existing installation requires reviewed upgrade.");
+        var acl = new DirectorySecurity();
+        acl.SetAccessRuleProtection(true, false);
+        acl.SetOwner(new SecurityIdentifier("S-1-5-32-544"));
+        foreach (var sid in new[] {"S-1-5-18", "S-1-5-32-544"})
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),
+                FileSystemRights.FullControl, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+        // Package bytes are not customer secrets. Service logons must read
+        // and execute them, but must not replace or delete any file.
+        foreach (var sid in new[] {"S-1-5-11", "S-1-5-6"})
+            acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),
+                FileSystemRights.ReadAndExecute, InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit,
+                PropagationFlags.None, AccessControlType.Allow));
+        if (!Directory.Exists(parent))
+        {
+            if (new FileInfo(parent).LinkTarget is not null)
+                throw new InvalidDataException("Linked installation parent.");
+            new DirectoryInfo(parent).Create(acl);
+        }
+        RequirePrivateDirectory(parent, true, installedWindows: true);
+        var temporary = Path.Combine(parent, ".adc-install-" + Guid.NewGuid().ToString("N"));
+        var owned = false;
+        try
+        {
+            if (Path.Exists(temporary) || new FileInfo(temporary).LinkTarget is not null)
+                throw new InvalidDataException("Existing installation workspace refused.");
+            new DirectoryInfo(temporary).Create(acl);
+            owned = true;
+            RequirePrivateDirectory(temporary, true, installedWindows: true);
+            int entries = 0;
+            long bytes = 0;
+            CopyTree(source, temporary, 0, ref entries, ref bytes);
+            VerifyInstalledWindowsTree(temporary);
+            verify(source);
+            verify(temporary);
+            RequirePrivateDirectory(parent, true, installedWindows: true);
+            Directory.Move(temporary, destination); // same parent; never overwrite
+            owned = false;
+            VerifyInstalledWindowsTree(destination);
+            verify(destination);
+        }
+        finally
+        {
+            if (owned) Directory.Delete(temporary, recursive: true);
+        }
+    }
+
     private static void CopyTree(string source, string destination, int depth,
         ref int entries, ref long bytes)
     {

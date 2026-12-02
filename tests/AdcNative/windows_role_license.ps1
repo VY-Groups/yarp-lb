@@ -32,7 +32,15 @@ function RoleJob($role,$command,$pin,$scope,$ok){
     Must (-not (Test-Path (Join-Path $root "$role\config\l4.json"))) 'L4 configuration unexpectedly created'
 }
 try{
-    New-Item -ItemType Directory -Path $fixture | Out-Null
+    $acl=[Security.AccessControl.DirectorySecurity]::new()
+    $acl.SetAccessRuleProtection($true,$false)
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    foreach($sid in @('S-1-5-18','S-1-5-32-544')){
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($sid),'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+    }
+    [IO.Directory]::CreateDirectory($fixture,$acl)|Out-Null
+    $payload=Join-Path $fixture 'signed-payload'
     $issuer=Join-Path $fixture 'issuer'
     $keys=Join-Path $fixture 'entitlement'
     $release=Join-Path $fixture 'release'
@@ -48,7 +56,7 @@ try{
     $trustPin=(Get-FileHash -LiteralPath $trust -Algorithm SHA256).Hash
     foreach($role in @('gateway','l4')){
         $project=if($role -eq 'gateway'){'control-center/GatewayCoreYarp.csproj'}else{'engines/L4/L4Proxy.csproj'}
-        $package=Join-Path $install $role
+        $package=Join-Path $payload $role
         Invoke-Dotnet @('publish',$project,'-c','Release','-o',$package,
             '-p:GatewayCoreCommercial=true',"-p:GatewayCoreTrustFile=$keys\trust.json",
             '-p:GatewayCoreReleasePackage=true',"-p:GatewayCoreReleaseTrustFile=$release\release-trust.json",
@@ -57,8 +65,37 @@ try{
     }
     # Fixture trust pins are derived from the independently built verifier
     # and disposable issuer, not the candidate executable.
+    function PublishPackage($digest,$expected){
+        if((Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash -cne $verifierPin){throw 'Verifier pin changed'}
+        & $verifier install-windows-adc $payload $env:GITHUB_SHA $trust $digest
+        Must ($LASTEXITCODE -eq $expected) 'Unexpected signed publication status'
+    }
+    function MustUncommissioned {
+        Must (-not (Test-Path -LiteralPath $install)) 'Refused package published binaries'
+        Must (-not (Test-Path -LiteralPath $root)) 'Refused package created state'
+        foreach($name in $names){
+            Must (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) 'Refused package registered a service'
+        }
+    }
+    PublishPackage ('0'*64) 78
+    MustUncommissioned
+    $manifest=Join-Path $payload 'l4\gatewaycore.integrity'
+    $saved=[IO.File]::ReadAllBytes($manifest)
+    try{
+        [IO.File]::WriteAllText($manifest,'invalid manifest')
+        PublishPackage $trustPin 78
+        MustUncommissioned
+    }finally{[IO.File]::WriteAllBytes($manifest,$saved)}
+    PublishPackage $trustPin 0
     & $verifier verify-installed-adc $install $env:GITHUB_SHA $trust $trustPin
-    Must ($LASTEXITCODE -eq 0) 'Independent signed payload verification refused'
+    Must ($LASTEXITCODE -eq 0) 'Independent installed payload verification refused'
+    $installedManifest=Join-Path $install 'l4\gatewaycore.integrity'
+    $installedPin=(Get-FileHash -LiteralPath $installedManifest -Algorithm SHA256).Hash
+    PublishPackage $trustPin 78
+    Must ((Get-FileHash -LiteralPath $installedManifest -Algorithm SHA256).Hash -eq $installedPin) 'Repeated publication mutated installed payload'
+    Must (-not (Test-Path -LiteralPath $root)) 'Package publication created identity state'
+    foreach($name in $names){Must (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) 'Package publication registered a service'}
+    Write-Output 'ADC_WINDOWS_SIGNED_FRESH_PUBLICATION_PASS'
     & .\ops\adc\Provision-Identities.ps1
     function RefusePackage($verifierDigest,$trustDigest,$expected){
         $refused=$false

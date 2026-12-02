@@ -2,12 +2,13 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using GatewayCore.Licensing;
 
-if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc") ||
+if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc") ||
       (args.Length == 6 && args[0] == "stage-adc") ||
       (args.Length == 6 && args[0] is "select-adc" or "rollback-adc")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       verify-installed-adc <fixed-Windows-install-directory> <source-commit> <trust-json> <trust-sha256>");
+    Console.Error.WriteLine("       install-windows-adc <private-extracted-payload> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       stage-adc <payload-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
     Console.Error.WriteLine("       select-adc|rollback-adc <private-store> <target-commit> <trust-json> <trust-sha256> <expected-current-or-none>");
     return 64;
@@ -59,6 +60,12 @@ try
         var parent = Path.GetFullPath(args[5]);
         PackageStage.Publish(root, parent, commit, directory => VerifyPayload(directory));
         Console.WriteLine("ADC_RELEASE_PACKAGES_STAGED " + commit);
+    }
+    else if (args[0] == "install-windows-adc")
+    {
+        if (!OperatingSystem.IsWindows()) throw new InvalidDataException("Windows package publication required.");
+        PackageStage.InstallWindows(root, directory => VerifyPayload(directory));
+        Console.WriteLine("ADC_WINDOWS_RELEASE_INSTALLED " + commit);
     }
     else if (args[0] is "select-adc" or "rollback-adc")
     {
