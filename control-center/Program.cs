@@ -94,6 +94,20 @@ if(args.Length>0 && args[0]=="--vip-address")
     return;
 }
 
+// The permanently provisioned privileged controller is separate from
+// the traffic engine installation identity and private state.
+if(args.Length>0&&args[0]=="--adc-controller")
+{
+#if GATEWAYCORE_COMMERCIAL
+    try{Environment.ExitCode=AdcCommercialCommissioning.Run(args);}
+    catch(Exception ex){Console.Error.WriteLine("ADC controller refused or incomplete: "+ex.GetType().Name);Environment.ExitCode=78;}
+#else
+    Console.Error.WriteLine("ADC controller requires a licensed commercial host.");
+    Environment.ExitCode=78;
+#endif
+    return;
+}
+
 // Offline bootstrap import occurs before listener or private state startup.
 if(args.Length>0&&args[0]=="--adc-import-bootstrap")
 {

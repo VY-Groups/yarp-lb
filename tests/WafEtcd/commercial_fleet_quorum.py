@@ -78,6 +78,36 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             # pinned mTLS cluster, but dispatch actual licensed services and
             # shipping operator rather than synthetic terminal evidence.
             env=dict(os.environ,GC_ADC_QUORUM_CONFIG=str(writer))
+            # Exercise a real separately licensed controller against the same
+            # mTLS cluster, not the ordinary local-authority fixture.
+            fence_key=base64.b64encode(("/gatewaycore/commercial-fleet/v1/"+scope).encode()).decode()
+            def fence_snapshot():
+                result=post(("127.0.0.1",ports[0]),("/v3/kv/range",{"key":fence_key,"serializable":False}),ca,writer_cert,writer_key)
+                return result.get("kvs",[])
+            before=fence_snapshot()
+            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG",
+                sys.executable,str(ROOT/"tests/AdcNative/commercial_controller.py")],env=env,check=True,timeout=180)
+            assert fence_snapshot()==before,"read-only commissioning changed the fleet fence"
+            # A second invocation verifies the persistent identity and
+            # rejects loss of an actual Raft majority without mutating state.
+            verify_env=dict(env,GC_ADC_CONTROLLER_VERIFY_ONLY="true")
+            paused=[]
+            try:
+                for container in containers[-2:]:
+                    docker("pause",container);paused.append(container)
+                subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG,GC_ADC_CONTROLLER_VERIFY_ONLY",
+                    sys.executable,str(ROOT/"tests/AdcNative/commercial_controller.py")],env=verify_env,check=True,timeout=45)
+            finally:
+                for container in reversed(paused):docker("unpause",container)
+            deadline=time.monotonic()+30
+            while True:
+                try:
+                    assert fence_snapshot()==before
+                    break
+                except Exception:
+                    if time.monotonic()>=deadline:raise
+                    time.sleep(1)
+            print("ADC_COMMISSIONED_CONTROLLER_REAL_QUORUM_PASS",flush=True)
             subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG",
                 sys.executable,str(ROOT/"tests/AdcNative/dual_engine.py")],env=env,check=True,timeout=1100)
             sys.exit(0)
