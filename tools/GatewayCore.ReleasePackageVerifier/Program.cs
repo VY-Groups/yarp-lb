@@ -63,7 +63,7 @@ try
             throw new InvalidDataException("Release inventory lacks the expected engine entry points.");
     }
 }
-catch (Exception error) when (error is IOException or UnauthorizedAccessException or CryptographicException
+catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException
     or JsonException or ArgumentException or FormatException or InvalidOperationException)
 {
     Console.Error.WriteLine("ADC release package verification failed: " + error.GetType().Name);
