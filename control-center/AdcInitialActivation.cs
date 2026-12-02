@@ -1,0 +1,181 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using GatewayCore.Gslb.Contracts;
+
+// Fresh installation only: the rollback baseline is two stopped services,
+// not a previously live configuration. Never edit service definitions,
+// activation keys, boot policies or active files in this transaction.
+internal sealed class AdcInitialActivation
+{
+    private sealed record Receipt(int Schema,string Transaction,string ApprovalPin,string PolicyPin,
+        string Scope,long Epoch,string? Outcome,bool Released);
+    private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
+    {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
+    private readonly string directory,policyPin,scope;
+    private readonly AdcHostApproval approval;
+    private readonly IAdcFenceTransport transport;
+    private readonly Func<Action,IAdcHostLifecycle> createHost;
+    private readonly Func<AdcDeploymentBundle> readActive;
+    private readonly Action verifyRunning;
+    private long epoch;
+    private bool held;
+    internal AdcInitialActivation(string directory,string policyPin,string scope,AdcHostApproval approval,
+        IAdcFenceTransport transport,Func<Action,IAdcHostLifecycle> createHost,
+        Func<AdcDeploymentBundle> readActive,Action verifyRunning)
+    {
+        this.directory=directory;this.policyPin=policyPin;this.scope=scope;this.approval=approval;
+        this.transport=transport;this.createHost=createHost;this.readActive=readActive;this.verifyRunning=verifyRunning;
+        if(!FleetRolloutJournal.IsDigest(policyPin)||!FleetRolloutJournal.IsDigest(scope))
+            throw new InvalidDataException("Pinned activation policy and license scope required.");
+        AdcHostApproval.PrivateDirectory(directory);
+    }
+    private string PathFor(AdcHostApproval.Document a)=>Path.Combine(directory,"adc-initial-activation-"+a.Transaction+".json");
+    private Receipt? Read(AdcHostApproval.Document a)
+    {
+        AdcHostApproval.PrivateDirectory(directory);
+        var path=PathFor(a);
+        if(new FileInfo(path).LinkTarget is not null)throw new InvalidDataException("Linked activation receipt.");
+        if(!Path.Exists(path))return null;
+        var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"ADC initial activation receipt",8192,requireSingleLink:true);
+        if(!StrictJsonPropertyNames.HasNoDuplicates(bytes))throw new InvalidDataException("Ambiguous activation receipt.");
+        var r=JsonSerializer.Deserialize<Receipt>(bytes,Json);
+        if(r is null||r.Schema!=1||r.Transaction!=a.Transaction||r.ApprovalPin!=approval.Digest||
+            r.PolicyPin!=policyPin||r.Scope!=scope||r.Epoch<0||
+            (r.Epoch!=0&&r.Epoch<=a.MinimumFenceEpoch)||
+            (r.Outcome is not null&&(r.Epoch==0||r.Outcome is not ("activated" or "rolled-back")))||
+            (r.Released&&r.Outcome is null))
+            throw new InvalidDataException("Mismatched activation receipt.");
+        return r;
+    }
+    private void Save(AdcHostApproval.Document a,Receipt r,bool create=false)
+    {
+        var tmp=Path.Combine(directory,".adc-initial-"+Guid.NewGuid().ToString("N"));
+        try
+        {
+            var opt=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+            if(OperatingSystem.IsLinux())opt.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+            using(var file=new FileStream(tmp,opt)){JsonSerializer.Serialize(file,r,Json);file.Flush(true);}
+            AdcDurablePublication.Publish(tmp,PathFor(a),overwrite:!create);
+            if(Read(a)!=r)throw new InvalidDataException("Activation receipt readback differs.");
+        }
+        finally{if(File.Exists(tmp))File.Delete(tmp);}
+    }
+    private void Require()
+    {
+        if(!held||epoch<=0)throw new InvalidOperationException("No exclusive activation fence.");
+        transport.Assert(approval.Read().Transaction,epoch);
+    }
+    private int Finish(AdcHostApproval.Document a,Receipt r)
+    {
+        if(r.Outcome is null)throw new InvalidOperationException("Activation not terminal.");
+        if(!r.Released)
+        {
+            // Durable terminal outcome before the CAS; repeat only the same
+            // completion after a lost reply, not service starts or stops.
+            transport.Release(a.Transaction,r.Epoch,r.Outcome);
+            Save(a,r with {Released=true});
+        }
+        Console.WriteLine("ADC_INITIAL_ACTIVATION_"+(r.Outcome=="activated"?"COMMITTED":"ROLLED_BACK"));
+        return r.Outcome=="activated"?0:78;
+    }
+    internal int Run(bool recovery)
+    {
+        var a=approval.Read();
+        var lockPath=Path.Combine(directory,"adc-host.lock");
+        using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true)){}
+        using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        held=true;
+        try
+        {
+            var r=Read(a);
+            if(r?.Outcome is not null)
+            {
+                if(!recovery)throw new InvalidOperationException("Activation already terminal.");
+                return Finish(a,r);
+            }
+            var host=createHost(Require);
+            if(!recovery)
+            {
+                if(r is not null)throw new InvalidOperationException("Interrupted activation requires recovery.");
+                if(!host.GatewayStopped()||!host.L4Stopped()||readActive().Identity!=a.Before)
+                    throw new InvalidOperationException("Exact stopped fresh-install baseline required.");
+                r=new(1,a.Transaction,approval.Digest,policyPin,scope,0,null,false);
+                Save(a,r,create:true);
+                epoch=transport.Acquire(a.Transaction,a.MinimumFenceEpoch);
+            }
+            else
+            {
+                if(r is null)throw new InvalidOperationException("No activation to recover.");
+                epoch=r.Epoch==0?transport.Recover(a.Transaction):r.Epoch;
+            }
+            if(epoch<=a.MinimumFenceEpoch)throw new InvalidOperationException("Invalid activation fence epoch.");
+            Require();
+            if(r.Epoch==0){r=r with {Epoch=epoch};Save(a,r);}
+            string outcome="rolled-back";
+            if(!recovery)
+            {
+                try
+                {
+                    if(!host.GatewayStopped()||!host.L4Stopped())throw new InvalidOperationException("Stopped baseline changed.");
+                    var observed=readActive();
+                    if(observed.Identity!=a.Before)throw new InvalidOperationException("Activation snapshot changed.");
+                    host.ValidateShippingConfigurations(observed);
+                    Require();host.StartL4();
+                    Require();host.StartGateway();
+                    var ready=host.Probe(observed);
+                    if(!ready.GatewayReady||!ready.L4Ready||readActive().Identity!=a.Before)
+                        throw new InvalidOperationException("Exact runtime readiness not confirmed.");
+                    verifyRunning();Require();
+                    outcome="activated";
+                }
+                catch(Exception ex)
+                {
+                    Console.Error.WriteLine("Initial activation incomplete: "+ex.GetType().Name);
+                }
+            }
+            if(outcome=="rolled-back")
+            {
+                // No mutation is allowed on a lost majority. Preserve the
+                // unresolved receipt and recover the original owner later.
+                Require();
+                Exception? stopError=null;
+                try{host.StopGateway();}catch(Exception ex){stopError=ex;}
+                Require();host.StopL4();Require();
+                if(stopError is not null||!host.GatewayStopped()||!host.L4Stopped())
+                    throw new InvalidOperationException("Stopped baseline not restored.",stopError);
+            }
+            Require();
+            r=r with {Outcome=outcome};
+            Save(a,r);
+            return Finish(a,r);
+        }
+        finally{held=false;epoch=0;}
+    }
+}
+
+internal sealed class AdcActivationHostPolicy(AdcHostApproval approval,Action require,
+    AdcProtocolReadiness probes,AdcManagementReadiness management,Action<AdcDeploymentBundle> validate,
+    bool allowPublicL4):IAdcDeploymentHostPolicy
+{
+    public IDisposable AcquireAuthority()=>throw new InvalidOperationException("Activation coordinator owns authority.");
+    public void RequireAuthority()=>require();
+    public string ReadApprovedRevision(){require();return approval.Read().ApprovedRevision;}
+    public void ValidateShippingConfigurations(AdcDeploymentBundle bundle)
+    {
+        require();approval.RequireBundle(bundle);
+        if(System.Text.Json.Nodes.JsonNode.Parse(bundle.L4Bytes()) is not System.Text.Json.Nodes.JsonObject l4||
+           !EngineConfigContract.Validate("l4",l4,allowPublicL4))
+            throw new InvalidDataException("Initial L4 configuration refused.");
+        _=AdcHostApproval.ValidateGatewaySnapshot(bundle,approval.Read().RouteReferences);
+        validate(bundle);require();
+    }
+    public AdcProtocolReadiness ReadinessFor(AdcDeploymentBundle bundle)
+    {require();approval.RequireBundle(bundle);return probes;}
+    public bool VerifyManagement(AdcDeploymentBundle bundle)
+    {
+        require();approval.RequireBundle(bundle);
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var result=management.VerifyAsync(bundle,timeout.Token).GetAwaiter().GetResult();
+        require();return result;
+    }
+}
