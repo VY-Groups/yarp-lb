@@ -22,6 +22,11 @@ if(args.Length==2 && args[0]=="--disposable-native-l4")
     AdcNativeServiceControlTests.RunDisposableL4(args[1]);
     return;
 }
+if(args.Length==4 && args[0]=="--disposable-real-adc-activation")
+{
+    Environment.ExitCode=AdcInitialActivationTests.RunLive(args[1],args[2],args[3]);
+    return;
+}
 if(args.Length==4 && args[0]=="--disposable-real-adc-fence")
 {
     AdcRealFenceAcceptance.Run(args[1],args[2],args[3]);
