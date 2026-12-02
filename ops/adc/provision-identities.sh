@@ -25,43 +25,11 @@ if getent group "$shared" >/dev/null; then echo 'Existing shared group' >&2; exi
 [[ -d /var/lib && ! -L /var/lib && $(stat -c %u /var/lib) == 0 ]] || exit 78
 mode=$(stat -c %a /var/lib)
 (( (8#$mode & 022) == 0 )) || exit 78
-# The package must first be authenticated independently and staged by the
-# elevated installer. A self-verifying executable is not an external trust root.
-# This gate checks the fixed protected payload and its exact approved source
-# before creating accounts, state or services. The ordinary lab path is separate.
+# Direct commercial provisioning is deliberately unavailable. The staged engine
+# cannot authenticate its own package before it runs with root privileges.
 if [[ -n "$commercial_source" ]]; then
-    install_root=/opt/gatewaycore/adc
-    refuse_package() { echo 'Commercial engine package verification or approved source mismatch' >&2; exit 78; }
-    protected_entry() {
-        local entry=$1 mode
-        [[ ! -L "$entry" && $(stat -c %u -- "$entry") == 0 ]] || refuse_package
-        mode=$(stat -c %a -- "$entry")
-        (( (8#$mode & 022) == 0 )) || refuse_package
-        if [[ -f "$entry" ]]; then
-            [[ $(stat -c %h -- "$entry") == 1 ]] || refuse_package
-        else
-            [[ -d "$entry" ]] || refuse_package
-        fi
-    }
-    for parent in / /opt /opt/gatewaycore "$install_root"; do
-        [[ -d "$parent" ]] || refuse_package
-        protected_entry "$parent"
-    done
-    for role in gateway l4; do
-        directory="$install_root/$role"
-        [[ -d "$directory" && ! -L "$directory" ]] || refuse_package
-        [[ -f "$directory/gatewaycore.integrity" && ! -L "$directory/gatewaycore.integrity" ]] || refuse_package
-        # find must finish successfully before any executable is invoked.
-        entries=$(find "$directory" -print0 | base64 -w0) || refuse_package
-        while IFS= read -r -d '' entry; do
-            protected_entry "$entry"
-        done < <(printf '%s' "$entries" | base64 -d)
-    done
-    for executable in "$install_root/gateway/GatewayCoreYarp" "$install_root/l4/L4Proxy"; do
-        [[ -f "$executable" && -x "$executable" ]] || refuse_package
-        result=$(cd / && timeout 60s env -i PATH="$PATH" HOME=/root "$executable" --verify-release) || refuse_package
-        [[ "$result" == "COMMERCIAL_RELEASE_INTEGRITY_PASS $commercial_source" ]] || refuse_package
-    done
+    echo 'Commercial provisioning is disabled until a trusted installer verifies the complete package' >&2
+    exit 78
 fi
 trap 'echo "ADC provisioning incomplete; preserve protected state and reconcile accounts before retrying" >&2' ERR
 groupadd --system "$shared"

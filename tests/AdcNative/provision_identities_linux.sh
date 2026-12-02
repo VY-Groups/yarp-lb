@@ -4,12 +4,38 @@ set -euo pipefail
 root=/var/lib/gatewaycore-adc
 gw=gateway-gateway
 l4=gateway-l4
-# The absent commercial payload must fail closed before provisioning anything.
-if output=$(bash ops/adc/provision-identities.sh --commercial-source-commit "$(printf '%040d' 0)" 2>&1); then
-    echo 'Missing commercial payload accepted' >&2; exit 1
+# A hostile staged engine prints the expected source marker despite an
+# invalid manifest. The commercial path must refuse before executing it.
+install_root=/opt/gatewaycore/adc
+[[ ! -e /opt/gatewaycore && ! -L /opt/gatewaycore ]] || { echo 'Unexpected commercial fixture path' >&2; exit 1; }
+fixture=$(mktemp -d)
+marker="$fixture/fake-engine-ran"
+trap 'rm -rf -- "$fixture"; rm -rf -- "$install_root"; rmdir -- /opt/gatewaycore 2>/dev/null || true' EXIT
+mkdir -p "$install_root/gateway" "$install_root/l4"
+for role in gateway l4; do
+    binary="$install_root/$role/$( [[ $role == gateway ]] && echo GatewayCoreYarp || echo L4Proxy )"
+    printf '#!/usr/bin/env bash\nprintf ran > "%s"\nprintf "COMMERCIAL_RELEASE_INTEGRITY_PASS %%s\\n" "$GC_ADC_FAKE_ENGINE_SOURCE"\n' "$marker" > "$binary"
+    chmod 0755 "$binary"
+    printf 'invalid signature\n' > "$install_root/$role/gatewaycore.integrity"
+    chmod 0644 "$install_root/$role/gatewaycore.integrity"
+done
+chown -R root:root /opt/gatewaycore
+chmod 0755 /opt/gatewaycore /opt/gatewaycore/adc
+chmod 0755 "$install_root/gateway" "$install_root/l4"
+export GC_ADC_FAKE_ENGINE_MARKER="$marker" GC_ADC_FAKE_ENGINE_SOURCE="$(printf '%040d' 0)"
+if output=$(bash ops/adc/provision-identities.sh --commercial-source-commit "$GC_ADC_FAKE_ENGINE_SOURCE" 2>&1); then
+    echo 'Untrusted commercial payload accepted' >&2; exit 1
 fi
-[[ "$output" == *'Commercial engine package verification or approved source mismatch'* ]]
-[[ ! -e "$root" && ! -L "$root" ]]
+[[ "$output" == *'Commercial provisioning is disabled until a trusted installer verifies the complete package'* ]]
+[[ ! -e "$marker" && ! -e "$root" && ! -L "$root" ]]
+for account in "$gw" "$l4"; do
+    if getent passwd "$account" >/dev/null || getent group "$account" >/dev/null; then
+        echo 'Commercial preflight mutated identity state' >&2; exit 1
+    fi
+done
+if getent group gateway-adc-read >/dev/null; then exit 1; fi
+rm -rf -- "$install_root"; rmdir -- /opt/gatewaycore; trap - EXIT
+rm -rf -- "$fixture"
 for account in "$gw" "$l4"; do
     if getent passwd "$account" >/dev/null || getent group "$account" >/dev/null; then
         echo 'Commercial preflight mutated identity state' >&2; exit 1
