@@ -44,12 +44,14 @@ if($LASTEXITCODE -ne 0){throw 'Engine package integrity check failed'}
 $body=[ordered]@{command=$Command;nonce=$nonce;pin=$(if($Pin){$Pin}else{$null});scope=$(if($Scope){$Scope}else{$null})}
 $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($body | ConvertTo-Json -Compress))
 $file=[IO.File]::Open($job,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
-try{$file.Write($bytes,0,$bytes.Length);$file.Flush($true)}finally{$file.Dispose()}
-$acl=Get-Acl -LiteralPath $job
-$acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
-Set-Acl -LiteralPath $job -AclObject $acl
 $confirmedStopped=$false
 try{
+    # Own this marker from successful exclusive creation. Even write/ACL
+    # failure must run the disabled/stopped cleanup, never enable a service.
+    try{$file.Write($bytes,0,$bytes.Length);$file.Flush($true)}finally{$file.Dispose()}
+    $acl=Get-Acl -LiteralPath $job
+    $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+    Set-Acl -LiteralPath $job -AclObject $acl
     Set-Service -Name $name -StartupType Manual
     # Accept only a fresh matching receipt and confirmed stop.
     $receipt=$null
@@ -70,12 +72,28 @@ try{
     # diverts every subsequent start into the no-traffic licensing path.
     Set-Service -Name $name -StartupType Disabled
     if((Get-Service $name).Status -ne 'Stopped'){
-        Stop-Service -Name $name -ErrorAction Stop
+        try{Stop-Service -Name $name -ErrorAction Stop}catch{
+            # A one-shot process can stop between the status read and
+            # the stop request. Ignore only an independently observed stop.
+            if((Get-Service $name).Status -ne 'Stopped'){throw}
+        }
         (Get-Service $name).WaitForStatus('Stopped',[TimeSpan]::FromSeconds(30))
     }
-    $actual=Get-CimInstance Win32_Service -Filter "Name='$name'"
-    $confirmedStopped=$actual.State -eq 'Stopped' -and $actual.StartMode -eq 'Disabled' -and $actual.ProcessId -eq 0
-    if($confirmedStopped){Remove-Item -LiteralPath $job -Force}
-    else{throw 'Service stop unconfirmed; licensing job retained for recovery'}
+    # CIM can briefly report the old PID after SCM has reached Stopped.
+    # Wait for both sources to converge; never delete the marker while
+    # the role process may still be active or the service is enabled.
+    $stopDeadline=[DateTime]::UtcNow.AddSeconds(30)
+    do{
+        $actual=Get-CimInstance Win32_Service -Filter "Name='$name'"
+        $confirmedStopped=$actual -and $actual.StartName -eq ('NT SERVICE\'+$name) -and
+            $actual.PathName -eq $expected -and $actual.State -eq 'Stopped' -and
+            $actual.StartMode -eq 'Disabled' -and $actual.ProcessId -eq 0 -and
+            (Get-Service -Name $name).Status -eq 'Stopped'
+        if($confirmedStopped){break}
+        Start-Sleep -Milliseconds 250
+    }while([DateTime]::UtcNow -lt $stopDeadline)
+    if(-not $confirmedStopped){throw 'Service stop unconfirmed; licensing job retained for recovery'}
+    Remove-Item -LiteralPath $job -Force -ErrorAction Stop
+    if(Test-Path -LiteralPath $job){throw 'Licensing job removal not confirmed'}
 }
 Write-Output "ADC_WINDOWS_ROLE_JOB_COMPLETE $Role $Command"
