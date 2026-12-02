@@ -128,48 +128,72 @@ var adcManagedSetting=Environment.GetEnvironmentVariable("GATEWAYCORE_ADC_MANAGE
 if(adcManagedSetting is not (null or "1"))
     throw new InvalidOperationException("Unsupported ADC managed runtime mode.");
 var adcManaged=adcManagedSetting=="1";
+var ordinaryWindowsState=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+    "GatewayCoreYarp","ControlPlane");
+string? adcWindowsState=null;
 if(adcManaged)
 {
-    if(ec2Lab||!OperatingSystem.IsLinux()||args.Length!=0||
-        AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))=="0")
-        throw new InvalidOperationException("Managed ADC runtime requires a dedicated native Linux Gateway service.");
-    var expected=AdcNativeServiceControl.Run("/usr/bin/id",["-u","--","gateway-gateway"],TimeSpan.FromSeconds(5)).Trim();
-    if(AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!=expected)
-        throw new InvalidOperationException("Unexpected managed ADC Gateway account.");
-    const string adcRoot="/var/lib/gatewaycore-adc";
-    const string role=adcRoot+"/gateway-gateway";
+    if(ec2Lab||args.Length!=0||(!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows()))
+        throw new InvalidOperationException("Managed ADC runtime requires a dedicated native Gateway service.");
+    var windowsAdc=OperatingSystem.IsWindows();
+    var expected=windowsAdc
+        ?new System.Security.Principal.NTAccount("NT SERVICE","GatewayCoreYarp")
+            .Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value
+        :AdcNativeServiceControl.Run("/usr/bin/id",["-u","--","gateway-gateway"],TimeSpan.FromSeconds(5)).Trim();
+    if(expected=="0"||AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!=expected||
+        (windowsAdc&&!Microsoft.Extensions.Hosting.WindowsServices.WindowsServiceHelpers.IsWindowsService()))
+        throw new InvalidOperationException("Unexpected managed ADC Gateway account or service host.");
+    var adcRoot=AdcCommissioningImport.Root;
+    var adcRole=Path.Combine(adcRoot,windowsAdc?"gateway":"gateway-gateway");
+    adcWindowsState=windowsAdc?Path.Combine(adcRole,"state","ControlPlane"):null;
     var required=new Dictionary<string,string>{
-        ["YARP_CONTROL_PLANE_DIR"]=role+"/state",
-        ["YARP_RUNTIME_CONFIG_PATH"]=role+"/config/appsettings.json",
-        ["YARP_LISTENERS_CONFIG_FILE"]=role+"/config/listeners.json",
-        ["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=adcRoot+"/shared/manifest.json",
-        ["YARP_LINUX_DP_CERT_PFX_PATH"]=role+"/secrets/dp.pfx",
-        ["YARP_LINUX_DP_CERT_PASSWORD_FILE"]=role+"/secrets/dp.password"};
-    foreach(var (key,value) in required)
-        if(Environment.GetEnvironmentVariable(key)!=value)
-            throw new InvalidOperationException("Managed ADC Gateway fixed environment mismatch.");
-    uint AdcGroupId(string name)
+        ["YARP_CONTROL_PLANE_DIR"]=adcWindowsState??Path.Combine(adcRole,"state"),
+        ["YARP_RUNTIME_CONFIG_PATH"]=Path.Combine(adcRole,"config","appsettings.json"),
+        ["YARP_LISTENERS_CONFIG_FILE"]=Path.Combine(adcRole,"config","listeners.json"),
+        ["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=Path.Combine(adcRoot,"shared","manifest.json")};
+    if(!windowsAdc)
     {
-        var row=AdcNativeServiceControl.Run("/usr/bin/getent",["group",name],TimeSpan.FromSeconds(5)).Trim().Split(':');
-        if(row.Length!=4||string.IsNullOrEmpty(row[2]))
-            throw new InvalidOperationException("Managed ADC approved group is unavailable.");
-        return uint.Parse(row[2],System.Globalization.CultureInfo.InvariantCulture);
+        required["YARP_LINUX_DP_CERT_PFX_PATH"]=Path.Combine(adcRole,"secrets","dp.pfx");
+        required["YARP_LINUX_DP_CERT_PASSWORD_FILE"]=Path.Combine(adcRole,"secrets","dp.password");
     }
-    var gatewayConfigGroup=AdcGroupId("gateway-gateway");
-    var sharedConfigGroup=AdcGroupId("gateway-adc-read");
-    var configGroups=new Dictionary<string,uint>(StringComparer.Ordinal)
+    foreach(var (key,value) in required)
+        if(!string.Equals(Environment.GetEnvironmentVariable(key),value,
+            windowsAdc?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
+            throw new InvalidOperationException("Managed ADC Gateway fixed environment mismatch.");
+    if(windowsAdc)
     {
-        ["YARP_RUNTIME_CONFIG_PATH"]=gatewayConfigGroup,
-        ["YARP_LISTENERS_CONFIG_FILE"]=gatewayConfigGroup,
-        ["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=sharedConfigGroup
-    };
-    foreach(var (key,group) in configGroups)
-        using(GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.OpenLinuxManagedConfiguration(required[key],group)) { }
+        var gatewayPrincipal=new System.Security.Principal.NTAccount("NT SERVICE","GatewayCoreYarp")
+            .Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value;
+        var l4Principal=new System.Security.Principal.NTAccount("NT SERVICE","GatewayCoreL4")
+            .Translate(typeof(System.Security.Principal.SecurityIdentifier)).Value;
+        _=new AdcProvisionedActiveStorage(required["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"],
+            required["YARP_RUNTIME_CONFIG_PATH"],Path.Combine(adcRoot,"l4","config","l4.json"),
+            required["YARP_LISTENERS_CONFIG_FILE"],gatewayPrincipal,l4Principal,gatewayOnly:true);
+    }
+    else
+    {
+        uint AdcGroupId(string name)
+        {
+            var row=AdcNativeServiceControl.Run("/usr/bin/getent",["group",name],TimeSpan.FromSeconds(5)).Trim().Split(':');
+            if(row.Length!=4||string.IsNullOrEmpty(row[2]))
+                throw new InvalidOperationException("Managed ADC approved group is unavailable.");
+            return uint.Parse(row[2],System.Globalization.CultureInfo.InvariantCulture);
+        }
+        var gatewayConfigGroup=AdcGroupId("gateway-gateway");
+        var sharedConfigGroup=AdcGroupId("gateway-adc-read");
+        var configGroups=new Dictionary<string,uint>(StringComparer.Ordinal)
+        {
+            ["YARP_RUNTIME_CONFIG_PATH"]=gatewayConfigGroup,
+            ["YARP_LISTENERS_CONFIG_FILE"]=gatewayConfigGroup,
+            ["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=sharedConfigGroup
+        };
+        foreach(var (key,group) in configGroups)
+            using(GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.OpenLinuxManagedConfiguration(required[key],group)) { }
+    }
 }
 var privateDir = ec2Lab ? Ec2WorkflowLab.PrivateDirectory()
     : OperatingSystem.IsLinux() ? LinuxKeyProtection.InitializeStateDirectory()
-    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-        "GatewayCoreYarp", "ControlPlane");
+    : adcWindowsState??ordinaryWindowsState;
 #if !GATEWAYCORE_COMMERCIAL
 if(args.Length>0 && args[0]=="--adc-deploy")
 {
@@ -212,7 +236,15 @@ if (OperatingSystem.IsWindows() && !ec2Lab)
                 ?? throw new InvalidOperationException("Invalid lab residual-store authorization");
     }
 #endif
-    LegacyStateGuard.RejectUnmigratedWindowsState(privateDir, approvedResidualStores);
+    if(adcManaged)
+    {
+        // The fresh privileged provisioning step refuses legacy roots.
+        // Recheck the original product-family location on every start.
+        // Never use a residual-store exception for a managed ADC service.
+        if(Directory.Exists(ordinaryWindowsState)||LegacyStateGuard.FindPriorWindowsStores(ordinaryWindowsState).Count!=0)
+            throw new InvalidOperationException("Existing legacy Gateway state requires reviewed migration.");
+    }
+    else LegacyStateGuard.RejectUnmigratedWindowsState(privateDir, approvedResidualStores);
 }
 if (OperatingSystem.IsWindows() && !ec2Lab)
     WindowsStateProtection.InitializeStateDirectory(Path.GetDirectoryName(privateDir)!, privateDir,

@@ -81,12 +81,14 @@ internal static class AdcNativeDualEngineAcceptance
         var journalDir=Path.Combine(state,"journal");
         var secrets=Path.Combine(state,"secrets");
         var separate=Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")=="true";
-        if(separate&&!OperatingSystem.IsLinux())throw new InvalidOperationException("Linux independent fixture required.");
+        var adcRoot=AdcCommissioningImport.Root;
+        var adcGateway=OperatingSystem.IsWindows()?"gateway":"gateway-gateway";
+        var adcL4=OperatingSystem.IsWindows()?"l4":"gateway-l4";
         var activePaths=separate?new[]{
-            "/var/lib/gatewaycore-adc/shared/manifest.json",
-            "/var/lib/gatewaycore-adc/gateway-gateway/config/appsettings.json",
-            "/var/lib/gatewaycore-adc/gateway-l4/config/l4.json",
-            "/var/lib/gatewaycore-adc/gateway-gateway/config/listeners.json"}:
+            Path.Combine(adcRoot,"shared","manifest.json"),
+            Path.Combine(adcRoot,adcGateway,"config","appsettings.json"),
+            Path.Combine(adcRoot,adcL4,"config","l4.json"),
+            Path.Combine(adcRoot,adcGateway,"config","listeners.json")}:
             new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}.Select(name=>Path.Combine(config,name)).ToArray();
         AdcDeploymentBundle Read(string directory)
         {

@@ -33,7 +33,7 @@ if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
 controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
-if separate and (windows or commercial):raise RuntimeError("Separate ordinary Linux fixture only")
+if separate and commercial:raise RuntimeError("Separate ordinary fixture only")
 if commercial and windows:raise RuntimeError("licensed quorum fixture is Linux-only")
 gateway=pathlib.Path(commercial)/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
 l4=pathlib.Path(commercial)/"l4" if commercial else repo/"artifacts/adc-native/l4"
@@ -97,7 +97,7 @@ class Backend(http.server.BaseHTTPRequestHandler):
 
 with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as tcp_backend, bound(socket.SOCK_DGRAM) as udp_backend, http.server.ThreadingHTTPServer(("127.0.0.1",0),Backend) as backend:
     root=pathlib.Path(temp)
-    state=pathlib.Path(os.environ["ProgramData"])/"GatewayCoreYarp"/"ControlPlane" if windows else root/"state"
+    state=(root/"operator"/"ControlPlane" if separate else pathlib.Path(os.environ["ProgramData"])/"GatewayCoreYarp"/"ControlPlane") if windows else root/"state"
     if state.exists() or (windows and state.parent.exists()):raise SystemExit("REFUSED: existing state")
     created=[];initialized=False
     try:
@@ -170,10 +170,27 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         engine_state=state
         engine_secrets=sec
         if separate:
-            commissioned=pathlib.Path("/var/lib/gatewaycore-adc")
-            run(["bash",repo/"ops/adc/provision-identities.sh"])
-            role=commissioned/"gateway-gateway"
-            engine_state=role/"state"
+            commissioned=pathlib.Path(os.environ["ProgramData"])/"GatewayCoreADC" if windows else pathlib.Path("/var/lib/gatewaycore-adc")
+            if windows:
+                app_root=pathlib.Path(os.environ["ProgramFiles"])/"GatewayCore"/"ADC"
+                if app_root.exists():raise RuntimeError("Existing engine payload root")
+                app_root.mkdir(parents=True)
+                shutil.copytree(gateway,app_root/"gateway")
+                shutil.copytree(l4,app_root/"l4")
+                gateway=app_root/"gateway";l4=app_root/"l4"
+                # The workflow parent is PowerShell 7, whose PSModulePath
+                # can prevent Windows PowerShell 5.1 loading its own modules.
+                legacy_env=dict(os.environ)
+                legacy_env["PSModulePath"]=os.pathsep.join([
+                    str(pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/Modules"),
+                    str(pathlib.Path(os.environ["ProgramFiles"])/"WindowsPowerShell/Modules")])
+                run([pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe",
+                     "-NoProfile","-NonInteractive","-File",repo/"ops/adc/Provision-Identities.ps1"],env=legacy_env)
+                created.extend(names)
+            else:
+                run(["bash",repo/"ops/adc/provision-identities.sh"])
+            role=commissioned/("gateway" if windows else "gateway-gateway")
+            engine_state=role/"state"/"ControlPlane" if windows else role/"state"
             engine_secrets=role/"secrets"
             # Exact same valid TLS and DP credentials used by the baseline,
             # with the private controller client key never imported to engines.
@@ -185,27 +202,28 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 write(listener,obj)
             rewrite(cfg)
             source=commissioned/"controller/import"
-            import_names=("manifest.json","appsettings.json","listeners.json","l4.json","traffic.pfx","traffic.password","management.pfx","management.password","ca.crt","dp.pfx","dp.password")
+            import_names=("manifest.json","appsettings.json","listeners.json","l4.json","traffic.pfx","traffic.password","management.pfx","management.password","ca.crt")
+            if not windows:import_names+=("dp.pfx","dp.password")
             for name in import_names:
                 shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
-                (source/name).chmod(0o600)
+                if not windows:(source/name).chmod(0o600)
             write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest().upper() for name in import_names})
             run([dotnet,controller,"--adc-import-bootstrap",hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()])
             active={"manifest.json":commissioned/"shared/manifest.json",
                     "appsettings.json":role/"config/appsettings.json","listeners.json":role/"config/listeners.json",
-                    "l4.json":commissioned/"gateway-l4/config/l4.json"}
-            # Serve only root-owned, non-writable engine payloads to the
-            # service accounts; never grant access to the runner workspace.
-            app_root=pathlib.Path("/opt/gatewaycore-adc-ci")
-            if app_root.exists():raise RuntimeError("Existing engine payload root")
-            app_root.mkdir(mode=0o755)
-            app_root.chmod(0o755)
-            for source_dir,dest in ((gateway,app_root/"gateway"),(l4,app_root/"l4")):
-                shutil.copytree(source_dir,dest)
-                for child in [dest,*dest.rglob("*")]:
-                    if child.is_symlink():raise RuntimeError("Linked engine payload")
-                    child.chmod(0o755 if child.is_dir() or child.stat().st_mode&0o111 else 0o644)
-            gateway=app_root/"gateway";l4=app_root/"l4"
+                    "l4.json":commissioned/("l4" if windows else "gateway-l4")/"config/l4.json"}
+            if not windows:
+                # Serve only root-owned, non-writable engine payloads.
+                app_root=pathlib.Path("/opt/gatewaycore-adc-ci")
+                if app_root.exists():raise RuntimeError("Existing engine payload root")
+                app_root.mkdir(mode=0o755)
+                app_root.chmod(0o755)
+                for source_dir,dest in ((gateway,app_root/"gateway"),(l4,app_root/"l4")):
+                    shutil.copytree(source_dir,dest)
+                    for child in [dest,*dest.rglob("*")]:
+                        if child.is_symlink():raise RuntimeError("Linked engine payload")
+                        child.chmod(0o755 if child.is_dir() or child.stat().st_mode&0o111 else 0o644)
+                gateway=app_root/"gateway";l4=app_root/"l4"
         common={"GATEWAYCORE_ADC_LISTENER_PLAN_FILE":str(active["manifest.json"]),"DOTNET_ROOT":str(pathlib.Path(dotnet).resolve().parent)}
         gw_env={**common,"ASPNETCORE_ENVIRONMENT":"Production","YARP_CONTROL_PLANE_DIR":str(engine_state),
                 "YARP_RUNTIME_CONFIG_PATH":str(active["appsettings.json"]),"YARP_LISTENERS_CONFIG_FILE":str(active["listeners.json"])}
@@ -244,10 +262,16 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             if windows:
                 import winreg
                 binary=" ".join('"'+str(x)+'"' for x in (app/(exe+".exe"),*args))
-                run(["sc.exe","create",name,"binPath=",binary,"start=","demand"])
-                created.append(name)
-                with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r"SYSTEM\CurrentControlSet\Services"+"\\"+name,0,winreg.KEY_SET_VALUE) as key:
-                    winreg.SetValueEx(key,"Environment",0,winreg.REG_MULTI_SZ,[k+"="+v for k,v in env.items()])
+                if separate:
+                    # The commissioning tool registered the fixed executable,
+                    # identity and environment; only the disposable fixture
+                    # transitions startup to demand after verified import.
+                    run(["sc.exe","config",name,"start=","demand"])
+                else:
+                    run(["sc.exe","create",name,"binPath=",binary,"start=","demand"])
+                    created.append(name)
+                    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,r"SYSTEM\CurrentControlSet\Services"+"\\"+name,0,winreg.KEY_SET_VALUE) as key:
+                        winreg.SetValueEx(key,"Environment",0,winreg.REG_MULTI_SZ,[k+"="+v for k,v in env.items()])
             else:
                 def quote(x):
                     x=str(x)
@@ -268,7 +292,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run(["systemctl","daemon-reload"])
         install(names[0],gateway,"GatewayCoreYarp",gw_env)
         install(names[1],l4,"L4Proxy",l4_env,[active["l4.json"]])
-        if separate:
+        if separate and not windows:
             import grp
             # Both engine identities belong to the shared read group. That
             # membership must not let Gateway consume an L4/shared-group
@@ -351,7 +375,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             if active[f.name].read_bytes()!=f.read_bytes():raise RuntimeError("commit bytes differ: "+f.name)
         wait(readiness,"authenticated readiness after commit")
         print("PASS: actual SCM/systemd dual-engine signed transaction, automatic rollback and positive HTTP/3",flush=True)
-        if separate:print("ADC_LINUX_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
+        if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
         for name in created:
