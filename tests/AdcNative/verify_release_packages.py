@@ -164,4 +164,52 @@ if (-not $actual.AreAccessRulesProtected -or
         assert candidate.stat().st_mode & 0o077 == 0
         assert all(entry.stat().st_mode & 0o077 == 0 for entry in candidate.rglob("*"))
     print("PASS: protected staging, invalid candidate refusal, exact signed readback and no overwrite.")
+    # Exercise actual package transaction with two independently signed
+    # complete inventories, not synthetic version markers.
+    import json
+    receipt=stage_parent/"release-selection.json"
+    def select(action,target,expected,status=0,digest=pin):
+        output=dotnet(verifier,action,stage_parent,target,trust,digest,expected,expected_status=status)
+        if output!=("ADC_RELEASE_SELECTION_COMMITTED "+target if status==0 else ""):
+            raise RuntimeError("Unexpected package selection result")
+    select("select-adc",source,"none",78,wrong_pin)
+    assert not receipt.exists()
+    select("select-adc",source,"none")
+    first=receipt.read_bytes()
+    assert json.loads(first)["current"]==source
+    select("select-adc",source,"none")
+    assert receipt.read_bytes()==first
+    # Re-sign both exact inventories for a second source. The payload bytes
+    # are deliberately distinct from their manifest; both signatures are real.
+    for package in (gateway,l4):
+        (package/"gatewaycore.integrity").unlink()
+        dotnet(fixture,"--ci-release-manifest",release_keys,package,wrong_source)
+    dotnet(verifier,"stage-adc",payload,wrong_source,trust,pin,stage_parent)
+    next_candidate=stage_parent/("candidate-"+wrong_source)
+    tampered=next_candidate/"l4"/binary.name
+    saved=tampered.read_bytes()
+    tampered.write_bytes(b"invalid executable")
+    select("select-adc",wrong_source,source,78)
+    assert receipt.read_bytes()==first
+    tampered.write_bytes(saved)
+    select("select-adc",wrong_source,"none",78)
+    assert receipt.read_bytes()==first
+    select("select-adc",wrong_source,source)
+    second=receipt.read_bytes()
+    row=json.loads(second)
+    assert row["generation"]==2 and row["current"]==wrong_source and row["previous"]==source
+    select("select-adc",wrong_source,source)
+    assert receipt.read_bytes()==second
+    select("rollback-adc",source,wrong_source)
+    restored=receipt.read_bytes()
+    row=json.loads(restored)
+    assert row["generation"]==3 and row["current"]==source and row["previous"] is None
+    select("rollback-adc",source,wrong_source)
+    assert receipt.read_bytes()==restored
+    select("rollback-adc",wrong_source,source,78)
+    assert receipt.read_bytes()==restored
+    assert (candidate/"gateway/gatewaycore.integrity").read_bytes()==staged_manifest
+    assert next_candidate.is_dir()
+    print("PASS: verified package selection, stale-state refusal, tamper refusal, durable upgrade and rollback, idempotent replay.")
+
 

@@ -119,7 +119,43 @@ internal static class PackageStage
         else Directory.CreateDirectory(path);
     }
 
-    private static void RequirePrivateDirectory(string path, bool requireProtectedDacl)
+    internal static void VerifyProtectedTree(string directory)
+    {
+        RequirePrivateDirectory(directory, false);
+        var pending = new Stack<(string Path, int Depth)>();
+        pending.Push((directory, 0));
+        var count = 0;
+        while (pending.Count != 0)
+        {
+            var (path, depth) = pending.Pop();
+            if (depth > 32) throw new InvalidDataException("Package nesting exceeds bound.");
+            RequirePrivateDirectory(path, false);
+            foreach (var child in Directory.EnumerateFileSystemEntries(path))
+            {
+                if (++count > MaxEntries) throw new InvalidDataException("Package entry bound exceeded.");
+                var attributes = File.GetAttributes(child);
+                if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                    throw new InvalidDataException("Linked or device package entry.");
+                if ((attributes & FileAttributes.Directory) != 0) pending.Push((child, depth + 1));
+                else
+                {
+                    if (OperatingSystem.IsWindows()) CheckWindowsAcl(new FileInfo(child), false);
+                    using var verified = PrivateKeyFileSecurity.OpenPrivateFileRead(child,
+                        "ADC protected candidate", requireSingleLink: true);
+                }
+            }
+            PackageSelection.FlushDirectory(path);
+        }
+    }
+
+    internal static void VerifyPrivateFile(string path)
+    {
+        if (OperatingSystem.IsWindows()) CheckWindowsAcl(new FileInfo(path), false);
+        using var verified = PrivateKeyFileSecurity.OpenPrivateFileRead(path,
+            "ADC package selection", requireSingleLink: true);
+    }
+
+    internal static void RequirePrivateDirectory(string path, bool requireProtectedDacl)
     {
         if (!Directory.Exists(path)) throw new InvalidDataException("Existing private workspace required.");
         if (OperatingSystem.IsLinux())

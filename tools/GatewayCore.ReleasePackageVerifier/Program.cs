@@ -3,10 +3,12 @@ using System.Text.Json;
 using GatewayCore.Licensing;
 
 if (!((args.Length == 5 && args[0] == "verify-adc") ||
-      (args.Length == 6 && args[0] == "stage-adc")))
+      (args.Length == 6 && args[0] == "stage-adc") ||
+      (args.Length == 6 && args[0] is "select-adc" or "rollback-adc")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       stage-adc <payload-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
+    Console.Error.WriteLine("       select-adc|rollback-adc <private-store> <target-commit> <trust-json> <trust-sha256> <expected-current-or-none>");
     return 64;
 }
 
@@ -54,8 +56,14 @@ try
     if (args[0] == "stage-adc")
     {
         var parent = Path.GetFullPath(args[5]);
-        PackageStage.Publish(root, parent, commit, VerifyPayload);
+        PackageStage.Publish(root, parent, commit, directory => VerifyPayload(directory));
         Console.WriteLine("ADC_RELEASE_PACKAGES_STAGED " + commit);
+    }
+    else if (args[0] is "select-adc" or "rollback-adc")
+    {
+        PackageSelection.Apply(root, commit, trustSha256.ToUpperInvariant(), args[5], args[0] == "rollback-adc",
+            (directory, source) => VerifyPayload(directory, source));
+        Console.WriteLine("ADC_RELEASE_SELECTION_COMMITTED " + commit);
     }
     else
     {
@@ -64,20 +72,20 @@ try
     }
     return 0;
 
-    void VerifyPayload(string payloadRoot)
+    void VerifyPayload(string payloadRoot, string? expectedCommit = null)
     {
         var entries = Directory.EnumerateFileSystemEntries(payloadRoot)
             .Select(x => Path.GetFileName(x)).OrderBy(x => x, StringComparer.Ordinal).ToArray();
         if (!entries.SequenceEqual(new[] {"gateway", "l4"}, StringComparer.Ordinal))
             throw new InvalidDataException("Expected exactly the two signed engine directories.");
-        VerifyRole(payloadRoot, "gateway", "GatewayCoreYarp");
-        VerifyRole(payloadRoot, "l4", "L4Proxy");
+        VerifyRole(payloadRoot, "gateway", "GatewayCoreYarp", expectedCommit ?? commit);
+        VerifyRole(payloadRoot, "l4", "L4Proxy", expectedCommit ?? commit);
     }
 
-    void VerifyRole(string payloadRoot, string role, string entryPoint)
+    void VerifyRole(string payloadRoot, string role, string entryPoint, string expectedCommit)
     {
         var package = Path.Combine(payloadRoot, role);
-        verifier.Verify(package, commit);
+        verifier.Verify(package, expectedCommit);
         if (!File.Exists(Path.Combine(package, entryPoint + executable)) ||
             !File.Exists(Path.Combine(package, entryPoint + ".dll")))
             throw new InvalidDataException("Release inventory lacks the expected engine entry points.");
