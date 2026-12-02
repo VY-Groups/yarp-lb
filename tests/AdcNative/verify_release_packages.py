@@ -37,10 +37,25 @@ $acl.SetAccessRuleProtection($true,$false)
 foreach($id in @($sid,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
     $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
 }
+Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
 Set-Acl -LiteralPath $p -AclObject $acl
+$actual=Get-Acl -LiteralPath $p
+if (-not $actual.AreAccessRulesProtected -or
+    $actual.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ne
+    $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)) {
+    throw 'Private staging ACL readback differs'
+}
 """
-        subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
-                       env=dict(os.environ,GC_ADC_TEST_PRIVATE_DIRECTORY=str(path)),check=True,timeout=30)
+        # The workflow runs under PowerShell 7. Do not let its inherited
+        # PSModulePath contaminate Windows PowerShell 5.1 module loading.
+        legacy = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0"
+        legacy_env = dict(os.environ, GC_ADC_TEST_PRIVATE_DIRECTORY=str(path))
+        legacy_env["PSModulePath"] = os.pathsep.join([
+            str(legacy / "Modules"),
+            str(Path(os.environ["ProgramFiles"]) / "WindowsPowerShell/Modules"),
+        ])
+        subprocess.run([str(legacy / "powershell.exe"),"-NoProfile","-NonInteractive","-Command",script],
+                       env=legacy_env,check=True,timeout=30)
     if os.name == "nt":
         private_windows(root)
     fixture = root / "fixture" / "OfflineLicensing.dll"
