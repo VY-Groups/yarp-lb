@@ -14,7 +14,7 @@ function Invoke-Dotnet([string[]]$Arguments){
 }
 function Must($ok,$message){if(-not $ok){throw $message}}
 function RoleJob($role,$command,$pin,$scope,$ok){
-    $parameters=@{Role=$role;Command=$command}
+    $parameters=@{Role=$role;Command=$command;ReleaseVerifier=$verifier;VerifierSha256=$verifierPin;ReleaseTrust=$trust;ReleaseTrustSha256=$trustPin;SourceCommit=$env:GITHUB_SHA}
     if($pin){$parameters.Pin=$pin}
     if($scope){$parameters.Scope=$scope}
     $passed=$false
@@ -40,6 +40,12 @@ try{
     $dll=Join-Path $issuer 'OfflineLicensing.dll'
     Invoke-Dotnet @($dll,'--ci-engine-key',$keys)
     Invoke-Dotnet @($dll,'--ci-release-key',$release)
+    $verifierDir=Join-Path $fixture 'independent-verifier'
+    Invoke-Dotnet @('publish','tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true','-o',$verifierDir)
+    $verifier=Join-Path $verifierDir 'GatewayCore.ReleasePackageVerifier.exe'
+    $verifierPin=(Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash
+    $trust=Join-Path $release 'release-trust.json'
+    $trustPin=(Get-FileHash -LiteralPath $trust -Algorithm SHA256).Hash
     foreach($role in @('gateway','l4')){
         $project=if($role -eq 'gateway'){'control-center/GatewayCoreYarp.csproj'}else{'engines/L4/L4Proxy.csproj'}
         $package=Join-Path $install $role
@@ -48,11 +54,37 @@ try{
             '-p:GatewayCoreReleasePackage=true',"-p:GatewayCoreReleaseTrustFile=$release\release-trust.json",
             "-p:GatewayCoreReleaseSourceCommit=$env:GITHUB_SHA")
         Invoke-Dotnet @($dll,'--ci-release-manifest',$release,$package,$env:GITHUB_SHA)
-        $exe=Join-Path $package $(if($role -eq 'gateway'){'GatewayCoreYarp.exe'}else{'L4Proxy.exe'})
-        & $exe --verify-release
-        Must ($LASTEXITCODE -eq 0) 'Signed payload refused'
     }
+    # Fixture trust pins are derived from the independently built verifier
+    # and disposable issuer, not the candidate executable.
+    & $verifier verify-installed-adc $install $env:GITHUB_SHA $trust $trustPin
+    Must ($LASTEXITCODE -eq 0) 'Independent signed payload verification refused'
     & .\ops\adc\Provision-Identities.ps1
+    function RefusePackage($verifierDigest,$trustDigest,$expected){
+        $refused=$false
+        try{
+            & .\ops\adc\Invoke-RoleLicense.ps1 -Role gateway -Command init -ReleaseVerifier $verifier -VerifierSha256 $verifierDigest -ReleaseTrust $trust -ReleaseTrustSha256 $trustDigest -SourceCommit $env:GITHUB_SHA
+        }catch{
+            if($_.Exception.Message -ne $expected){throw}
+            $refused=$true
+        }
+        Must $refused 'Untrusted package accepted'
+        foreach($name in $names){
+            $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+            Must ($service.State -eq 'Stopped' -and $service.StartMode -eq 'Disabled' -and $service.ProcessId -eq 0) 'Untrusted package changed service'
+        }
+        Must (-not (Test-Path (Join-Path $root 'gateway\config\license-job.json'))) 'Untrusted package published job'
+        Must (-not (Test-Path (Join-Path $root 'gateway\state\ControlPlane\commercial-license\installation.key'))) 'Untrusted package created identity'
+    }
+    RefusePackage ('0'*64) $trustPin 'Independent verifier digest mismatch'
+    RefusePackage $verifierPin ('0'*64) 'Independent installed package verification failed'
+    $target=Join-Path $install 'l4\gatewaycore.integrity'
+    $original=[IO.File]::ReadAllBytes($target)
+    try{
+        [IO.File]::WriteAllText($target,'invalid signature')
+        RefusePackage $verifierPin $trustPin 'Independent installed package verification failed'
+    }finally{[IO.File]::WriteAllBytes($target,$original)}
+    Write-Output 'ADC_WINDOWS_INDEPENDENT_PACKAGE_HANDOFF_REFUSALS_PASS'
     $sha=[Security.Cryptography.SHA256]::Create()
     try{$scope=([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes(('engine-ci','ci','ci' -join [char]10))))).Replace('-','')}finally{$sha.Dispose()}
     $licenses=@{}

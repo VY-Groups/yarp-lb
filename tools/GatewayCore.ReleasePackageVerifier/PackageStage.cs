@@ -119,9 +119,9 @@ internal static class PackageStage
         else Directory.CreateDirectory(path);
     }
 
-    internal static void VerifyProtectedTree(string directory)
+    internal static void VerifyProtectedTree(string directory, bool installedWindows = false)
     {
-        RequirePrivateDirectory(directory, false);
+        RequirePrivateDirectory(directory, false, installedWindows);
         var pending = new Stack<(string Path, int Depth)>();
         pending.Push((directory, 0));
         var count = 0;
@@ -129,7 +129,7 @@ internal static class PackageStage
         {
             var (path, depth) = pending.Pop();
             if (depth > 32) throw new InvalidDataException("Package nesting exceeds bound.");
-            RequirePrivateDirectory(path, false);
+            RequirePrivateDirectory(path, false, installedWindows);
             foreach (var child in Directory.EnumerateFileSystemEntries(path))
             {
                 if (++count > MaxEntries) throw new InvalidDataException("Package entry bound exceeded.");
@@ -139,7 +139,7 @@ internal static class PackageStage
                 if ((attributes & FileAttributes.Directory) != 0) pending.Push((child, depth + 1));
                 else
                 {
-                    if (OperatingSystem.IsWindows()) CheckWindowsAcl(new FileInfo(child), false);
+                    if (OperatingSystem.IsWindows()) CheckWindowsAcl(new FileInfo(child), false, installedWindows);
                     using var verified = PrivateKeyFileSecurity.OpenPrivateFileRead(child,
                         "ADC protected candidate", requireSingleLink: true);
                 }
@@ -155,7 +155,15 @@ internal static class PackageStage
             "ADC package selection", requireSingleLink: true);
     }
 
-    internal static void RequirePrivateDirectory(string path, bool requireProtectedDacl)
+    [SupportedOSPlatform("windows")]
+    internal static void VerifyInstalledWindowsTree(string directory)
+    {
+        // The parent can otherwise rename/delete the complete package tree.
+        CheckWindowsAcl(new DirectoryInfo(Path.GetDirectoryName(directory)!), false, true);
+        VerifyProtectedTree(directory, installedWindows: true);
+    }
+
+    internal static void RequirePrivateDirectory(string path, bool requireProtectedDacl, bool installedWindows = false)
     {
         if (!Directory.Exists(path)) throw new InvalidDataException("Existing private workspace required.");
         if (OperatingSystem.IsLinux())
@@ -165,12 +173,12 @@ internal static class PackageStage
             for (var current = new DirectoryInfo(path); current is not null; current = current.Parent)
                 if ((current.Attributes & FileAttributes.ReparsePoint) != 0)
                     throw new InvalidDataException("Linked staging ancestor.");
-            CheckWindowsAcl(new DirectoryInfo(path), requireProtectedDacl);
+            CheckWindowsAcl(new DirectoryInfo(path), requireProtectedDacl, installedWindows);
         }
     }
 
     [SupportedOSPlatform("windows")]
-    private static void CheckWindowsAcl(FileSystemInfo path, bool requireProtected)
+    private static void CheckWindowsAcl(FileSystemInfo path, bool requireProtected, bool allowReadOnly = false)
     {
         using var identity = WindowsIdentity.GetCurrent();
         var ownerSid = identity.User ?? throw new InvalidDataException("Unknown installer identity.");
@@ -187,8 +195,16 @@ internal static class PackageStage
             throw new InvalidDataException("Unprotected staging ownership or DACL.");
         var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
         if (rules.Count == 0) throw new InvalidDataException("Missing staging DACL.");
+        const FileSystemRights readOnly = FileSystemRights.ReadAndExecute | FileSystemRights.Synchronize;
         foreach (FileSystemAccessRule rule in rules)
-            if (rule.AccessControlType == AccessControlType.Allow && !trusted.Contains(rule.IdentityReference.Value))
-                throw new InvalidDataException("Unexpected staging principal.");
+        {
+            if (rule.AccessControlType != AccessControlType.Allow || trusted.Contains(rule.IdentityReference.Value)) continue;
+            // Inherited creator-owner templates are not effective on this
+            // object; descendants are separately checked against actual ACLs.
+            if (allowReadOnly &&
+                ((rule.PropagationFlags & PropagationFlags.InheritOnly) != 0 ||
+                 (rule.FileSystemRights & ~readOnly) == 0)) continue;
+            throw new InvalidDataException("Unexpected package write principal.");
+        }
     }
 }

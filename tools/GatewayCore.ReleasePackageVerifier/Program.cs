@@ -2,11 +2,12 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using GatewayCore.Licensing;
 
-if (!((args.Length == 5 && args[0] == "verify-adc") ||
+if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc") ||
       (args.Length == 6 && args[0] == "stage-adc") ||
       (args.Length == 6 && args[0] is "select-adc" or "rollback-adc")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
+    Console.Error.WriteLine("       verify-installed-adc <fixed-Windows-install-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       stage-adc <payload-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
     Console.Error.WriteLine("       select-adc|rollback-adc <private-store> <target-commit> <trust-json> <trust-sha256> <expected-current-or-none>");
     return 64;
@@ -67,6 +68,14 @@ try
     }
     else
     {
+        if (args[0] == "verify-installed-adc")
+        {
+            if (!OperatingSystem.IsWindows()) throw new InvalidDataException("Windows installed package required.");
+            var fixedRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GatewayCore", "ADC");
+            if (!string.Equals(root, fixedRoot, StringComparison.OrdinalIgnoreCase))
+                throw new InvalidDataException("Unexpected installed package path.");
+            PackageStage.VerifyInstalledWindowsTree(root);
+        }
         VerifyPayload(root);
         Console.WriteLine("ADC_RELEASE_PACKAGES_VERIFIED " + commit);
     }

@@ -5,7 +5,12 @@ param(
     [Parameter(Mandatory)][ValidateSet('gateway','l4')][string]$Role,
     [Parameter(Mandatory)][ValidateSet('init','request','import','verify')][string]$Command,
     [ValidatePattern('^[A-F0-9]{64}$')][string]$Pin,
-    [ValidatePattern('^[A-F0-9]{64}$')][string]$Scope
+    [ValidatePattern('^[A-F0-9]{64}$')][string]$Scope,
+    [Parameter(Mandatory)][string]$ReleaseVerifier,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$VerifierSha256,
+    [Parameter(Mandatory)][string]$ReleaseTrust,
+    [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ReleaseTrustSha256,
+    [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit
 )
 $ErrorActionPreference='Stop'
 $root=Join-Path $env:ProgramData 'GatewayCoreADC'
@@ -37,10 +42,83 @@ if(-not $service -or $service.StartName -ne ('NT SERVICE\'+$name) -or
    $service.PathName -ne $expected){throw 'Expected exact disabled commissioned service'}
 if(Test-Path -LiteralPath $job){throw 'Interrupted licensing job: keep disabled and reconcile before retry'}
 if(Test-Path -LiteralPath $result){throw 'Existing job receipt'}
-# Do not publish an operation unless the normal runtime service environment
-# is already fixed and the installed commercial package is verified.
-& $exe --verify-release | Out-Null
-if($LASTEXITCODE -ne 0){throw 'Engine package integrity check failed'}
+# The verifier must be a separately approved self-contained single-file
+# executable. Do not execute a candidate engine as an elevated verifier.
+# Copy the exact pinned bytes into an isolated administrator-only directory,
+# so dependency lookup and native bundle extraction cannot use payload paths.
+$install=Join-Path $env:ProgramFiles 'GatewayCore\ADC'
+$controller=Join-Path $root 'controller'
+foreach($inputPath in @($ReleaseVerifier,$ReleaseTrust)){
+    if(-not [IO.Path]::IsPathRooted($inputPath)){throw 'Absolute release authority path required'}
+    Check-Path $inputPath
+    $full=[IO.Path]::GetFullPath($inputPath)
+    if($full.StartsWith($install+'\',[StringComparison]::OrdinalIgnoreCase) -or
+       -not (Test-Path -LiteralPath $full -PathType Leaf)){throw 'Independent release authority required'}
+}
+Check-Path $controller
+$trusted=@('S-1-5-32-544','S-1-5-18')
+$controllerAcl=Get-Acl -LiteralPath $controller
+if(-not $controllerAcl.AreAccessRulesProtected -or
+   $controllerAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Unprotected controller authority'}
+foreach($rule in $controllerAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+    if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted){throw 'Unexpected controller principal'}
+}
+$scratch=Join-Path $controller ('verifier-'+[Guid]::NewGuid().ToString('N'))
+$acl=[Security.AccessControl.DirectorySecurity]::new()
+$acl.SetAccessRuleProtection($true,$false)
+$acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+foreach($sid in $trusted){
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+        [Security.Principal.SecurityIdentifier]::new($sid),'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+}
+if(Test-Path -LiteralPath $scratch){throw 'Existing verifier workspace'}
+[IO.Directory]::CreateDirectory($scratch,$acl)|Out-Null
+try{
+    $actual=Get-Acl -LiteralPath $scratch
+    if(-not $actual.AreAccessRulesProtected -or $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){
+        throw 'Unprotected verifier workspace'
+    }
+    foreach($rule in $actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+        if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted){throw 'Unexpected verifier principal'}
+    }
+    $pinnedExe=Join-Path $scratch 'GatewayCore.ReleasePackageVerifier.exe'
+    $source=[IO.File]::Open([IO.Path]::GetFullPath($ReleaseVerifier),'Open','Read','Read')
+    try{
+        if($source.Length -le 0 -or $source.Length -gt 536870912){throw 'Invalid independent verifier size'}
+        $dest=[IO.File]::Open($pinnedExe,'CreateNew','Write','None')
+        try{$source.CopyTo($dest);$dest.Flush($true)}finally{$dest.Dispose()}
+    }finally{$source.Dispose()}
+    if((Get-FileHash -LiteralPath $pinnedExe -Algorithm SHA256).Hash -cne $VerifierSha256.ToUpperInvariant()){
+        throw 'Independent verifier digest mismatch'
+    }
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=$pinnedExe
+    $info.Arguments='verify-installed-adc "{0}" {1} "{2}" {3}' -f $install,$SourceCommit,[IO.Path]::GetFullPath($ReleaseTrust),$ReleaseTrustSha256
+    $info.WorkingDirectory=$scratch
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true
+    $info.RedirectStandardError=$true
+    $info.EnvironmentVariables.Clear()
+    $info.EnvironmentVariables['SystemRoot']=$env:SystemRoot
+    $info.EnvironmentVariables['PATH']=(Join-Path $env:SystemRoot 'System32')
+    $info.EnvironmentVariables['ProgramFiles']=$env:ProgramFiles
+    $info.EnvironmentVariables['TEMP']=$scratch
+    $info.EnvironmentVariables['TMP']=$scratch
+    $info.EnvironmentVariables['DOTNET_BUNDLE_EXTRACT_BASE_DIR']=$scratch
+    $process=[Diagnostics.Process]::Start($info)
+    try{
+        $stdout=$process.StandardOutput.ReadToEndAsync()
+        $stderr=$process.StandardError.ReadToEndAsync()
+        if(-not $process.WaitForExit(120000)){$process.Kill();$process.WaitForExit();throw 'Independent package verification timed out'}
+        if($process.ExitCode -ne 0 -or $stdout.GetAwaiter().GetResult().Trim() -cne ('ADC_RELEASE_PACKAGES_VERIFIED '+$SourceCommit)){
+            throw 'Independent installed package verification failed'
+        }
+        $null=$stderr.GetAwaiter().GetResult()
+    }finally{$process.Dispose()}
+}finally{
+    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
+}
 $body=[ordered]@{command=$Command;nonce=$nonce;pin=$(if($Pin){$Pin}else{$null});scope=$(if($Scope){$Scope}else{$null})}
 $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($body | ConvertTo-Json -Compress))
 $file=[IO.File]::Open($job,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
