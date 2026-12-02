@@ -468,6 +468,31 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             if active[f.name].read_bytes()!=f.read_bytes():raise RuntimeError("commit bytes differ: "+f.name)
         wait(readiness,"authenticated readiness after commit")
         print("PASS: actual SCM/systemd dual-engine signed transaction, automatic rollback and positive HTTP/3",flush=True)
+        # Backend/object-only updates must travel through exactly the same
+        # signed coordinator, four-file backup and real socket readiness.
+        original={name:f.read_bytes() for name,f in active.items()}
+        def object_candidate(bad_port=None):
+            for name,data in original.items():(candidate/name).write_bytes(data)
+            gateway_obj=json.loads(original["appsettings.json"])
+            gateway_obj["ReverseProxy"]["Clusters"]["backend"]["Destinations"]["a"]["Metadata"]={"Weight":"2"}
+            l4_obj=json.loads(original["l4.json"])
+            l4_obj["Tcp"][0]["Backends"][0]["Weight"]=2
+            if bad_port is not None:l4_obj["Tcp"][0]["Backends"][0]["Port"]=bad_port
+            write(candidate/"appsettings.json",gateway_obj)
+            write(candidate/"l4.json",l4_obj)
+        with bound() as unavailable:
+            object_candidate(unavailable.getsockname()[1])
+            invoke("rollback",4);verify_restored()
+        object_candidate()
+        invoke("commit",5)
+        for f in candidate.iterdir():
+            if active[f.name].read_bytes()!=f.read_bytes():
+                raise RuntimeError("Same-socket commit bytes differ: "+f.name)
+        for name in ("manifest.json","listeners.json"):
+            if active[name].read_bytes()!=original[name]:
+                raise RuntimeError("Same-socket deployment altered listener definition")
+        wait(readiness,"authenticated readiness after same-socket backend update")
+        print("ADC_NATIVE_SAME_SOCKET_BACKEND_UPDATE_ROLLBACK_PASS",flush=True)
         if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if separate:
             boot_state=state/"journal"/"boot-interrupted"

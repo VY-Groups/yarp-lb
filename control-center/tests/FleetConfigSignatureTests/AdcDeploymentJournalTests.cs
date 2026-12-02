@@ -80,6 +80,31 @@ internal static class AdcDeploymentJournalTests
             j.Advance(id2,2,v,c,new(after,true,true));
             Must(new AdcDeploymentJournal(dir).Read()?.Evidence?.Snapshot==after,"verified commit survives reopen");
             Reject(()=>j.Advance(id2,2,c,r),"terminal state cannot be rewritten");
+            const string objectTx="rollout_3123456789ABCDEF01234567";
+            Reject(()=>j.Begin(objectTx,3,afterPlan,afterPlan,[],after,after),"exact no-op remains refused");
+            Reject(()=>j.Begin(objectTx,3,afterPlan,afterPlan,[],after,
+                after with { ManifestBytesSha256=new string('A',64),L4ConfigSha256=new string('A',64) }),
+                "same-plan change cannot replace manifest bytes");
+            Reject(()=>j.Begin(objectTx,3,afterPlan,afterPlan,[],after,
+                after with { GatewayListenerSettingsSha256=new string('A',64),L4ConfigSha256=new string('A',64) }),
+                "same-plan change cannot replace listener settings");
+            var objectAfter=after with { GatewayConfigSha256=new string('1',64),L4ConfigSha256=new string('2',64) };
+            j.Begin(objectTx,3,afterPlan,afterPlan,[],after,objectAfter);
+            j.Advance(objectTx,3,p,a);
+            j.Advance(objectTx,3,a,v);
+            j.Advance(objectTx,3,v,r);
+            j=new AdcDeploymentJournal(dir);
+            Reject(()=>j.Advance(objectTx,3,r,b,new(objectAfter,true,true)),"same-plan rollback requires old engine hashes");
+            j.Advance(objectTx,3,r,b,new(after,true,true));
+            Must(j.Read()?.Evidence?.Snapshot==after,"same-socket engine configuration rollback verified");
+            const string objectCommit="rollout_4123456789ABCDEF01234567";
+            j.Begin(objectCommit,4,afterPlan,afterPlan,[],after,objectAfter);
+            j.Advance(objectCommit,4,p,a);
+            j.Advance(objectCommit,4,a,v);
+            Reject(()=>j.Advance(objectCommit,4,v,c,new(after,true,true)),"same-plan commit requires new engine hashes");
+            j.Advance(objectCommit,4,v,c,new(objectAfter,true,true));
+            Must(j.Read()?.Evidence?.Snapshot==objectAfter,"same-socket engine configuration commit verified");
+
             using(var competing = new FileStream(Path.Combine(dir,"adc-deployment.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None))
                 Reject(()=>j.Read(),"concurrent journal owner blocks read/modify/write");
             if (OperatingSystem.IsWindows())

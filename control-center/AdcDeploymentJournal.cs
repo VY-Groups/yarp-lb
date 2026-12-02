@@ -124,6 +124,15 @@ internal sealed class AdcDeploymentJournal
         FleetRolloutJournal.IsDigest(value.L4ConfigSha256) && FleetRolloutJournal.IsDigest(value.ApprovedRevision) &&
         FleetRolloutJournal.IsDigest(value.ManifestBytesSha256) &&
         (value.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(value.GatewayListenerSettingsSha256));
+    // Same-socket transactions may update reviewed engine configuration,
+    // but must not smuggle a raw manifest or listener-settings replacement
+    // under an unchanged normalized plan. Exact no-op remains invalid.
+    internal static bool IsReversibleChange(Snapshot before,Snapshot after) =>
+        before.PlanSha256 != after.PlanSha256 ||
+        (before.ManifestBytesSha256 == after.ManifestBytesSha256 &&
+         before.GatewayListenerSettingsSha256 == after.GatewayListenerSettingsSha256 &&
+         (before.GatewayConfigSha256 != after.GatewayConfigSha256 ||
+          before.L4ConfigSha256 != after.L4ConfigSha256));
     private static bool Confirmed(Observation? evidence, Snapshot expected) =>
         evidence is { GatewayReady: true, L4Ready: true } && evidence.Snapshot == expected;
     private static bool Terminal(Phase phase) => phase is Phase.Committed or Phase.RolledBack;
@@ -134,7 +143,7 @@ internal sealed class AdcDeploymentJournal
             value.Sequence <= 0 || !Enum.IsDefined(value.Phase) || !Valid(value.Before) || !Valid(value.After) ||
             (value.Schema==3) != (value.Before.GatewayListenerSettingsSha256 is not null) ||
             (value.Schema==3) != (value.After.GatewayListenerSettingsSha256 is not null) ||
-            value.Before.PlanSha256 == value.After.PlanSha256 ||
+            !IsReversibleChange(value.Before,value.After) ||
             value.Before.ApprovedRevision != value.After.ApprovedRevision ||
             (value.Phase == Phase.Committed ? !Confirmed(value.Evidence, value.After) :
              value.Phase == Phase.RolledBack ? !Confirmed(value.Evidence, value.Before) : value.Evidence is not null))
@@ -189,7 +198,7 @@ internal sealed class AdcDeploymentJournal
         IEnumerable<string> approvedRouteReferences, Snapshot before, Snapshot after)
     {
         var receipt = candidate.DescribeTransition(current, approvedRouteReferences);
-        if (!receipt.RollbackPlanCompatible || !receipt.RequiresServiceRestart ||
+        if (!receipt.RollbackPlanCompatible || !IsReversibleChange(before,after) ||
             receipt.ActivePlanSha256 != before.PlanSha256 || receipt.CandidatePlanSha256 != after.PlanSha256)
             throw new InvalidDataException("Deployment snapshots do not match a reversible listener transition.");
         var next = new State(before.GatewayListenerSettingsSha256 is null ? 2 : 3,
