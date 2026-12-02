@@ -178,7 +178,7 @@ internal static class AdcNativeDualEngineAcceptance
                 using(var file=new FileStream(lockPath,new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,
                     UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite}))file.Flush(true);
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
-            Write(policyPath,new {schema=1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
+            Write(policyPath,new {schema=separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=Files(config),candidate=Files(candidate),grantFile=grantPath,
                 gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
