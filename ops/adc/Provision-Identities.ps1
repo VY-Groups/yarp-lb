@@ -3,7 +3,9 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param()
+param(
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$CommercialSourceCommit
+)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:ProgramData 'GatewayCoreADC'
 $install = Join-Path $env:ProgramFiles 'GatewayCore\ADC'
@@ -102,6 +104,26 @@ foreach ($name in $names) {
 }
 foreach ($file in @($gateway,$l4)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Verified engine payload must already be installed' }
+}
+# Only independently authenticated, protected staged payloads may reach this gate.
+# A self-verifying executable is not an external trust root.
+if ($PSBoundParameters.ContainsKey('CommercialSourceCommit')) {
+    if ($CommercialSourceCommit -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid approved commercial source' }
+    $expected = "COMMERCIAL_RELEASE_INTEGRITY_PASS $CommercialSourceCommit"
+    foreach ($file in @($gateway,$l4)) {
+        $manifest = Join-Path (Split-Path -Parent $file) 'gatewaycore.integrity'
+        Assert-Ordinary $manifest
+        if (-not (Test-Path -LiteralPath $manifest -PathType Leaf)) {
+            throw 'Commercial engine package verification or approved source mismatch'
+        }
+    }
+    foreach ($file in @($gateway,$l4)) {
+        $result = @(& $file --verify-release)
+        $code = $LASTEXITCODE
+        if ($code -ne 0 -or $result.Count -ne 1 -or ([string]$result[0]).Trim() -cne $expected) {
+            throw 'Commercial engine package verification or approved source mismatch'
+        }
+    }
 }
 $created = @()
 try {

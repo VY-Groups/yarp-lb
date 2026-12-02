@@ -10,6 +10,19 @@ try {
     New-Item -ItemType Directory -Path $install | Out-Null
     Copy-Item -Recurse -LiteralPath 'artifacts/adc-provision/gateway' -Destination $install
     Copy-Item -Recurse -LiteralPath 'artifacts/adc-provision/l4' -Destination $install
+    # Ordinary CI binaries must not be accepted by the commercial installer
+    # preflight, and rejection must occur before SCM or storage changes.
+    $refused=$false
+    try {
+        & .\ops\adc\Provision-Identities.ps1 -CommercialSourceCommit ('0'*40)
+    } catch {
+        if ($_.Exception.Message -notmatch 'Commercial engine package verification or approved source mismatch') { throw }
+        $refused=$true
+    }
+    if (-not $refused -or (Test-Path $root)) { throw 'Commercial preflight failed open or mutated state' }
+    foreach ($n in $names) {
+        if (Get-Service $n -ErrorAction SilentlyContinue) { throw 'Commercial preflight registered a service' }
+    }
     & .\ops\adc\Provision-Identities.ps1
     $g=([Security.Principal.NTAccount]::new('NT SERVICE\GatewayCoreYarp')).Translate([Security.Principal.SecurityIdentifier]).Value
     $l=([Security.Principal.NTAccount]::new('NT SERVICE\GatewayCoreL4')).Translate([Security.Principal.SecurityIdentifier]).Value

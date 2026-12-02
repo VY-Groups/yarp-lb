@@ -4,6 +4,18 @@ set -euo pipefail
 root=/var/lib/gatewaycore-adc
 gw=gateway-gateway
 l4=gateway-l4
+# The absent commercial payload must fail closed before provisioning anything.
+if output=$(bash ops/adc/provision-identities.sh --commercial-source-commit "$(printf '%040d' 0)" 2>&1); then
+    echo 'Missing commercial payload accepted' >&2; exit 1
+fi
+[[ "$output" == *'Commercial engine package verification or approved source mismatch'* ]]
+[[ ! -e "$root" && ! -L "$root" ]]
+for account in "$gw" "$l4"; do
+    if getent passwd "$account" >/dev/null || getent group "$account" >/dev/null; then
+        echo 'Commercial preflight mutated identity state' >&2; exit 1
+    fi
+done
+if getent group gateway-adc-read >/dev/null; then exit 1; fi
 bash ops/adc/provision-identities.sh
 # Disposable files only; no actual credentials.
 printf test > "$root/shared/manifest.json"
