@@ -1,0 +1,158 @@
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using GatewayCore.Gslb.Contracts;
+
+// Staging is deliberately separate from service registration, activation and
+// upgrade. Run only the independently authenticated verifier/installer, never
+// a candidate executable, with an operator-protected extraction directory.
+internal static class PackageStage
+{
+    private const int MaxEntries = 80000;
+    private const long MaxBytes = 16L * 1024 * 1024 * 1024;
+    private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
+    private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+
+    internal static void Publish(string source, string parent, string commit, Action<string> verify)
+    {
+        if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())
+            throw new PlatformNotSupportedException();
+        source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
+        parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent));
+        RequirePrivateDirectory(source, false);
+        RequirePrivateDirectory(parent, true);
+        var relative = Path.GetRelativePath(source, parent);
+        if (!Path.IsPathFullyQualified(relative) && relative != ".." &&
+            !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
+            throw new InvalidDataException("Staging parent must be outside the input payload.");
+        var destination = Path.Combine(parent, "candidate-" + commit);
+        if (Path.Exists(destination) || new FileInfo(destination).LinkTarget is not null)
+            throw new InvalidDataException("Existing candidate refused.");
+        var temporary = Path.Combine(parent, ".adc-stage-" + Guid.NewGuid().ToString("N"));
+        var created = false;
+        try
+        {
+            CreateDirectory(temporary);
+            created = true;
+            RequirePrivateDirectory(temporary, false);
+            var entries = 0;
+            long bytes = 0;
+            CopyTree(source, temporary, 0, ref entries, ref bytes);
+            // Recheck both inventories with the same independently pinned
+            // trust, including every copied byte, before publishing a name.
+            verify(source);
+            verify(temporary);
+            RequirePrivateDirectory(parent, true);
+            Directory.Move(temporary, destination); // no overwrite
+            created = false;
+            RequirePrivateDirectory(destination, false);
+            verify(destination);
+        }
+        finally
+        {
+            // Only the random directory created by this invocation is
+            // eligible for cleanup; never delete an existing candidate.
+            if (created) Directory.Delete(temporary, recursive: true);
+        }
+    }
+
+    private static void CopyTree(string source, string destination, int depth,
+        ref int entries, ref long bytes)
+    {
+        if (depth > 32) throw new InvalidDataException("Package directory nesting exceeds bound.");
+        if (OperatingSystem.IsLinux())
+            PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory(source, "ADC source package");
+        else if (OperatingSystem.IsWindows())
+            CheckWindowsAcl(new DirectoryInfo(source), false);
+        foreach (var item in Directory.EnumerateFileSystemEntries(source))
+        {
+            if (++entries > MaxEntries) throw new InvalidDataException("Package entry bound exceeded.");
+            var name = Path.GetFileName(item);
+            if (name.Length is < 1 or > 120 || name is "." or ".." || name.EndsWith('.') ||
+                name.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('.' or '-' or '_' or '+')))
+                throw new InvalidDataException("Invalid package filename.");
+            var target = Path.Combine(destination, name);
+            var attributes = File.GetAttributes(item);
+            if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Device)) != 0)
+                throw new InvalidDataException("Linked or device package entry.");
+            if ((attributes & FileAttributes.Directory) != 0)
+            {
+                CreateDirectory(target);
+                CopyTree(item, target, depth + 1, ref entries, ref bytes);
+                continue;
+            }
+            if (OperatingSystem.IsWindows()) CheckWindowsAcl(new FileInfo(item), false);
+            // Same-handle checks reject special files, symlinks and hardlinks;
+            // input extraction must not grant other principals write/execute.
+            using var input = PrivateKeyFileSecurity.OpenPrivateFileRead(item,
+                "ADC extracted package file", allowGroupOrOtherRead: true, requireSingleLink: true);
+            var length = input.Length;
+            if (length < 0 || length > 2L * 1024 * 1024 * 1024 || length > MaxBytes - bytes)
+                throw new InvalidDataException("Package byte bound exceeded.");
+            var options = new FileStreamOptions { Mode=FileMode.CreateNew, Access=FileAccess.Write, Share=FileShare.None };
+            if (OperatingSystem.IsLinux())
+            {
+                var engine = depth == 1 && (name == "GatewayCoreYarp" || name == "L4Proxy");
+                options.UnixCreateMode = PrivateFile | (engine ? UnixFileMode.UserExecute : 0);
+            }
+            using var output = new FileStream(target, options);
+            var remaining = length;
+            var buffer = new byte[65536];
+            while (remaining != 0)
+            {
+                var count = input.Read(buffer, 0, (int)Math.Min(remaining, buffer.Length));
+                if (count == 0) throw new EndOfStreamException("Package source shortened.");
+                output.Write(buffer, 0, count);
+                remaining -= count;
+            }
+            if (input.ReadByte() != -1) throw new InvalidDataException("Package source grew.");
+            output.Flush(true);
+            bytes += length;
+        }
+    }
+
+    private static void CreateDirectory(string path)
+    {
+        if (Path.Exists(path) || new FileInfo(path).LinkTarget is not null)
+            throw new InvalidDataException("Existing stage entry refused.");
+        if (OperatingSystem.IsLinux()) Directory.CreateDirectory(path, PrivateDirectory);
+        else Directory.CreateDirectory(path);
+    }
+
+    private static void RequirePrivateDirectory(string path, bool requireProtectedDacl)
+    {
+        if (!Directory.Exists(path)) throw new InvalidDataException("Existing private workspace required.");
+        if (OperatingSystem.IsLinux())
+            PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(path, "ADC package workspace");
+        else if (OperatingSystem.IsWindows())
+        {
+            for (var current = new DirectoryInfo(path); current is not null; current = current.Parent)
+                if ((current.Attributes & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException("Linked staging ancestor.");
+            CheckWindowsAcl(new DirectoryInfo(path), requireProtectedDacl);
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void CheckWindowsAcl(FileSystemInfo path, bool requireProtected)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        var ownerSid = identity.User ?? throw new InvalidDataException("Unknown installer identity.");
+        var trusted = new HashSet<string>(StringComparer.Ordinal)
+            {ownerSid.Value, "S-1-5-18", "S-1-5-32-544"};
+        FileSystemSecurity security = path switch
+        {
+            DirectoryInfo directory => directory.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access),
+            FileInfo file => file.GetAccessControl(AccessControlSections.Owner | AccessControlSections.Access),
+            _ => throw new InvalidDataException("Unknown staging entry.")
+        };
+        if (security.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner ||
+            !trusted.Contains(owner.Value) || (requireProtected && !security.AreAccessRulesProtected))
+            throw new InvalidDataException("Unprotected staging ownership or DACL.");
+        var rules = security.GetAccessRules(true, true, typeof(SecurityIdentifier));
+        if (rules.Count == 0) throw new InvalidDataException("Missing staging DACL.");
+        foreach (FileSystemAccessRule rule in rules)
+            if (rule.AccessControlType == AccessControlType.Allow && !trusted.Contains(rule.IdentityReference.Value))
+                throw new InvalidDataException("Unexpected staging principal.");
+    }
+}

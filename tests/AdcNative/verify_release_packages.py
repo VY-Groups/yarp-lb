@@ -25,6 +25,24 @@ source = os.environ["GITHUB_SHA"]
 wrong_source = ("1" if source.startswith("0") else "0") + source[1:]
 with tempfile.TemporaryDirectory(prefix="adc-release-ci-") as directory:
     root = Path(directory)
+    def private_windows(path):
+        # Create the same private DACL expected from an authenticated installer.
+        script = """
+$ErrorActionPreference='Stop'
+$p=$env:GC_ADC_TEST_PRIVATE_DIRECTORY
+$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl=[Security.AccessControl.DirectorySecurity]::new()
+$acl.SetOwner($sid)
+$acl.SetAccessRuleProtection($true,$false)
+foreach($id in @($sid,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))) {
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($id,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+}
+Set-Acl -LiteralPath $p -AclObject $acl
+"""
+        subprocess.run(["powershell.exe","-NoProfile","-NonInteractive","-Command",script],
+                       env=dict(os.environ,GC_ADC_TEST_PRIVATE_DIRECTORY=str(path)),check=True,timeout=30)
+    if os.name == "nt":
+        private_windows(root)
     fixture = root / "fixture" / "OfflineLicensing.dll"
     verifier = root / "verifier" / "GatewayCore.ReleasePackageVerifier.dll"
     dotnet("build", "tests/OfflineLicensing/OfflineLicensing.csproj", "-c", "Release", "-o", fixture.parent)
@@ -82,3 +100,37 @@ with tempfile.TemporaryDirectory(prefix="adc-release-ci-") as directory:
     unexpected.unlink()
     verify()
     print("PASS: both signed commercial inventories, source and trust pins, modified binary, invalid manifest and extra file.")
+    # Stage real, signed packages without ever running candidate executables.
+    # Extraction is private and no other identity may modify its contents.
+    stage_parent = root / "stage"
+    stage_parent.mkdir(mode=0o700)
+    if os.name == "nt":
+        private_windows(stage_parent)
+    else:
+        payload.chmod(0o700)
+        for entry in payload.rglob("*"):
+            entry.chmod(0o700 if entry.is_dir() or entry.name in ("GatewayCoreYarp","L4Proxy") else 0o600)
+    candidate = stage_parent / ("candidate-" + source)
+    def stage(digest=pin,status=0):
+        output=dotnet(verifier,"stage-adc",payload,source,trust,digest,stage_parent,expected_status=status)
+        expected="ADC_RELEASE_PACKAGES_STAGED "+source if status==0 else ""
+        if output!=expected: raise RuntimeError("Unexpected staging output")
+    stage(digest=wrong_pin,status=78)
+    assert not list(stage_parent.iterdir())
+    unexpected.write_bytes(b"unexpected payload")
+    if os.name!="nt": unexpected.chmod(0o600)
+    stage(status=78)
+    assert not list(stage_parent.iterdir())
+    unexpected.unlink()
+    stage()
+    assert candidate.is_dir()
+    assert dotnet(verifier,"verify-adc",candidate,source,trust,pin)=="ADC_RELEASE_PACKAGES_VERIFIED "+source
+    staged_manifest=(candidate/"gateway/gatewaycore.integrity").read_bytes()
+    stage(status=78)
+    assert (candidate/"gateway/gatewaycore.integrity").read_bytes()==staged_manifest
+    assert list(stage_parent.iterdir())==[candidate]
+    if os.name!="nt":
+        assert candidate.stat().st_mode & 0o077 == 0
+        assert all(entry.stat().st_mode & 0o077 == 0 for entry in candidate.rglob("*"))
+    print("PASS: protected staging, invalid candidate refusal, exact signed readback and no overwrite.")
+

@@ -2,9 +2,11 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using GatewayCore.Licensing;
 
-if (args.Length != 5 || args[0] != "verify-adc")
+if (!((args.Length == 5 && args[0] == "verify-adc") ||
+      (args.Length == 6 && args[0] == "stage-adc")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
+    Console.Error.WriteLine("       stage-adc <payload-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
     return 64;
 }
 
@@ -49,14 +51,32 @@ try
     }
     var verifier = new ReleaseIntegrityVerifier(keys);
     var executable = OperatingSystem.IsWindows() ? ".exe" : "";
-    VerifyRole("gateway", "GatewayCoreYarp");
-    VerifyRole("l4", "L4Proxy");
-    Console.WriteLine("ADC_RELEASE_PACKAGES_VERIFIED " + commit);
+    if (args[0] == "stage-adc")
+    {
+        var parent = Path.GetFullPath(args[5]);
+        PackageStage.Publish(root, parent, commit, VerifyPayload);
+        Console.WriteLine("ADC_RELEASE_PACKAGES_STAGED " + commit);
+    }
+    else
+    {
+        VerifyPayload(root);
+        Console.WriteLine("ADC_RELEASE_PACKAGES_VERIFIED " + commit);
+    }
     return 0;
 
-    void VerifyRole(string role, string entryPoint)
+    void VerifyPayload(string payloadRoot)
     {
-        var package = Path.Combine(root, role);
+        var entries = Directory.EnumerateFileSystemEntries(payloadRoot)
+            .Select(x => Path.GetFileName(x)).OrderBy(x => x, StringComparer.Ordinal).ToArray();
+        if (!entries.SequenceEqual(new[] {"gateway", "l4"}, StringComparer.Ordinal))
+            throw new InvalidDataException("Expected exactly the two signed engine directories.");
+        VerifyRole(payloadRoot, "gateway", "GatewayCoreYarp");
+        VerifyRole(payloadRoot, "l4", "L4Proxy");
+    }
+
+    void VerifyRole(string payloadRoot, string role, string entryPoint)
+    {
+        var package = Path.Combine(payloadRoot, role);
         verifier.Verify(package, commit);
         if (!File.Exists(Path.Combine(package, entryPoint + executable)) ||
             !File.Exists(Path.Combine(package, entryPoint + ".dll")))

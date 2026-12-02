@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../../src/GatewayCore.Licensing/GatewayCore.Licensing.csproj" />
+    <Compile Include="../../engines/GslbHealthContracts/PrivateKeyFileSecurity.cs" Link="PrivateKeyFileSecurity.cs" />
   </ItemGroup>
 </Project>
