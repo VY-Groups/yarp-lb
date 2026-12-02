@@ -260,7 +260,36 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 if not app.is_absolute() or any(c.isspace() or c in '%"\\' for c in str(app)):
                     raise RuntimeError("unsupported systemd working directory")
                 unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in (dotnet,app/(exe+".dll"),*args))+"\n"
-                unit+="".join("Environment="+quote(k+"="+v)+"\n" for k,v in env.items())
+                # systemd exposes unit Environment values via its manager API.
+                # Construct only public settings and credential *file paths*
+                # from the fixture's fixed layout. Never serialize an arbitrary
+                # environment dictionary (which could later contain credentials).
+                public_environment=[
+                    ("GATEWAYCORE_ADC_LISTENER_PLAN_FILE",active["manifest.json"]),
+                    ("DOTNET_ROOT",pathlib.Path(dotnet).resolve().parent),
+                ]
+                if name==names[0]:
+                    public_environment.extend([
+                        ("ASPNETCORE_ENVIRONMENT","Production"),
+                        ("YARP_CONTROL_PLANE_DIR",engine_state),
+                        ("YARP_RUNTIME_CONFIG_PATH",active["appsettings.json"]),
+                        ("YARP_LISTENERS_CONFIG_FILE",active["listeners.json"]),
+                        ("YARP_LINUX_DP_CERT_PFX_PATH",engine_secrets/"dp.pfx"),
+                        ("YARP_LINUX_DP_CERT_PASSWORD_FILE",engine_secrets/"dp.password"),
+                    ])
+                    if separate:
+                        public_environment.append(("GATEWAYCORE_ADC_MANAGED_RUNTIME","1"))
+                    if commercial:
+                        public_environment.append(("GATEWAYCORE_FLEET_QUORUM_CONFIG",quorum))
+                elif name==names[1]:
+                    if commercial:
+                        public_environment.append(("GATEWAYCORE_ENGINE_LICENSE_DIR",l4_store))
+                else:
+                    raise RuntimeError("Unexpected native service")
+                if {key:str(value) for key,value in public_environment}!=env:
+                    raise RuntimeError("Unexpected service environment; refusing unit publication")
+                unit+="".join("Environment="+quote(key+"="+str(value))+"\n"
+                              for key,value in public_environment)
                 path=pathlib.Path("/run/systemd/system")/name
                 with path.open("x") as stream:stream.write(unit)
                 path.chmod(0o644);created.append(name)
