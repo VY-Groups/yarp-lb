@@ -72,7 +72,7 @@ internal static class AdcNativeDualEngineAcceptance
             }
             return;
         }
-        if(operation is not ("rollback" or "commit"))throw new ArgumentException("Unknown fixture operation.");
+        if(operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
         long sequence=long.Parse(argument,System.Globalization.CultureInfo.InvariantCulture);
         const string node="native-ci";
         var revision=new string('A',64);
@@ -95,6 +95,33 @@ internal static class AdcNativeDualEngineAcceptance
             var paths=directory==config?activePaths:new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}
                 .Select(name=>Path.Combine(directory,name)).ToArray();
             return new(File.ReadAllBytes(paths[0]),File.ReadAllBytes(paths[1]),File.ReadAllBytes(paths[2]),revision,File.ReadAllBytes(paths[3]));
+        }
+        if(operation=="initial-management")
+        {
+            // Disposable credentials arrive over stdin only. Each invocation
+            // owns a fresh cookie container and authenticates to the real API.
+            var approved=JsonSerializer.Deserialize<AdcInitialManagementSession.ApprovedInput>(
+                Console.In.ReadToEnd(),new JsonSerializerOptions(JsonSerializerDefaults.Web))
+                ??throw new InvalidDataException("Missing disposable initial input.");
+            using var trust=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"ca.crt"));
+            using var server=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"management.crt"));
+            using var clientCert=X509CertificateLoader.LoadPkcs12FromFile(Path.Combine(secrets,"client.pfx"),
+                File.ReadAllText(Path.Combine(secrets,"client.password")).Trim(),
+                OperatingSystem.IsWindows()?X509KeyStorageFlags.UserKeySet:X509KeyStorageFlags.EphemeralKeySet);
+            var serverPin=Convert.ToHexString(SHA256.HashData(server.RawData));
+            if(argument=="3")serverPin=new string('0',64);
+            if(argument is not ("0" or "1" or "2" or "3" or "4"))
+                throw new ArgumentException("Unknown management scenario.");
+            var initial=new AdcInitialManagementSession(()=>approved);
+            var managementProof=new AdcManagementReadiness(clientCert,serverPin,trust,
+                ()=>throw new InvalidOperationException("Existing session fallback forbidden."),initial);
+            var expected=argument is "1" or "2";
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            var observed=Read(config);
+            var accepted=managementProof.VerifyAsync(observed,deadline.Token).GetAwaiter().GetResult();
+            Must(accepted==expected,"actual initial management scenario "+argument);
+            Console.WriteLine("ADC_INITIAL_MANAGEMENT_NATIVE_"+argument+"_PASS");
+            return;
         }
         var before=Read(config);var after=Read(candidate);
         var timeout=TimeSpan.FromSeconds(30);
