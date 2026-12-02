@@ -50,6 +50,7 @@ if [[ -n "$commercial_source" ]]; then
     for role in gateway l4; do
         directory="$install_root/$role"
         [[ -d "$directory" && ! -L "$directory" ]] || refuse_package
+        [[ -f "$directory/gatewaycore.integrity" && ! -L "$directory/gatewaycore.integrity" ]] || refuse_package
         # find must finish successfully before any executable is invoked.
         entries=$(find "$directory" -print0 | base64 -w0) || refuse_package
         while IFS= read -r -d '' entry; do
