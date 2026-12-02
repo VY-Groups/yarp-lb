@@ -92,4 +92,44 @@ internal static class AdcNativeServiceControlTests
         // Keep the original healthy pin for the failed-candidate regression.
         Console.WriteLine("ADC_L4_PIN "+System.Text.Json.JsonSerializer.Serialize(pin));
     }
+
+    // Hosted integration check against the two real services installed by dual_engine.py.
+    // This verifies the exact native startup-mode transition and restoration without
+    // stopping either process or changing its live configuration.
+    internal static void RunDisposableBootMode()
+    {
+        if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
+            (!OperatingSystem.IsWindows()&&!OperatingSystem.IsLinux()))
+            throw new InvalidOperationException("Native boot-mode acceptance is hosted Windows/Linux CI only.");
+        var timeout=TimeSpan.FromSeconds(30);
+        foreach(var engine in new[]{AdcNativeServiceControl.Engine.Gateway,AdcNativeServiceControl.Engine.L4})
+        {
+            var before=AdcNativeServiceControl.Inspect(engine,timeout);
+            if(before.Pid<=0||before.State!=(OperatingSystem.IsWindows()?"Running":"active/running"))
+                throw new InvalidOperationException("Both real native engines must remain running.");
+            var manualDigest=OperatingSystem.IsWindows()?before.ManualDefinition:before.DefinitionSha256;
+            if(string.IsNullOrWhiteSpace(manualDigest)||!FleetRolloutJournal.IsDigest(manualDigest))
+                throw new InvalidDataException("Manual native service definition was not observed.");
+            var manual=new AdcNativeServiceControl.Pin(manualDigest,before.ConfiguredExecutablePath);
+            var baseline=AdcNativeServiceControl.BootState(engine,manual,timeout);
+            if(baseline.Enabled)throw new InvalidOperationException("Disposable service must begin with manual/disabled startup.");
+            var process=AdcNativeServiceControl.Identify(before.Pid);
+            try
+            {
+                AdcNativeServiceControl.SetBoot(engine,manual,true,timeout);
+                if(!AdcNativeServiceControl.BootState(engine,manual,timeout).Enabled)
+                    throw new InvalidOperationException("Automatic startup readback failed.");
+            }
+            finally
+            {
+                AdcNativeServiceControl.SetBoot(engine,manual,false,timeout);
+            }
+            var restored=AdcNativeServiceControl.BootState(engine,manual,timeout);
+            var after=AdcNativeServiceControl.Inspect(engine,timeout);
+            if(restored.Enabled||after.Pid!=before.Pid||AdcNativeServiceControl.Identify(after.Pid)!=process)
+                throw new InvalidOperationException("Boot-mode test did not restore disabled startup without restarting the process.");
+        }
+        Console.WriteLine("ADC_NATIVE_BOOT_MODE_ACCEPTANCE_PASS");
+    }
 }
