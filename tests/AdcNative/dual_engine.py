@@ -292,7 +292,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run(["systemctl","daemon-reload"])
         install(names[0],gateway,"GatewayCoreYarp",gw_env)
         install(names[1],l4,"L4Proxy",l4_env,[active["l4.json"]])
-        if separate:
+        if separate and not windows:
             import grp
             # Both engine identities belong to the shared read group. That
             # membership must not let Gateway consume an L4/shared-group
