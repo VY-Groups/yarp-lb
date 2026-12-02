@@ -115,11 +115,11 @@ internal static class AdcNativeDualEngineAcceptance
             var initial=new AdcInitialManagementSession(()=>approved);
             var managementProof=new AdcManagementReadiness(clientCert,serverPin,trust,
                 ()=>throw new InvalidOperationException("Existing session fallback forbidden."),initial);
-            var expected=argument is "1" or "2";
+            var expectAuthentication=argument is "1" or "2";
             using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(12));
             var observed=Read(config);
             var accepted=managementProof.VerifyAsync(observed,deadline.Token).GetAwaiter().GetResult();
-            Must(accepted==expected,"actual initial management scenario "+argument);
+            Must(accepted==expectAuthentication,"actual initial management scenario "+argument);
             Console.WriteLine("ADC_INITIAL_MANAGEMENT_NATIVE_"+argument+"_PASS");
             return;
         }
