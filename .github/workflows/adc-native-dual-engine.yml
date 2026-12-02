@@ -70,8 +70,9 @@ jobs:
               --output "$RUNNER_TEMP/packages-microsoft-prod.deb"
             timeout 60s sudo dpkg -i "$RUNNER_TEMP/packages-microsoft-prod.deb"
           fi
-          # Refresh only the configured Microsoft source; retain signed Ubuntu
-          # indexes for dependency resolution without refreshing unrelated mirrors.
+          # Refresh only the already configured Microsoft source. Keep Ubuntu
+          # indexes available for dependency resolution; do not refresh unrelated
+          # unreachable mirrors or alter the repository trust configuration.
           mapfile -t ms_sources < <(grep -lE 'https://packages[.]microsoft[.]com/ubuntu/24[.]04/prod' /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)
           if (( ${#ms_sources[@]} != 1 )); then
             echo "Expected exactly one configured Microsoft Ubuntu 24.04 package source" >&2
@@ -162,8 +163,9 @@ jobs:
               --output "$RUNNER_TEMP/packages-microsoft-prod.deb"
             timeout 60s sudo dpkg -i "$RUNNER_TEMP/packages-microsoft-prod.deb"
           fi
-          # Refresh only the configured Microsoft source; retain signed Ubuntu
-          # indexes for dependency resolution without refreshing unrelated mirrors.
+          # Refresh only the already configured Microsoft source. Keep Ubuntu
+          # indexes available for dependency resolution; do not refresh unrelated
+          # unreachable mirrors or alter the repository trust configuration.
           mapfile -t ms_sources < <(grep -lE 'https://packages[.]microsoft[.]com/ubuntu/24[.]04/prod' /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)
           if (( ${#ms_sources[@]} != 1 )); then
             echo "Expected exactly one configured Microsoft Ubuntu 24.04 package source" >&2
