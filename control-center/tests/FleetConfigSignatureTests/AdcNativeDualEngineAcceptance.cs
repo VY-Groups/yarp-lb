@@ -189,7 +189,11 @@ internal static class AdcNativeDualEngineAcceptance
                 var info=new ProcessStartInfo("dotnet"){UseShellExecute=false};
                 foreach(var arg in new[]{Path.Combine(commercial,"gateway","GatewayCoreYarp.dll"),"--adc-deploy",
                     command,policyPath,Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)))})info.ArgumentList.Add(arg);
-                info.Environment["YARP_CONTROL_PLANE_DIR"]=state;
+                // The licensed controller owns its own installation identity
+                // and quorum credential. Never point the operator at either
+                // data-plane service state directory.
+                info.Environment["YARP_CONTROL_PLANE_DIR"]=separate
+                    ?Path.Combine(adcRoot,"controller"):state;
                 info.Environment["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!;
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
                 if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
