@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 if os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
@@ -378,6 +379,10 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             result=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine","initial-management",
                                    str(state),str(scenario)],input=json.dumps(approved),capture_output=True,
                                   text=True,timeout=30)
+            # Captured child-process output must never contain the supplied
+            # disposable credential, even in a refusal or an exception.
+            if approved["password"] in result.stdout or approved["password"] in result.stderr:
+                raise RuntimeError("Initial management command leaked approved input")
             if result.returncode or "ADC_INITIAL_MANAGEMENT_NATIVE_"+str(scenario)+"_PASS" not in result.stdout:
                 raise RuntimeError("Native initial management scenario failed: "+str(scenario)+
                                    " (exit "+str(result.returncode)+")")
@@ -400,7 +405,32 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         del approved_input
         print("ADC_NATIVE_INITIAL_MANAGEMENT_BOOTSTRAP_LOGIN_REFUSALS_PASS",flush=True)
         session=admin_call("GET","/admin/api/session")
-        if not session["privacyAccepted"]:admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
+        # A new login must not inherit another session's acknowledgement.
+        if session["privacyAccepted"] or not session["authenticated"] or session["username"]!="native_ci_admin":
+            raise RuntimeError("Unexpected baseline login or privacy state")
+        def privacy_refusal(version,csrf,status):
+            try:
+                admin_call("POST","/admin/api/privacy/accept",{"version":version},csrf)
+            except urllib.error.HTTPError as exc:
+                if exc.code!=status:raise RuntimeError("Unexpected privacy refusal status") from None
+                exc.close()
+            else:
+                raise RuntimeError("Unapproved privacy acknowledgement accepted")
+            if admin_call("GET","/admin/api/session")["privacyAccepted"]:
+                raise RuntimeError("Rejected privacy request mutated acknowledgement")
+            if any(cookie.name=="GatewayCorePrivacy" for cookie in jar):
+                raise RuntimeError("Rejected privacy request issued acknowledgement cookie")
+        privacy_refusal(session["privacyVersion"],None,403)
+        privacy_refusal(session["privacyVersion"],"wrong-csrf",403)
+        privacy_refusal(wrong_version,session["csrf"],409)
+        admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
+        accepted=admin_call("GET","/admin/api/session")
+        if not accepted["privacyAccepted"] or accepted["privacyVersion"]!=session["privacyVersion"]:
+            raise RuntimeError("Approved privacy acknowledgement not confirmed")
+        accounts=admin_call("GET","/admin/api/users")
+        if len(accounts)!=1 or accounts[0]["username"]!="native_ci_admin" or accounts[0]["role"]!="Administrator":
+            raise RuntimeError("Initial bootstrap/login changed administrator inventory")
+        print("ADC_NATIVE_CSRF_PRIVACY_SINGLE_ADMIN_PASS",flush=True)
         cookies={c.name:c.value for c in jar}
         write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
         def readiness():
