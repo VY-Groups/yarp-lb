@@ -367,7 +367,38 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         def admin_listener_ready():
             with socket.create_connection(("::1",admin),timeout=2):return True
         wait(admin_listener_ready,"actual IPv6 management listener")
-        admin_call("POST","/admin/api/bootstrap",{"username":"native_ci_admin","password":secrets.token_hex(24),"email":"native-ci@example.invalid"})
+        # Exercise the shipping initial-session class on the live pinned
+        # management listener, not a simulated login or a pre-minted cookie.
+        initial_session=admin_call("GET","/admin/api/session")
+        if initial_session["initialized"]:
+            raise RuntimeError("Expected fresh management state")
+        approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
+                        "email":"native-ci@example.invalid","privacyVersion":initial_session["privacyVersion"]}
+        def initial_management(scenario,approved):
+            result=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine","initial-management",
+                                   str(state),str(scenario)],input=json.dumps(approved),capture_output=True,
+                                  text=True,timeout=30)
+            if result.returncode or "ADC_INITIAL_MANAGEMENT_NATIVE_"+str(scenario)+"_PASS" not in result.stdout:
+                raise RuntimeError("Native initial management scenario failed: "+str(scenario)+
+                                   " (exit "+str(result.returncode)+")")
+        wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
+        initial_management(0,dict(approved_input,privacyVersion=wrong_version))
+        initial_management(3,approved_input)
+        if admin_call("GET","/admin/api/session")["initialized"]:
+            raise RuntimeError("Unapproved management input mutated account state")
+        initial_management(1,approved_input)
+        if not admin_call("GET","/admin/api/session")["initialized"]:
+            raise RuntimeError("Shipping bootstrap did not initialize account state")
+        initial_management(2,approved_input)
+        initial_management(4,dict(approved_input,password=secrets.token_hex(24)))
+        # Obtain the baseline fixture session through the real existing-user
+        # login so the original deployment/rollback acceptance still runs.
+        result=admin_call("POST","/admin/api/login",{"username":approved_input["username"],
+                          "password":approved_input["password"],"provider":"local"})
+        if not result.get("authenticated"):
+            raise RuntimeError("Baseline management login refused")
+        del approved_input
+        print("ADC_NATIVE_INITIAL_MANAGEMENT_BOOTSTRAP_LOGIN_REFUSALS_PASS",flush=True)
         session=admin_call("GET","/admin/api/session")
         if not session["privacyAccepted"]:admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
         cookies={c.name:c.value for c in jar}
