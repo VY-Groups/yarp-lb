@@ -132,4 +132,118 @@ internal static class AdcNativeServiceControlTests
         }
         Console.WriteLine("ADC_NATIVE_BOOT_MODE_ACCEPTANCE_PASS");
     }
+
+    private sealed record BootFixture(AdcNativeServiceControl.Pin Gateway,AdcNativeServiceControl.Pin L4,
+        AdcNativeServiceControl.ProcessIdentity GatewayProcess,AdcNativeServiceControl.ProcessIdentity L4Process);
+
+    // Exercise the real boot transaction and native service manager across an
+    // abrupt controller exit. Approval/majority callbacks are disposable test
+    // fixtures; this is not an OS reboot or licensed authority acceptance.
+    internal static int RunDisposableBootRecovery(string operation,string directory)
+    {
+        if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
+            Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true"||
+            !Path.IsPathFullyQualified(directory)||
+            (!OperatingSystem.IsWindows()&&!OperatingSystem.IsLinux()))
+            throw new InvalidOperationException("Disposable independent native service fixture only.");
+        if(operation is not ("interrupt" or "recover" or "enable"))
+            throw new ArgumentException("Unknown boot recovery scenario.");
+        var timeout=TimeSpan.FromSeconds(30);
+        const string tx="rollout_91B00A0D3141592653589793";
+        var pin=new string('A',64);
+        var proof=Path.Combine(directory,"fixture.json");
+        var options=new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        var g=AdcNativeServiceControl.Engine.Gateway;
+        var l=AdcNativeServiceControl.Engine.L4;
+        (AdcNativeServiceControl.Pin Pin,AdcNativeServiceControl.ProcessIdentity Process) Capture(AdcNativeServiceControl.Engine engine)
+        {
+            var s=AdcNativeServiceControl.Inspect(engine,timeout);
+            var digest=OperatingSystem.IsWindows()?s.ManualDefinition:s.DefinitionSha256;
+            if(s.Pid<=0||string.IsNullOrEmpty(digest)||!FleetRolloutJournal.IsDigest(digest))
+                throw new InvalidOperationException("Expected running native service.");
+            return(new(digest,s.ConfiguredExecutablePath),AdcNativeServiceControl.Identify(s.Pid));
+        }
+        BootFixture baseline;
+        if(operation=="recover")
+        {
+            baseline=System.Text.Json.JsonSerializer.Deserialize<BootFixture>(File.ReadAllBytes(proof),options)
+                ??throw new InvalidDataException("Missing disposable boot proof.");
+        }
+        else
+        {
+            if(Directory.Exists(directory))throw new InvalidOperationException("Existing disposable boot state.");
+            if(OperatingSystem.IsWindows())WindowsStateProtection.CreateNewOfflinePrivateDirectory(directory);
+            else Directory.CreateDirectory(directory,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+            var gp=Capture(g);var lp=Capture(l);
+            baseline=new(gp.Pin,lp.Pin,gp.Process,lp.Process);
+            foreach(var entry in new[]{(proof,System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(baseline,options)),
+                (Path.Combine(directory,"adc-host.lock"),new byte[]{0})})
+            {
+                var create=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                if(OperatingSystem.IsLinux())create.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                using var file=new FileStream(entry.Item1,create);
+                file.Write(entry.Item2);file.Flush(true);
+            }
+        }
+        (bool Gateway,bool L4) Verify(bool expectedGateway,bool expectedL4)
+        {
+            var gb=AdcNativeServiceControl.BootState(g,baseline.Gateway,timeout);
+            var lb=AdcNativeServiceControl.BootState(l,baseline.L4,timeout);
+            AdcNativeServiceControl.VerifyIndependentRunning(gb.Current,lb.Current,timeout);
+            if(gb.Enabled!=expectedGateway||lb.Enabled!=expectedL4||
+                Capture(g).Process!=baseline.GatewayProcess||Capture(l).Process!=baseline.L4Process)
+                throw new InvalidOperationException("Boot policy or running identity differs.");
+            return(gb.Enabled,lb.Enabled);
+        }
+        void RequireCommitted()
+        {
+            var gb=AdcNativeServiceControl.BootState(g,baseline.Gateway,timeout);
+            var lb=AdcNativeServiceControl.BootState(l,baseline.L4,timeout);
+            _=Verify(gb.Enabled,lb.Enabled);
+        }
+        var calls=0;
+        void Majority()
+        {
+            if(operation=="recover")throw new InvalidOperationException("Recovery attempted an enable.");
+            if(operation=="interrupt"&&++calls==3)
+            {
+                _=Verify(false,true);
+                Environment.Exit(79); // leave actual L4 enabled and durable prepared receipt
+            }
+        }
+        var boot=new AdcBootConfiguration(directory,tx,pin,baseline.Gateway,baseline.L4,RequireCommitted,Majority);
+        if(operation=="recover")
+        {
+            _=Verify(false,true);
+            if(boot.Run(true)!=78)throw new InvalidOperationException("Interrupted boot policy did not roll back.");
+            _=Verify(false,false);
+            if(boot.Run(true)!=78)throw new InvalidOperationException("Restored receipt replay differs.");
+            _=Verify(false,false);
+            Console.WriteLine("ADC_NATIVE_BOOT_INTERRUPTION_RECOVERY_PASS");
+            return 0;
+        }
+        _=Verify(false,false);
+        if(operation=="interrupt")
+        {
+            _=boot.Run(false);
+            throw new InvalidOperationException("Expected abrupt controller exit.");
+        }
+        try
+        {
+            if(boot.Run(false)!=0)throw new InvalidOperationException("Boot enable failed.");
+            _=Verify(true,true);
+            if(boot.Run(true)!=0)throw new InvalidOperationException("Enabled receipt replay differs.");
+            _=Verify(true,true);
+            Console.WriteLine("ADC_NATIVE_BOOT_TRANSACTION_PASS");
+            return 0;
+        }
+        finally
+        {
+            // The fixture must leave its services manual for cleanup.
+            AdcNativeServiceControl.SetBoot(g,baseline.Gateway,false,timeout);
+            AdcNativeServiceControl.SetBoot(l,baseline.L4,false,timeout);
+            _=Verify(false,false);
+        }
+    }
 }
