@@ -179,7 +179,7 @@ internal static class AdcNativeDualEngineAcceptance
                     UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite}))file.Flush(true);
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
             Write(policyPath,new {schema=separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
-                journalDirectory=journalDir,backupDirectory=journalDir,active=Files(config),candidate=Files(candidate),grantFile=grantPath,
+                journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
                 gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
@@ -187,21 +187,23 @@ internal static class AdcNativeDualEngineAcceptance
             int Operator(string command)
             {
                 var info=new ProcessStartInfo("dotnet"){UseShellExecute=false};
-                foreach(var arg in new[]{Path.Combine(commercial,"gateway","GatewayCoreYarp.dll"),"--adc-deploy",
+                foreach(var arg in new[]{Path.Combine(commercial,"gateway","GatewayCoreYarp.dll"),separate?"--adc-controller":"--adc-deploy",
                     command,policyPath,Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)))})info.ArgumentList.Add(arg);
                 // The licensed controller owns its own installation identity
                 // and quorum credential. Never point the operator at either
                 // data-plane service state directory.
                 info.Environment["YARP_CONTROL_PLANE_DIR"]=separate
                     ?Path.Combine(adcRoot,"controller"):state;
-                info.Environment["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!;
+                if(separate)info.Environment.Remove("GATEWAYCORE_FLEET_QUORUM_CONFIG");
+                else info.Environment["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!;
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
                 if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
                 return child.ExitCode;
             }
             var exit=Operator("deploy");
-            Must(exit==(operation=="rollback"?78:0),"licensed shipping operator reported correct deployment result");
             var terminal=new AdcDeploymentJournal(journalDir).Read();
+            Console.WriteLine("ADC_OPERATOR_RESULT "+exit+" JOURNAL_PHASE "+(terminal?.Phase.ToString()??"absent"));
+            Must(exit==(operation=="rollback"?78:0),"licensed shipping operator reported correct deployment result");
             var target=operation=="rollback"?before:after;
             Must(terminal?.Transaction==tx&&terminal.Sequence==sequence&&terminal.Phase==(operation=="rollback"?Phase.RolledBack:Phase.Committed)&&
                 terminal.Evidence is {GatewayReady:true,L4Ready:true}&&terminal.Evidence.Snapshot==target.Identity,
