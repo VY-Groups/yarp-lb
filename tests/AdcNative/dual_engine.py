@@ -238,7 +238,13 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             for field in ("caFile","certFile","keyFile"):
                 dest=sec/("quorum-"+field+".pem")
                 shutil.copyfile(q[field],dest);dest.chmod(0o600);q[field]=str(dest)
-            quorum=sec/"quorum.json";write(quorum,q)
+            # Keep configuration metadata separate from private key material.
+            # The service unit may reference this configuration filename,
+            # but must never derive its settings from the credential directory.
+            quorum=state/"quorum-client-config.json"
+            write(quorum,q)
+            if quorum.stat().st_mode & 0o077:
+                raise RuntimeError("Quorum configuration is not private")
             os.environ["GC_ADC_QUORUM_CONFIG"]=str(quorum)
             gw_env["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=str(quorum)
             commercial_root=pathlib.Path(commercial)
@@ -284,39 +290,54 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 if not app.is_absolute() or any(c.isspace() or c in '%"\\' for c in str(app)):
                     raise RuntimeError("unsupported systemd working directory")
                 unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in (dotnet,app/(exe+".dll"),*args))+"\n"
-                # systemd exposes unit Environment values via its manager API.
-                # Construct only public settings and credential *file paths*
-                # from the fixture's fixed layout. Never serialize an arbitrary
-                # environment dictionary (which could later contain credentials).
-                public_environment=[
-                    ("GATEWAYCORE_ADC_LISTENER_PLAN_FILE",active["manifest.json"]),
-                    ("DOTNET_ROOT",pathlib.Path(dotnet).resolve().parent),
-                ]
+                # Render an explicit unit schema from public filesystem paths.
+                # Never serialize the environment dictionary, read credential
+                # contents, or place a credential value in the service unit.
+                def public_path(value):
+                    value=pathlib.Path(value)
+                    if not value.is_absolute():
+                        raise RuntimeError("Expected absolute native fixture path")
+                    return quote(value)[1:-1]
+                settings=(
+                    'Environment="GATEWAYCORE_ADC_LISTENER_PLAN_FILE={}"\n'
+                    'Environment="DOTNET_ROOT={}"\n'
+                ).format(public_path(active["manifest.json"]),
+                         public_path(pathlib.Path(dotnet).resolve().parent))
                 if name==names[0]:
-                    public_environment.extend([
-                        ("ASPNETCORE_ENVIRONMENT","Production"),
-                        ("YARP_CONTROL_PLANE_DIR",engine_state),
-                        ("YARP_RUNTIME_CONFIG_PATH",active["appsettings.json"]),
-                        ("YARP_LISTENERS_CONFIG_FILE",active["listeners.json"]),
-                        ("YARP_LINUX_DP_CERT_PFX_PATH",engine_secrets/"dp.pfx"),
-                        ("YARP_LINUX_DP_CERT_PASSWORD_FILE",engine_secrets/"dp.password"),
-                    ])
+                    # Derive the public credential directory from the fixed
+                    # runtime layout, not from password or token values.
+                    directory=(engine_state.parent if separate else engine_state)/"secrets"
+                    settings+=(
+                        'Environment="ASPNETCORE_ENVIRONMENT=Production"\n'
+                        'Environment="YARP_CONTROL_PLANE_DIR={}"\n'
+                        'Environment="YARP_RUNTIME_CONFIG_PATH={}"\n'
+                        'Environment="YARP_LISTENERS_CONFIG_FILE={}"\n'
+                        'Environment="YARP_LINUX_DP_CERT_PFX_PATH={}/dp.pfx"\n'
+                        'Environment="YARP_LINUX_DP_CERT_PASSWORD_FILE={}/dp.password"\n'
+                    ).format(public_path(engine_state),public_path(active["appsettings.json"]),
+                             public_path(active["listeners.json"]),public_path(directory),
+                             public_path(directory))
                     if separate:
-                        public_environment.append(("GATEWAYCORE_ADC_MANAGED_RUNTIME","1"))
+                        settings+='Environment="GATEWAYCORE_ADC_MANAGED_RUNTIME=1"\n'
                     if commercial:
-                        public_environment.append(("GATEWAYCORE_FLEET_QUORUM_CONFIG",quorum))
+                        settings+='Environment="GATEWAYCORE_FLEET_QUORUM_CONFIG={}"\n'.format(public_path(quorum))
                 elif name==names[1]:
                     if commercial:
-                        public_environment.append(("GATEWAYCORE_ENGINE_LICENSE_DIR",l4_store))
+                        settings+='Environment="GATEWAYCORE_ENGINE_LICENSE_DIR={}"\n'.format(public_path(l4_store))
                 else:
                     raise RuntimeError("Unexpected native service")
-                if {key:str(value) for key,value in public_environment}!=env:
+                # Check exact parity without allowing env to influence the
+                # published bytes. All values in settings are public paths.
+                projected=dict(line[len('Environment="'):-1].split("=",1)
+                               for line in settings.splitlines())
+                if projected!=env:
                     raise RuntimeError("Unexpected service environment; refusing unit publication")
-                unit+="".join("Environment="+quote(key+"="+str(value))+"\n"
-                              for key,value in public_environment)
+                unit+=settings
                 path=pathlib.Path("/run/systemd/system")/name
-                with path.open("x") as stream:stream.write(unit)
-                path.chmod(0o644);created.append(name)
+                # The fixture runs as root with umask 077. Do not broaden
+                # filesystem permissions after exclusive creation.
+                with path.open("x",encoding="utf-8") as stream:stream.write(unit)
+                path.chmod(0o600);created.append(name)
                 run(["systemd-analyze","verify",str(path)])
                 run(["systemctl","daemon-reload"])
         install(names[0],gateway,"GatewayCoreYarp",gw_env)
