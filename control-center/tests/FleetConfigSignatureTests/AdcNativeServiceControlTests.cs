@@ -133,8 +133,30 @@ internal static class AdcNativeServiceControlTests
         Console.WriteLine("ADC_NATIVE_BOOT_MODE_ACCEPTANCE_PASS");
     }
 
+    // Linux Process.StartTime converts kernel ticks to wall-clock time using
+    // a process-local clock conversion; comparing UTC ticks across separate
+    // controller invocations can report drift even for an unchanged process.
+    // Persist the kernel's boot ID and exact start tick instead, preserving
+    // PID reuse and reboot detection. Windows uses the native creation time.
+    private sealed record BootProcess(int Pid,string ExecutablePath,string BootId,long Start);
     private sealed record BootFixture(AdcNativeServiceControl.Pin Gateway,AdcNativeServiceControl.Pin L4,
-        AdcNativeServiceControl.ProcessIdentity GatewayProcess,AdcNativeServiceControl.ProcessIdentity L4Process);
+        BootProcess GatewayProcess,BootProcess L4Process);
+    private static BootProcess ObserveBootProcess(int pid)
+    {
+        var identity=AdcNativeServiceControl.Identify(pid);
+        if(!OperatingSystem.IsLinux())return new(pid,identity.ExecutablePath,"windows",identity.StartUtcTicks);
+        var boot=File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim();
+        if(!Guid.TryParse(boot,out _))throw new InvalidDataException("Invalid kernel boot ID.");
+        var stat=File.ReadAllText("/proc/"+pid+"/stat");
+        var close=stat.LastIndexOf(')');
+        if(close<0||close+2>=stat.Length)throw new InvalidDataException("Invalid kernel process stat.");
+        var fields=stat[(close+2)..].Split(' ',StringSplitOptions.RemoveEmptyEntries);
+        // field 22 (starttime), zero-based offset 19 after pid and comm.
+        if(fields.Length<=19||!long.TryParse(fields[19],System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,out var start)||start<=0)
+            throw new InvalidDataException("Invalid kernel process start tick.");
+        return new(pid,identity.ExecutablePath,boot,start);
+    }
 
     // Exercise the real boot transaction and native service manager across an
     // abrupt controller exit. Approval/majority callbacks are disposable test
@@ -156,13 +178,13 @@ internal static class AdcNativeServiceControlTests
         var options=new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
         var g=AdcNativeServiceControl.Engine.Gateway;
         var l=AdcNativeServiceControl.Engine.L4;
-        (AdcNativeServiceControl.Pin Pin,AdcNativeServiceControl.ProcessIdentity Process) Capture(AdcNativeServiceControl.Engine engine)
+        (AdcNativeServiceControl.Pin Pin,BootProcess Process) Capture(AdcNativeServiceControl.Engine engine)
         {
             var s=AdcNativeServiceControl.Inspect(engine,timeout);
             var digest=OperatingSystem.IsWindows()?s.ManualDefinition:s.DefinitionSha256;
             if(s.Pid<=0||string.IsNullOrEmpty(digest)||!FleetRolloutJournal.IsDigest(digest))
                 throw new InvalidOperationException("Expected running native service.");
-            return(new(digest,s.ConfiguredExecutablePath),AdcNativeServiceControl.Identify(s.Pid));
+            return(new(digest,s.ConfiguredExecutablePath),ObserveBootProcess(s.Pid));
         }
         BootFixture baseline;
         if(operation=="recover")
@@ -191,9 +213,12 @@ internal static class AdcNativeServiceControlTests
             var gb=AdcNativeServiceControl.BootState(g,baseline.Gateway,timeout);
             var lb=AdcNativeServiceControl.BootState(l,baseline.L4,timeout);
             AdcNativeServiceControl.VerifyIndependentRunning(gb.Current,lb.Current,timeout);
-            if(gb.Enabled!=expectedGateway||lb.Enabled!=expectedL4||
-                Capture(g).Process!=baseline.GatewayProcess||Capture(l).Process!=baseline.L4Process)
-                throw new InvalidOperationException("Boot policy or running identity differs.");
+            if(gb.Enabled!=expectedGateway||lb.Enabled!=expectedL4)
+                throw new InvalidOperationException("Boot policy differs from expected native startup mode.");
+            if(Capture(g).Process!=baseline.GatewayProcess)
+                throw new InvalidOperationException("Gateway kernel process identity changed.");
+            if(Capture(l).Process!=baseline.L4Process)
+                throw new InvalidOperationException("L4 kernel process identity changed.");
             return(gb.Enabled,lb.Enabled);
         }
         void RequireCommitted()
