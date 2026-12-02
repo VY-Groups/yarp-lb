@@ -238,7 +238,13 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             for field in ("caFile","certFile","keyFile"):
                 dest=sec/("quorum-"+field+".pem")
                 shutil.copyfile(q[field],dest);dest.chmod(0o600);q[field]=str(dest)
-            quorum=sec/"quorum.json";write(quorum,q)
+            # Keep configuration metadata separate from private key material.
+            # The service unit may reference this configuration filename,
+            # but must never derive its settings from the credential directory.
+            quorum=state/"quorum-client-config.json"
+            write(quorum,q)
+            if quorum.stat().st_mode & 0o077:
+                raise RuntimeError("Quorum configuration is not private")
             os.environ["GC_ADC_QUORUM_CONFIG"]=str(quorum)
             gw_env["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=str(quorum)
             commercial_root=pathlib.Path(commercial)
