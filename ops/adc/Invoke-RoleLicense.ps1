@@ -111,13 +111,36 @@ try{
         $stdout=$process.StandardOutput.ReadToEndAsync()
         $stderr=$process.StandardError.ReadToEndAsync()
         if(-not $process.WaitForExit(120000)){$process.Kill();$process.WaitForExit();throw 'Independent package verification timed out'}
-        if($process.ExitCode -ne 0 -or $stdout.GetAwaiter().GetResult().Trim() -cne ('ADC_RELEASE_PACKAGES_VERIFIED '+$SourceCommit)){
+        # Drain both redirected streams and wait for process teardown even
+        # on negative verification; do not leave a live reader/process handle.
+        $process.WaitForExit()
+        $observed=$stdout.GetAwaiter().GetResult().Trim()
+        $null=$stderr.GetAwaiter().GetResult()
+        if($process.ExitCode -ne 0 -or $observed -cne ('ADC_RELEASE_PACKAGES_VERIFIED '+$SourceCommit)){
             throw 'Independent installed package verification failed'
         }
-        $null=$stderr.GetAwaiter().GetResult()
     }finally{$process.Dispose()}
 }finally{
-    Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
+    # Windows can hold an exited image open briefly (including antivirus
+    # inspection). Retry only I/O failures, within a fixed bound. Never
+    # proceed to licensing while cleanup remains unresolved.
+    $cleanupDeadline=[DateTime]::UtcNow.AddSeconds(30)
+    while(Test-Path -LiteralPath $scratch){
+        Check-Path $scratch
+        try{
+            Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop
+        }catch{
+            $cause=$_.Exception
+            while($cause.InnerException){$cause=$cause.InnerException}
+            if($cause -isnot [IO.IOException] -or [DateTime]::UtcNow -ge $cleanupDeadline){
+                throw
+            }
+            Start-Sleep -Milliseconds 250
+        }
+        if([DateTime]::UtcNow -ge $cleanupDeadline -and (Test-Path -LiteralPath $scratch)){
+            throw 'Protected verifier workspace cleanup unconfirmed'
+        }
+    }
 }
 $body=[ordered]@{command=$Command;nonce=$nonce;pin=$(if($Pin){$Pin}else{$null});scope=$(if($Scope){$Scope}else{$null})}
 $bytes=[Text.UTF8Encoding]::new($false).GetBytes(($body | ConvertTo-Json -Compress))

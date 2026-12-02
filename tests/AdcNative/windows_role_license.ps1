@@ -24,6 +24,7 @@ function RoleJob($role,$command,$pin,$scope,$ok){
         if($ok -or $_.Exception.Message -ne 'Role licensing job did not confirm success'){throw}
     }
     Must ($passed -eq $ok) "Unexpected $role $command outcome"
+    Must (@(Get-ChildItem -LiteralPath (Join-Path $root 'controller') -Directory -Filter 'verifier-*' -Force).Count -eq 0) 'Verifier workspace left after licensing operation'
     $name=if($role -eq 'gateway'){'GatewayCoreYarp'}else{'GatewayCoreL4'}
     $s=Get-CimInstance Win32_Service -Filter "Name='$name'"
     Must ($s.State -eq 'Stopped' -and $s.StartMode -eq 'Disabled' -and $s.ProcessId -eq 0) 'Service not restored disabled/stopped'
@@ -187,5 +188,16 @@ try{
             if($LASTEXITCODE -ne 0){throw 'Fixture service deletion failed'}
         }
     }
-    foreach($path in @($root,$install,$fixture)){if(Test-Path $path){Remove-Item -LiteralPath $path -Recurse -Force}}
+    foreach($path in @($root,$install,$fixture)){
+        $deadline=[DateTime]::UtcNow.AddSeconds(30)
+        while(Test-Path -LiteralPath $path){
+            try{Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop}catch{
+                $cause=$_.Exception
+                while($cause.InnerException){$cause=$cause.InnerException}
+                if($cause -isnot [IO.IOException] -or [DateTime]::UtcNow -ge $deadline){throw}
+                Start-Sleep -Milliseconds 250
+            }
+            if([DateTime]::UtcNow -ge $deadline -and (Test-Path -LiteralPath $path)){throw 'Fixture cleanup unconfirmed'}
+        }
+    }
 }
