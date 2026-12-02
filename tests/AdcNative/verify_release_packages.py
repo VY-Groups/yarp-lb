@@ -40,9 +40,25 @@ foreach($id in @($sid,[Security.Principal.SecurityIdentifier]::new('S-1-5-18'),[
 Import-Module Microsoft.PowerShell.Security -ErrorAction Stop
 Set-Acl -LiteralPath $p -AclObject $acl
 $actual=Get-Acl -LiteralPath $p
+# Windows may add the auto-inherited (AI) descriptor flag when applying
+# a protected DACL. Compare actual ordered ACE bytes, owner and protection,
+# rather than SDDL text; do not ignore any access rule or inheritance flag.
+$expectedRaw=[Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(),0)
+$observedRaw=[Security.AccessControl.RawSecurityDescriptor]::new($actual.GetSecurityDescriptorBinaryForm(),0)
+$expectedDacl=$expectedRaw.DiscretionaryAcl
+$observedDacl=$observedRaw.DiscretionaryAcl
+if ($null -eq $expectedDacl -or $null -eq $observedDacl) { throw 'Missing staging DACL' }
+$expectedBytes=New-Object byte[] $expectedDacl.BinaryLength
+$observedBytes=New-Object byte[] $observedDacl.BinaryLength
+$expectedDacl.GetBinaryForm($expectedBytes,0)
+$observedDacl.GetBinaryForm($observedBytes,0)
+# 0x0400 is SE_DACL_AUTO_INHERITED. All other control flags must match
+# for the DACL itself (SACL/group/defaulted-owner flags are not DACL flags).
+$daclFlags=0x110c
 if (-not $actual.AreAccessRulesProtected -or
-    $actual.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ne
-    $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)) {
+    $observedRaw.Owner.Value -ne $sid.Value -or
+    ([int]$expectedRaw.ControlFlags -band $daclFlags) -ne ([int]$observedRaw.ControlFlags -band $daclFlags) -or
+    [Convert]::ToBase64String($expectedBytes) -cne [Convert]::ToBase64String($observedBytes)) {
     throw 'Private staging ACL readback differs'
 }
 """
