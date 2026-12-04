@@ -37,6 +37,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Verify embedded payload extraction and refusal contract
+        run: dotnet run --project tests/AdcNative/SetupArchiveTests/SetupArchiveTests.csproj -c Release
       - name: Install pinned disposable SMTP fixture
         run: python -m pip install aiosmtpd==1.4.6
       - name: Build and exercise independently signed commercial SCM payloads
