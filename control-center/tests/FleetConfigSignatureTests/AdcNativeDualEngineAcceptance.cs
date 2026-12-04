@@ -409,6 +409,33 @@ internal static class AdcNativeDualEngineAcceptance
                          "shipping boot receipt recovery is idempotent without process mutation");
                     Must(Read(config).Identity==before.Identity&&BootEnabled(Engine.Gateway,gatewayPin)&&BootEnabled(Engine.L4,l4Pin),
                         "automatic startup preserves licensed active configuration");
+                    var rebootPin=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
+                    var rebootWindows=OperatingSystem.IsWindows();
+                    string RebootEnv(string key)=>Environment.GetEnvironmentVariable(key)
+                        ??throw new InvalidOperationException("Missing reboot release authority input.");
+                    var rebootInfo=new ProcessStartInfo(rebootWindows?RebootEnv("GC_ADC_SIGNED_SETUP"):"/bin/bash")
+                        {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+                    if(rebootWindows)
+                    {
+                        Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(rebootInfo.FileName)))==
+                            RebootEnv("GC_ADC_SIGNED_SETUP_SHA256"),"exact signed Setup for reboot verification");
+                        foreach(var arg in new[]{"verify-reboot",policyPath,rebootPin})rebootInfo.ArgumentList.Add(arg);
+                    }
+                    else
+                    {
+                        foreach(var arg in new[]{"-p",RebootEnv("GC_ADC_FINALIZER"),RebootEnv("GC_ADC_FINALIZER_SOURCE"),
+                            RebootEnv("GC_ADC_FINALIZER_VERIFIER"),RebootEnv("GC_ADC_FINALIZER_VERIFIER_PIN"),
+                            RebootEnv("GC_ADC_FINALIZER_TRUST"),RebootEnv("GC_ADC_FINALIZER_TRUST_PIN"),policyPath,rebootPin,"verify-reboot"})
+                            rebootInfo.ArgumentList.Add(arg);
+                    }
+                    using(var child=Process.Start(rebootInfo)??throw new InvalidOperationException("Reboot proof unavailable."))
+                    {
+                        var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
+                        if(!child.WaitForExit(240000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Reboot proof deadline.");}
+                        var observed=output.GetAwaiter().GetResult();_=error.GetAwaiter().GetResult();
+                        Must(child.ExitCode!=0&&!observed.Contains("SIGNED_REBOOT_VERIFIED",StringComparison.Ordinal),
+                            "authenticated installer refuses same-boot proof");
+                    }
                     Must(Operator("verify-reboot")==78&&File.ReadAllBytes(bootReceipt).SequenceEqual(bootBytes)&&
                          Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,
                          "same-boot readiness cannot masquerade as OS reboot acceptance");
