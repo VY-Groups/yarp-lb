@@ -25,6 +25,7 @@ param(
     [Parameter(ParameterSetName='Authority')][ValidateSet('gateway','l4')][string]$AuthorityRole,
     [Parameter(Mandatory,ParameterSetName='BindScope')][ValidatePattern('^[A-F0-9]{64}$')][string]$ExpectedScope,
     [Parameter(Mandatory,ParameterSetName='Finalize')][switch]$Finalize,
+    [Parameter(ParameterSetName='Finalize')][ValidateSet('before','after')][string]$RuntimeProof,
     [Parameter(Mandatory,ParameterSetName='Finalize')][string]$Policy,
     [Parameter(Mandatory,ParameterSetName='Finalize')][ValidatePattern('^[A-F0-9]{64}$')][string]$PolicySha256
 )
@@ -344,7 +345,11 @@ try{
     Copy-Pinned $ReleaseTrust $pinnedTrust $ReleaseTrustSha256 16384
     if($finalizing){
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
-        Invoke-LicensedFinalization
+        if($RuntimeProof){
+            if((Get-FileHash -LiteralPath $Policy -Algorithm SHA256).Hash -cne $PolicySha256){throw 'Independent runtime policy digest mismatch'}
+            $proof=Invoke-Controller ('--adc-controller verify-runtime-{0} "{1}" {2}' -f $RuntimeProof,$Policy,$PolicySha256)
+            if($proof -cne ('ADC_LICENSED_RUNTIME_VERIFIED '+$RuntimeProof)){throw 'Licensed runtime proof evidence absent'}
+        }else{Invoke-LicensedFinalization}
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
     }elseif($binding){
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
@@ -424,7 +429,10 @@ try{
         }
     }finally{if($locked){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
-if($finalizing){Write-Output ('ADC_WINDOWS_SIGNED_INSTALL_FINALIZED '+$SourceCommit)}
+if($finalizing){
+    if($RuntimeProof){Write-Output ('ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED '+$SourceCommit+' '+$RuntimeProof)}
+    else{Write-Output ('ADC_WINDOWS_SIGNED_INSTALL_FINALIZED '+$SourceCommit)}
+}
 elseif($binding){Write-Output ('ADC_WINDOWS_LICENSE_SCOPE_BOUND '+$ExpectedScope)}
 elseif($authority){
     if($AuthorityAction -eq 'license-scope'){Write-Output $publicScope}
