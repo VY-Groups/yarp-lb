@@ -2,10 +2,10 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using GatewayCore.Licensing;
 
-if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc" or "prepare-linux-exchange") ||
+if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc" or "prepare-linux-exchange" or "prepare-windows-exchange") ||
       (args.Length == 6 && args[0] is "stage-adc" or "backup-installed-adc") ||
       (args.Length == 6 && args[0] is "select-adc" or "rollback-adc") ||
-      (args.Length == 7 && args[0] == "exchange-linux-adc")))
+      (args.Length == 7 && args[0] is "exchange-linux-adc" or "exchange-windows-adc")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       verify-installed-adc <fixed-Windows-install-directory> <source-commit> <trust-json> <trust-sha256>");
@@ -16,6 +16,8 @@ if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or 
     Console.Error.WriteLine("       select-adc|rollback-adc <private-store> <target-commit> <trust-json> <trust-sha256> <expected-current-or-none>");
     Console.Error.WriteLine("       prepare-linux-exchange <private-payload> <target-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       exchange-linux-adc <fixed-install-root> <target-commit> <trust-json> <trust-sha256> <expected-current-commit> <slot-commit>");
+    Console.Error.WriteLine("       prepare-windows-exchange <private-payload> <target-commit> <trust-json> <trust-sha256>");
+    Console.Error.WriteLine("       exchange-windows-adc <fixed-install-root> <target-commit> <trust-json> <trust-sha256> <expected-current-commit> <slot-commit>");
     return 64;
 }
 
@@ -37,7 +39,12 @@ try
         !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
         throw new InvalidDataException("Release trust must be outside the payload directory.");
 
-    RejectLinkedPath(root);
+    // The fixed Windows install name can be temporarily absent after the
+    // first durable rename. The exchange implementation validates the exact
+    // fixed root and all remaining paths under its protected parent.
+    if (args[0] == "exchange-windows-adc" && OperatingSystem.IsWindows() && !Path.Exists(root))
+        RejectLinkedPath(Path.GetDirectoryName(root) ?? throw new InvalidDataException("Missing exchange parent."));
+    else RejectLinkedPath(root);
     RejectLinkedPath(trustPath);
     var attributes = File.GetAttributes(trustPath);
     if ((attributes & FileAttributes.Directory) != 0)
@@ -78,6 +85,18 @@ try
         if (!OperatingSystem.IsLinux()) throw new InvalidDataException("Linux package publication required.");
         PackageStage.InstallLinux(root, directory => VerifyPayload(directory));
         Console.WriteLine("ADC_LINUX_RELEASE_INSTALLED " + commit);
+    }
+    else if (args[0] == "prepare-windows-exchange")
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        WindowsPackageExchange.Prepare(root, commit, directory => VerifyPayload(directory));
+        Console.WriteLine("ADC_WINDOWS_EXCHANGE_PREPARED " + commit);
+    }
+    else if (args[0] == "exchange-windows-adc")
+    {
+        if (!OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
+        WindowsPackageExchange.Exchange(root, commit, args[5], args[6], (directory, source) => VerifyPayload(directory, source));
+        Console.WriteLine("ADC_WINDOWS_BINARY_EXCHANGE_COMMITTED " + commit);
     }
     else if (args[0] == "prepare-linux-exchange")
     {
@@ -140,7 +159,7 @@ try
     }
 }
 catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException
-    or JsonException or ArgumentException or FormatException or InvalidOperationException or PlatformNotSupportedException)
+    or JsonException or ArgumentException or FormatException or InvalidOperationException or PlatformNotSupportedException or System.ComponentModel.Win32Exception)
 {
     Console.Error.WriteLine("ADC release package verification failed: " + error.GetType().Name);
     return 78;
