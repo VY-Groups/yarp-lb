@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         run([dotnet,controller,"--disposable-dual-engine","init",state,"0"])
         initialized=True
         cfg=state/"config";candidate=state/"candidate";sec=state/"secrets"
-        if commercial and separate and not windows:
+        if commercial and separate:
             # Reuse the independently tested authenticated STARTTLS relay.
             # Install only this disposable CA on the hosted VM, before either
             # managed process starts. No TLS/revocation validation bypass.
@@ -148,16 +148,26 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             from real_smtp_otp import local_smtp, MAIL_USER, MAIL_PASSWORD, plaintext_mail
             mailport=reserve()
             mailbox,mail_ca=resources.enter_context(local_smtp(root,mailport))
-            trust_anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-adc-"+secrets.token_hex(8)+".crt")
-            if trust_anchor.exists() or trust_anchor.is_symlink():
-                raise RuntimeError("Unexpected existing fixture CA")
-            def remove_mail_trust():
-                trust_anchor.unlink(missing_ok=True)
+            if windows:
+                # Only the disposable CA goes in machine trust, which is
+                # available to the independently registered SCM account.
+                der=ssl.PEM_cert_to_DER_cert(mail_ca.read_text())
+                thumbprint=hashlib.sha1(der,usedforsecurity=False).hexdigest().upper()
+                cer=root/"smtp-ca.cer";cer.write_bytes(der)
+                certutil=pathlib.Path(os.environ["SystemRoot"])/"System32/certutil.exe"
+                run([certutil,"-f","-addstore","Root",cer])
+                resources.callback(lambda:run([certutil,"-delstore","Root",thumbprint]))
+            else:
+                trust_anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-adc-"+secrets.token_hex(8)+".crt")
+                if trust_anchor.exists() or trust_anchor.is_symlink():
+                    raise RuntimeError("Unexpected existing fixture CA")
+                def remove_mail_trust():
+                    trust_anchor.unlink(missing_ok=True)
+                    run(["/usr/sbin/update-ca-certificates"],timeout=90)
+                resources.callback(remove_mail_trust)
+                with trust_anchor.open("xb") as out:out.write(mail_ca.read_bytes())
+                trust_anchor.chmod(0o644)
                 run(["/usr/sbin/update-ca-certificates"],timeout=90)
-            resources.callback(remove_mail_trust)
-            with trust_anchor.open("xb") as out:out.write(mail_ca.read_bytes())
-            trust_anchor.chmod(0o644)
-            run(["/usr/sbin/update-ca-certificates"],timeout=90)
         threading.Thread(target=echo_tcp,args=(tcp_backend,),daemon=True).start()
         threading.Thread(target=echo_udp,args=(udp_backend,),daemon=True).start()
         threading.Thread(target=backend.serve_forever,daemon=True).start()
@@ -622,13 +632,6 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         if len(accounts)!=1 or accounts[0]["username"]!="native_ci_admin" or accounts[0]["role"]!="Administrator":
             raise RuntimeError("Initial bootstrap/login changed administrator inventory")
         print("ADC_NATIVE_CSRF_PRIVACY_SINGLE_ADMIN_PASS",flush=True)
-        if licensed_windows:
-            # The signed finalizer must have started both independently
-            # licensed engines, initialized the approved administrator and
-            # served the actual authenticated API. The C# coordinator has
-            # already checked HTTP/HTTPS/HTTP3/TCP/UDP and fence receipts.
-            print("ADC_WINDOWS_SIGNED_NATIVE_RAFT_ACTIVATION_PASS",flush=True)
-            raise SystemExit(0)
         if licensed_initial:
             # Enable a verified real mail relay through the authenticated
             # product API, not by replacing private state or faking a challenge.
@@ -695,6 +698,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             if admin_call("GET","/admin/api/mail")["enabled"]:
                 raise RuntimeError("Disposable relay state not restored")
             print("ADC_LICENSED_SIGNED_INSTALL_INTERACTIVE_OTP_ROLLBACK_PASS",flush=True)
+        if licensed_windows:
+            print("ADC_WINDOWS_SIGNED_NATIVE_RAFT_ACTIVATION_PASS",flush=True)
+            raise SystemExit(0)
         del approved_input
         cookies={c.name:c.value for c in jar}
         write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
