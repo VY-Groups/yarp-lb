@@ -8,8 +8,12 @@ using System.Windows.Forms;
 internal sealed class SetupWizard : Form
 {
     private readonly Button commission=new(){Text="1. Install signed release",AutoSize=true};
-    private readonly Button bind=new(){Text="2. Bind licensed scope",AutoSize=true};
-    private readonly Button finalize=new(){Text="3. Activate and verify",AutoSize=true};
+    private readonly Button bind=new(){Text="3. Bind licensed scope",AutoSize=true};
+    private readonly ComboBox authority=new(){DropDownStyle=ComboBoxStyle.DropDownList,Width=450};
+    private readonly TextBox importPin=new(){MaxLength=64,Width=450,CharacterCasing=CharacterCasing.Upper};
+    private readonly Button perform=new(){Text="Run selected commissioning operation",AutoSize=true};
+    private readonly Label instructions=new(){AutoSize=true,MaximumSize=new Size(620,0)};
+    private readonly Button finalize=new(){Text="4. Activate and verify",AutoSize=true};
     private readonly Button close=new(){Text="Close",AutoSize=true};
     private readonly TextBox scope=new(){MaxLength=64,Width=450,CharacterCasing=CharacterCasing.Upper};
     private readonly TextBox policy=new(){Width=450,ReadOnly=true};
@@ -34,8 +38,13 @@ internal sealed class SetupWizard : Form
         Note("Use only a release whose publisher and digest have been independently verified. The included engine payload is checked before installation.");
         flow.Controls.Add(commission);
         Heading("Commission the three independent identities");
-        Note("After installation, import the signed controller and role licenses, protected Raft credentials, and approved bootstrap configuration using the offline commissioning procedure. Then enter the independently approved scope.");
-        flow.Controls.Add(scope);flow.Controls.Add(bind);
+        Note("Generate requests under the permanent identities, obtain independently signed allocations, and stage protected files in the fixed offline exchange directories. Select each operation below.");
+        authority.Items.AddRange(["Controller: prepare staging","Controller: initialize identity","Controller: generate request","Controller: import license","Gateway: initialize identity","Gateway: generate request","Gateway: import license","Gateway: verify license","L4: initialize identity","L4: generate request","L4: import license","L4: verify license","Controller: import quorum","Controller: verify quorum","Import approved bootstrap"]);
+        authority.SelectedIndex=0;
+        flow.Controls.Add(authority);flow.Controls.Add(instructions);
+        Note("Independent import digest (when required):");flow.Controls.Add(importPin);
+        Note("Independently approved allocation scope (when required):");flow.Controls.Add(scope);
+        flow.Controls.Add(perform);flow.Controls.Add(bind);
         Heading("Finalize approved initial activation");
         Note("Select the protected activation policy and enter its independently supplied SHA-256 digest. Do not derive approval from an untrusted file.");
         var picker=new FlowLayoutPanel{AutoSize=true,WrapContents=false};picker.Controls.Add(policy);picker.Controls.Add(browse);flow.Controls.Add(picker);
@@ -43,6 +52,8 @@ internal sealed class SetupWizard : Form
         Heading("Operation result");
         flow.Controls.Add(status);flow.Controls.Add(progress);flow.Controls.Add(close);
         commission.Click+=async (_,_)=>await Execute(["commission"],"Signed files installed. Complete offline licensing before activation.");
+        perform.Click+=async (_,_)=>await Execute(AuthorityArgs(),"Commissioning operation verified. Services remain disabled and stopped.");
+        authority.SelectedIndexChanged+=(_,_)=>UpdateControls();importPin.TextChanged+=(_,_)=>UpdateControls();
         bind.Click+=async (_,_)=>await Execute(["bind-scope",scope.Text],"All three license identities match the approved scope. Services remain stopped.");
         finalize.Click+=async (_,_)=>await Execute(["finalize",policy.Text,pin.Text],"Initial activation and authenticated readiness verified. Both services are configured for startup.");
         close.Click+=(_,_)=>Close();
@@ -56,9 +67,34 @@ internal sealed class SetupWizard : Form
         FormClosing+=(_,e)=>{if(busy){e.Cancel=true;status.Text="An installer transaction is active. Closing is refused until it reaches a terminal result.";}};
         UpdateControls();
     }
+    private string[] AuthorityArgs()=>authority.SelectedIndex switch
+    {
+        0=>["authority","prepare"],1=>["authority","license-init"],2=>["authority","license-request"],
+        3=>["authority","license-import",importPin.Text],
+        4=>["role","gateway","init"],5=>["role","gateway","request"],
+        6=>["role","gateway","import",importPin.Text,scope.Text],7=>["role","gateway","verify",scope.Text],
+        8=>["role","l4","init"],9=>["role","l4","request"],
+        10=>["role","l4","import",importPin.Text,scope.Text],11=>["role","l4","verify",scope.Text],
+        12=>["authority","quorum-import",importPin.Text],13=>["authority","verify"],
+        14=>["authority","bootstrap-import",importPin.Text],
+        _=>throw new InvalidOperationException("Select commissioning operation.")
+    };
     private void UpdateControls()
     {
         commission.Enabled=!busy;scope.Enabled=!busy;bind.Enabled=!busy&&Digest(scope.Text);
+        var selected=authority.SelectedIndex;
+        bool needsPin=selected is 3 or 6 or 10 or 12 or 14, needsScope=selected is 6 or 7 or 10 or 11;
+        authority.Enabled=!busy;importPin.Enabled=!busy&&needsPin;
+        perform.Enabled=!busy&&selected>=0&&(!needsPin||Digest(importPin.Text))&&(!needsScope||Digest(scope.Text));
+        instructions.Text=selected switch
+        {
+            2 or 3=>@"Controller exchange: %ProgramData%\GatewayCoreADC\controller\authority-import (controller.gcr / controller.lic).",
+            5 or 6=>@"Gateway exchange: %ProgramData%\GatewayCoreADC\gateway\state\ControlPlane\license-exchange (activation.gcr / activation.lic).",
+            9 or 10=>@"L4 exchange: %ProgramData%\GatewayCoreADC\l4\state\license-exchange (activation.gcr / activation.lic).",
+            12=>@"Stage quorum-import.json, quorum.json, ca.pem, client.pem and client.key in the private controller\authority-import directory.",
+            14=>@"Stage import.json and exact approved configuration and certificate inventory in the private controller\import directory.",
+            _=>"Run only after completing the required preceding operations. Existing identity state will not be replaced."
+        };
         policy.Enabled=!busy;pin.Enabled=!busy;browse.Enabled=!busy;finalize.Enabled=!busy&&policy.Text.Length>0&&Digest(pin.Text);
         close.Enabled=!busy;progress.MarqueeAnimationSpeed=busy?30:0;
     }

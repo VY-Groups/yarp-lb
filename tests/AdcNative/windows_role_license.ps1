@@ -338,7 +338,14 @@ try{
     }
     BindScope ('F'*64) $roleScriptPin 'Independent controller license scope mismatch'
     BindScope $scope ('0'*64) 'Independent release authority digest mismatch'
-    BindScope $scope $roleScriptPin $null
+    foreach($role in @('gateway','l4')){
+        $out=@(& $setup role $role verify ('F'*64))
+        Must ($LASTEXITCODE -eq 78) 'Wrong scope accepted by signed Setup role verification'
+        $out=@(& $setup role $role verify $scope)
+        Must ($LASTEXITCODE -eq 0 -and $out -ccontains ('ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE role-verify '+$role)) 'Signed Setup role verification failed'
+    }
+    $out=@(& $setup bind-scope $scope)
+    Must ($LASTEXITCODE -eq 0 -and $out -ccontains ('ADC_WINDOWS_LICENSE_SCOPE_BOUND '+$scope)) 'Signed Setup scope binding failed'
     BindScope $scope $roleScriptPin $null
     Must ((Get-FileHash -LiteralPath $controllerKey).Hash -eq $controllerHash) 'Controller DPAPI identity changed'
     Controller @('verify') 78 $null # still refuses without independently imported quorum
