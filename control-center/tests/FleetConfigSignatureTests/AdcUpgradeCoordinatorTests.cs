@@ -1,0 +1,96 @@
+// Fault-injection coverage of the transaction core, not native acceptance.
+internal static class AdcUpgradeCoordinatorTests
+{
+    private sealed class Runtime(AdcUpgradeCoordinator.Intent intent):IAdcUpgradeRuntime
+    {
+        internal string Source=intent.PreviousSource;
+        internal AdcDeploymentJournal.Snapshot Configuration=intent.Before;
+        internal bool Running=true,Authority=true,FailArchive,FailRollback,LoseAuthority;
+        internal string? Fail;
+        internal int Mutations;
+        internal void Fault(string point)
+        {
+            if(Fail!=point)return;
+            Fail=null;
+            if(LoseAuthority)Authority=false;
+            throw new IOException("Injected failure "+point);
+        }
+        public void VerifyPrepared(string previous,string target,AdcDeploymentJournal.Snapshot before,AdcDeploymentJournal.Snapshot after)
+        {
+            RequireAuthority();
+            if(FailArchive||previous!=intent.PreviousSource||target!=intent.TargetSource||before!=intent.Before||after!=intent.After)
+                throw new InvalidDataException("Invalid archive.");
+        }
+        public void RequireAuthority(){if(!Authority)throw new InvalidOperationException("Fence lost.");}
+        public void StopAndInhibitBoth(){RequireAuthority();Mutations++;Running=false;Fault("stop");}
+        public void VerifyStoppedAndInhibited(){RequireAuthority();if(Running)throw new InvalidOperationException("Running.");}
+        public void SelectRelease(string desired,string other)
+        {
+            VerifyStoppedAndInhibited();Mutations++;
+            if(FailRollback&&desired==intent.PreviousSource)throw new IOException("Rollback unavailable.");
+            if(Source!=desired&&Source!=other)throw new InvalidDataException("Unexpected release.");
+            Source=desired;Fault("exchange");
+        }
+        public void RestoreOrMigrateConfiguration(AdcDeploymentJournal.Snapshot desired)
+        {VerifyStoppedAndInhibited();Mutations++;Configuration=desired;Fault("configuration");}
+        public void RestoreApprovedStartupAndStart(){RequireAuthority();Mutations++;Running=true;Fault("start");}
+        public AdcUpgradeObservation Observe()
+        {
+            RequireAuthority();
+            if(Source==intent.TargetSource&&Fail=="readiness"){Fail=null;return new(Source,Configuration,false,true);}
+            return new(Source,Configuration,Running,Running);
+        }
+    }
+    private static void Must(bool ok,string label){if(!ok)throw new InvalidOperationException("Upgrade test: "+label);}
+    private static void Refused(Action action)
+    {
+        try{action();}catch(Exception e) when(e is InvalidOperationException or IOException or AggregateException or InvalidDataException){return;}
+        throw new InvalidOperationException("Expected upgrade refusal.");
+    }
+    internal static void Run()
+    {
+        if(!OperatingSystem.IsWindows()&&!OperatingSystem.IsLinux())return;
+        var root=Path.Combine(Path.GetTempPath(),"adc-upgrade-tests-"+Guid.NewGuid().ToString("N"));
+        if(OperatingSystem.IsWindows())WindowsStateProtection.CreateNewOfflinePrivateDirectory(root);
+        else Directory.CreateDirectory(root,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+        try
+        {
+            string D(char c)=>new(c,64);
+            var before=new AdcDeploymentJournal.Snapshot(D('A'),D('B'),D('C'),D('D'),D('E'),D('F'));
+            var after=before with {GatewayConfigSha256=D('9')};
+            AdcUpgradeCoordinator.Intent NewIntent()=>new("rollout_"+Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)),1,
+                D('1'),D('2'),new string('a',40),new string('b',40),before,after);
+            var intent=NewIntent();var runtime=new Runtime(intent);var coordinator=new AdcUpgradeCoordinator(root,intent,runtime);
+            Must(coordinator.Run().Phase==AdcUpgradeCoordinator.Phase.Committed,"commit exact release/config");
+            var mutations=runtime.Mutations;
+            Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.Committed&&runtime.Mutations==mutations,"terminal recovery does not mutate");
+            Refused(()=>coordinator.Run());
+            foreach(var point in new[]{"stop","exchange","configuration","start","readiness"})
+            {
+                intent=NewIntent();runtime=new Runtime(intent){Fail=point};
+                coordinator=new(root,intent,runtime);
+                Refused(()=>coordinator.Run());
+                Must(coordinator.Read()?.Phase==AdcUpgradeCoordinator.Phase.RolledBack&&
+                    runtime.Source==intent.PreviousSource&&runtime.Configuration==before&&runtime.Running,
+                    "restores both exact release and configuration after "+point);
+            }
+            intent=NewIntent();runtime=new Runtime(intent){Fail="configuration",LoseAuthority=true};
+            coordinator=new(root,intent,runtime);Refused(()=>coordinator.Run());
+            Must(coordinator.Read()?.Phase==AdcUpgradeCoordinator.Phase.Applying&&!runtime.Running,"lost fence retains intent");
+            mutations=runtime.Mutations;Refused(()=>coordinator.Recover());
+            Must(runtime.Mutations==mutations,"no mutation without authority");
+            runtime.Authority=true;
+            Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.RolledBack,"original fence recovery");
+            intent=NewIntent();runtime=new Runtime(intent){Fail="start",FailRollback=true};
+            coordinator=new(root,intent,runtime);Refused(()=>coordinator.Run());
+            Must(coordinator.Read()?.Phase==AdcUpgradeCoordinator.Phase.RollingBack,"failed compensation remains unresolved");
+            runtime.FailRollback=false;
+            Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.RolledBack,"retry compensation only");
+            intent=NewIntent();runtime=new Runtime(intent){FailArchive=true};
+            coordinator=new(root,intent,runtime);Refused(()=>coordinator.Run());
+            Must(coordinator.Read() is null&&runtime.Mutations==0,"invalid preparation never dispatches");
+            Console.WriteLine("ADC_TWO_VERSION_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");
+        }
+        finally{Directory.Delete(root,true);}
+    }
+}
