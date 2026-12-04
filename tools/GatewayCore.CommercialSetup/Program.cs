@@ -98,6 +98,8 @@ internal static class Setup
                     ["-AuthorityAction","stage","-StageItem",item,"-StageInput",Local(source,false),"-AuthorityPin",digest],
                 ["migration",var action,var policy,var pin] when (action is "prepare-migration" or "migrate-state" or "recover-migration")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
                     ["-Finalize","-MigrationAction",action,"-Policy",Local(policy,false),"-PolicySha256",pin],
+                ["verify-reboot",var policy,var pin] when Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
+                    ["-Finalize","-RuntimeProof","reboot","-Policy",Local(policy,false),"-PolicySha256",pin],
                 ["verify-runtime",var side,var policy,var pin] when (side is "before" or "after")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
                     ["-Finalize","-RuntimeProof",side,"-Policy",Local(policy,false),"-PolicySha256",pin],
                 ["finalize",var policy,var pin] when Hex(pin,64)&&pin==pin.ToUpperInvariant()=>["-Finalize","-Policy",Local(policy,false),"-PolicySha256",pin],
@@ -165,12 +167,23 @@ internal static class Setup
                 "stage"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage",
                 "role"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE role-"+args[2]+" "+args[1],
                 "migration"=>"ADC_WINDOWS_SIGNED_MIGRATION "+commit+" "+(args[1]=="prepare-migration"?"ADC_CUSTOMER_MIGRATION_PREPARED":"ADC_CUSTOMER_MIGRATION_COMMITTED"),
+                "verify-reboot"=>"ADC_WINDOWS_SIGNED_REBOOT_VERIFIED "+commit,
                 "verify-runtime"=>"ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED "+commit+" "+args[1],
                 _=>"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED "+commit};
             if(args is ["migration","recover-migration",_,_])
             {
                 var rollback="ADC_WINDOWS_SIGNED_MIGRATION "+commit+" ADC_CUSTOMER_MIGRATION_ROLLEDBACK";
                 if(result.Split('\n').Any(line=>line.Trim()==rollback))expected=rollback;
+            }
+            if(args[0]=="verify-reboot")
+            {
+                var prefix=expected+" ADC_POST_REBOOT_VERIFIED previous=";
+                var rows=result.Split('\n').Select(line=>line.Trim()).Where(line=>line.StartsWith(prefix,StringComparison.Ordinal)).ToArray();
+                if(rows.Length!=1)throw new InvalidDataException("Missing signed reboot evidence.");
+                var pair=rows[0][prefix.Length..].Split(" current=",StringSplitOptions.None);
+                if(pair.Length!=2||pair.Any(x=>!Hex(x,64)||x!=x.ToUpperInvariant())||pair[0]==pair[1])
+                    throw new InvalidDataException("Distinct operating-system boot identities required.");
+                expected=rows[0];
             }
             if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))
                 throw new InvalidOperationException("Signed setup operation refused or incomplete.");
