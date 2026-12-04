@@ -214,6 +214,59 @@ if (-not $actual.AreAccessRulesProtected -or
 
 
 
+    if os.name=="nt":
+        # Disposable Windows fixed-path exchange; never execute either payload.
+        import shutil
+        fixed=Path(os.environ["ProgramFiles"])/"GatewayCore"
+        installed=fixed/"ADC"
+        slot=fixed/(".adc-exchange-"+wrong_source)
+        holding=fixed/(".adc-exchange-holding-"+wrong_source)
+        names=("GatewayCoreYarp","GatewayCoreL4")
+        sc=str(Path(os.environ["SystemRoot"])/"System32/sc.exe")
+        if fixed.exists() or fixed.is_symlink():
+            raise RuntimeError("Existing Windows installation refused")
+        for name in names:
+            if subprocess.run([sc,"query",name],capture_output=True).returncode!=1060:
+                raise RuntimeError("Existing Windows service refused")
+        created=[]
+        def service(*args):
+            subprocess.run([sc,*args],check=True,capture_output=True,timeout=30)
+        def verify_installed(commit):
+            assert dotnet(verifier,"verify-installed-adc",installed,commit,trust,pin)=="ADC_RELEASE_PACKAGES_VERIFIED "+commit
+        def swap(target,current,status=0):
+            result=dotnet(verifier,"exchange-windows-adc",installed,target,trust,pin,current,wrong_source,expected_status=status)
+            assert result==("ADC_WINDOWS_BINARY_EXCHANGE_COMMITTED "+target if status==0 else "")
+        try:
+            assert dotnet(verifier,"install-windows-adc",candidate,source,trust,pin)=="ADC_WINDOWS_RELEASE_INSTALLED "+source
+            for name,binary in zip(names,(installed/"gateway/GatewayCoreYarp.exe",installed/"l4/L4Proxy.exe")):
+                service("create",name,"binPath=",str(binary),"start=","disabled")
+                created.append(name)
+            assert dotnet(verifier,"prepare-windows-exchange",next_candidate,wrong_source,trust,pin)=="ADC_WINDOWS_EXCHANGE_PREPARED "+wrong_source
+            service("config",names[0],"start=","demand")
+            swap(wrong_source,source,78)
+            verify_installed(source)
+            service("config",names[0],"start=","disabled")
+            swap(wrong_source,source)
+            verify_installed(wrong_source)
+            swap(wrong_source,source)
+            swap(source,wrong_source)
+            verify_installed(source)
+            # Simulate the two exact interrupted rename checkpoints on the
+            # disposable stopped host; recovery must use the same signed pair.
+            installed.rename(holding)
+            swap(wrong_source,source)
+            verify_installed(wrong_source)
+            installed.rename(holding)
+            slot.rename(installed)
+            swap(source,wrong_source)
+            verify_installed(source)
+            swap(source,wrong_source)
+            assert slot.is_dir() and not holding.exists()
+            print("ADC_SIGNED_WINDOWS_BINARY_EXCHANGE_RECOVERY_ROLLBACK_PASS")
+        finally:
+            for name in created:service("delete",name)
+            if fixed.exists():shutil.rmtree(fixed)
+
     if os.name!="nt":
         # Real fixed-path binary exchange on the disposable VM. Both release
         # manifests are signed; neither candidate is executed in this test.
