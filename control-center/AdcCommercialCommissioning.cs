@@ -195,6 +195,10 @@ internal static class AdcCommercialCommissioning
                     _=Scope(license);
                     return AdcShippingOperator.Run(["--adc-deploy","enable-boot",installPolicy,installDigest],quorum,requireProvisioned:true);
                 }
+            case ["--adc-controller","health",var healthPolicy,var healthDigest]:
+                using(var license=OpenLicense())
+                using(var quorum=OpenQuorum(Scope(license),false))
+                    return AdcShippingOperator.Run(["--adc-deploy","health",healthPolicy,healthDigest],quorum,requireProvisioned:true);
             case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot",var policy,var digest]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))

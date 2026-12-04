@@ -17,6 +17,15 @@ if(args.Length>0&&args[0]=="--adc-role-license")
     try{return AdcRoleLicense.Run(args,"l4");}
     catch(Exception ex){Console.Error.WriteLine("ADC role licensing refused: "+ex.GetType().Name);return 78;}
 }
+if(args.Length>0&&args[0]=="--adc-role-health")
+{
+    try
+    {
+        if(args.Length!=2)throw new InvalidDataException("Expected licensed health scope.");
+        return AdcRoleLicense.ReadL4Health(args[1]);
+    }
+    catch(Exception ex){Console.Error.WriteLine("ADC role health refused: "+ex.GetType().Name);return 78;}
+}
 if(EngineLicenseGate.Command(args,out var licenseExit))return licenseExit;
 var managedScope=AdcRoleLicense.RequireManagedL4(args);
 using var engineLicense=EngineLicenseGate.Start("l4");

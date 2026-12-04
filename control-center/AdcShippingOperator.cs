@@ -108,15 +108,104 @@ internal static class AdcShippingOperator
             TimeSpan.FromSeconds(5));
     }
 
+
+    private sealed record ProbeRow(string Protocol,string Listener,int MemberIndex,string Host,int Port,int Weight,
+        string Status,DateTimeOffset? ObservedUtc);
+    private sealed record HealthReport(int Schema,string ConfigSha256,string Instance,int ProcessId,bool Running,
+        DateTimeOffset PublishedUtc,ProbeRow[] Members);
+
+    // Only fixed configuration-derived endpoints are emitted. Never print
+    // the role file verbatim, untrusted error text, credentials or cookies.
+    private static int ReportHealth(HostDocument cfg,AdcHostApproval.Document approved,FleetQuorum quorum,
+        AdcProvisionedActiveStorage storage,AdcManagementReadiness management)
+    {
+        const string binary="/opt/gatewaycore/adc/l4/L4Proxy";
+        var timeout=TimeSpan.FromSeconds(30);
+        void Majority()
+        {
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            quorum.VerifyAvailability(deadline.Token).GetAwaiter().GetResult();
+        }
+        using(var checkedLock=PrivateKeyFileSecurity.OpenPrivateFileRead(Path.Combine(cfg.LockDirectory,"adc-host.lock"),
+            "ADC health inspection lock",requireSingleLink:true)){}
+        using var gate=new FileStream(Path.Combine(cfg.LockDirectory,"adc-host.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        Majority();
+        var bundle=Bundle(cfg.Active,approved.ApprovedRevision,storage);
+        if(bundle.Identity!=approved.Before&&bundle.Identity!=approved.After)
+            throw new InvalidDataException("Active configuration is not covered by approved health inspection.");
+        var native=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.L4,cfg.L4Service,()=>{},timeout);
+        var gateway=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,()=>{},timeout);
+        var l=native.RunningIdentity();var g=gateway.RunningIdentity();
+        AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,timeout);
+        var report=Parse<HealthReport>(Encoding.UTF8.GetBytes(AdcNativeServiceControl.Run("/usr/sbin/runuser",
+            ["-u","gateway-l4","--","/usr/bin/env","-i","PATH=/usr/bin:/bin",binary,"--adc-role-health",quorum.Scope],timeout)));
+        var now=DateTimeOffset.UtcNow;
+        var digest=Convert.ToHexString(SHA256.HashData(bundle.L4Bytes()));
+        if(report.Schema!=1||report.ConfigSha256!=digest||report.ProcessId!=l.Pid||!report.Running||
+            !Guid.TryParseExact(report.Instance,"N",out _)||report.PublishedUtc>now.AddSeconds(1)||
+            report.PublishedUtc<now.AddSeconds(-10)||report.PublishedUtc.UtcDateTime.Ticks<l.StartUtcTicks||
+            report.Members is not {Length:>=1 and <=320})
+            throw new InvalidDataException("L4 health evidence is stale or does not identify the running configuration.");
+        var transport=JsonNode.Parse(bundle.L4Bytes())!.AsObject();
+        if(!EngineConfigContract.Validate("l4",transport,cfg.AllowPublicL4))
+            throw new InvalidDataException("Active transport configuration refused.");
+        var rows=report.Members.ToDictionary(x=>(x.Protocol,x.Listener,x.MemberIndex));
+        var output=new List<object>();
+        foreach(var protocol in new[]{"TCP","UDP"})
+        {
+            if(transport[protocol=="TCP"?"Tcp":"Udp"] is not JsonArray listeners)continue;
+            foreach(var item in listeners)
+            {
+                var listener=item!.AsObject();
+                var id=listener["Name"]!.GetValue<string>();
+                var interval=listener[protocol=="TCP"?"ProbeIntervalSeconds":"UdpProbeIntervalSeconds"]?.GetValue<int>()??5;
+                var backends=listener["Backends"]!.AsArray();
+                for(int index=0;index<backends.Count;index++)
+                {
+                    var backend=backends[index]!.AsObject();
+                    var host=backend["Host"]!.GetValue<string>();var port=backend["Port"]!.GetValue<int>();
+                    var weight=backend["Weight"]?.GetValue<int>()??1;
+                    if(!rows.Remove((protocol,id,index),out var row)||row.Host!=host||row.Port!=port||row.Weight!=weight||
+                        row.Status is not ("healthy" or "unhealthy" or "unknown" or "draining" or "not-configured"))
+                        throw new InvalidDataException("L4 probe inventory differs from active configuration.");
+                    var status="unknown";
+                    DateTimeOffset? observed=null;
+                    if(backend["DrainNewConnections"]?.GetValue<bool>()==true)status="draining";
+                    else if(protocol=="UDP"&&listener["UdpProbePayload"] is null)status="not-configured";
+                    else if(row.Status is "healthy" or "unhealthy"&&row.ObservedUtc is { } at&&
+                        at<=report.PublishedUtc&&at.UtcDateTime.Ticks>=l.StartUtcTicks&&
+                        at>=now.AddSeconds(-Math.Clamp(interval*3+5,8,185)))
+                    {status=row.Status;observed=at;}
+                    output.Add(new{protocol,listener=id,memberIndex=index,host,port,weight,status,observedUtc=observed});
+                }
+            }
+        }
+        if(rows.Count!=0)throw new InvalidDataException("Unexpected L4 probe evidence members.");
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(6));
+        var gatewayReady=management.VerifyAsync(bundle,deadline.Token).GetAwaiter().GetResult();
+        if(native.RunningIdentity()!=l||gateway.RunningIdentity()!=g||
+            Bundle(cfg.Active,approved.ApprovedRevision,storage).Identity!=bundle.Identity)
+            throw new InvalidOperationException("Engine identities or active configuration changed during health inspection.");
+        Majority();
+        Console.WriteLine(JsonSerializer.Serialize(new{schema=1,configSha256=digest,
+            l4ProcessId=l.Pid,gatewayProcessId=g.Pid,gatewayAuthenticatedReady=gatewayReady,
+            observedUtc=now,members=output},Json));
+        return 0;
+    }
+
     internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false)
     {
-        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot"))
+        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
+        var health=args[1]=="health";
+        if(health&&(!requireProvisioned||!OperatingSystem.IsLinux()))
+            throw new InvalidOperationException("Licensed Linux controller health inspection required.");
         var rebootProof=args[1]=="verify-reboot";
         var boot=rebootProof||args[1] is "enable-boot" or "recover-boot";
         var activation=boot||args[1] is "activate" or "recover-activation";
-        if(activation?(!requireProvisioned||cfg.Schema!=2||cfg.Purpose!="initial-activation"):cfg.Purpose is not null)
+        if(health ? (cfg.Schema!=2||cfg.Purpose is not (null or "initial-activation")) :
+            activation?(!requireProvisioned||cfg.Schema!=2||cfg.Purpose!="initial-activation"):cfg.Purpose is not null)
             throw new InvalidDataException("Dedicated initial-activation policy required; cannot reuse deployment approval.");
         if((requireProvisioned&&cfg.Schema!=2)||cfg.Schema is not (1 or 2) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
             cfg.SigningKeys.Any(x=>x.Key!=FleetConfigSignature.KeyIdFromPublicKey(x.Value)) ||
@@ -130,7 +219,7 @@ internal static class AdcShippingOperator
         if(cfg.Management.ClientCertificate is null||cfg.Management.ClientKey is null||
             cfg.Management.Root is null||cfg.BeforeProbes is null||cfg.AfterProbes is null)
             throw new InvalidDataException("Incomplete protected operator inputs.");
-        if(cfg.Management.InitialCredentials is not null&&!activation)
+        if(cfg.Management.InitialCredentials is not null&&!activation&&!health)
             throw new InvalidDataException("Initial credentials forbidden for ordinary deployment.");
         var inputs=new List<string>{args[2],cfg.Approval.Path,cfg.GrantFile,
             cfg.Management.ClientCertificate.Path,cfg.Management.ClientKey.Path,
@@ -175,8 +264,10 @@ internal static class AdcShippingOperator
                 {
                     var session=Parse<Session>(Read(cfg.Management.SessionFile,32768));
                     return(session.SessionToken,session.PrivacyToken);
-                },!rebootProof&&cfg.Management.InitialCredentials is { } first?
+                },!health&&!rebootProof&&cfg.Management.InitialCredentials is { } first?
                     new AdcInitialManagementSession(()=>Parse<AdcInitialManagementSession.ApprovedInput>(ReadPinned(first,16384))):null);
+            if(health)
+                return ReportHealth(cfg,approved,quorum,provisioned!,management);
             var beforeProbes=Probes(cfg.BeforeProbes,owned);
             var afterProbes=Probes(cfg.AfterProbes,owned);
             AdcProtocolReadiness Select(AdcDeploymentBundle b)=>
