@@ -450,6 +450,28 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     observed=run(["systemctl","show",name,"--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,NRestarts"],False)
                     print(name+" startup state: "+observed.stdout,flush=True)
             raise
+        if licensed_initial:
+            evidence=commissioned/("l4" if windows else "gateway-l4")/"state/l4-health.json"
+            def probe_evidence():
+                report=json.loads(evidence.read_bytes())
+                if report["configSha256"]!=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper():
+                    return False
+                if report["schema"]!=1 or report["running"] is not True or report["processId"]<=0:
+                    return False
+                members={(x["protocol"],x["listener"]):x for x in report["members"]}
+                tcp_member=members[("TCP","tcp")]
+                udp_member=members[("UDP","udp")]
+                if tcp_member["status"]!="healthy" or not tcp_member["observedUtc"]:
+                    return False
+                if udp_member["status"]!="not-configured" or udp_member["observedUtc"] is not None:
+                    raise RuntimeError("Unprobed UDP member falsely reported as healthy")
+                if not windows:
+                    if evidence.stat().st_mode&0o777!=0o600:
+                        raise RuntimeError("L4 diagnostic evidence is not private")
+                    run(["runuser","-u","gateway-gateway","--","test","-r",evidence],False)
+                return True
+            wait(probe_evidence,"actual L4 probe evidence")
+            print("ADC_LICENSED_L4_PROBE_EVIDENCE_PASS",flush=True)
         admin_base=f"https://[::1]:{admin}"
         def admin_call(method,path,data=None,csrf=None):
             headers={"Accept":"application/json"}
@@ -614,6 +636,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             proxy["AdminCrossEngineBindings"]={"udp":{"Cluster":"backend","ServiceGroup":"shared","Protocol":"UDP"}}
             l4_doc=json.loads(unlinked["l4.json"])
             l4_doc["Udp"][0]["BalancingPolicy"]="WeightedRoundRobin"
+            l4_doc["Udp"][0]["UdpProbePayload"]="adc-health"
+            l4_doc["Udp"][0]["UdpProbeExpectedResponse"]="adc-health"
             l4_doc["Udp"][0]["Backends"]=[{"Host":"127.0.0.1","Port":port,"Weight":weight}]
             write(candidate/"appsettings.json",gateway_doc)
             write(candidate/"l4.json",l4_doc)
@@ -667,6 +691,15 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         invoke("commit",6);verify_object_commit("shared object creation")
         if separate and admin_call("GET","/admin/api/state")["crossEngineBindings"]!={"udp":{"Cluster":"backend","ServiceGroup":"shared","Protocol":"UDP"}}:
             raise RuntimeError("Active shared binding inventory differs")
+        if licensed_initial:
+            def shared_probe_evidence():
+                report=json.loads(evidence.read_bytes())
+                if report["configSha256"]!=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper() or not report["running"]:
+                    return False
+                return any(x["protocol"]=="UDP" and x["listener"]=="udp" and x["port"]==backend.server_port and
+                           x["status"]=="healthy" and x["observedUtc"] for x in report["members"])
+            wait(shared_probe_evidence,"actual shared UDP probe evidence")
+            print("ADC_LICENSED_SHARED_UDP_PROBE_EVIDENCE_PASS",flush=True)
         print("ADC_NATIVE_SHARED_OBJECT_CREATE_PASS",flush=True)
         shared_candidate(3,backend.server_port)
         invoke("commit",7);verify_object_commit("shared object update")
