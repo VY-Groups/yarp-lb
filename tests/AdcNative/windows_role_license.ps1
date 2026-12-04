@@ -5,6 +5,10 @@ if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted
 $install=Join-Path $env:ProgramFiles 'GatewayCore\ADC'
 $root=Join-Path $env:ProgramData 'GatewayCoreADC'
 $names=@('GatewayCoreYarp','GatewayCoreL4')
+$targetSource=$env:GITHUB_SHA
+$twoVersion=$env:GC_ADC_WINDOWS_TWO_VERSION -eq 'true'
+$previousSource='3d2adcd1fef1a046064c3797b147e19a63f48487'
+$previousWorktree=Join-Path $env:RUNNER_TEMP 'adc-previous-windows-source'
 $fixture=Join-Path $env:RUNNER_TEMP ('adc-role-'+[Guid]::NewGuid().ToString('N'))
 if((Test-Path $install) -or (Test-Path $root)){throw 'Existing fixture root'}
 foreach($name in $names){if(Get-Service $name -ErrorAction SilentlyContinue){throw 'Existing service'}}
@@ -55,14 +59,42 @@ try{
     $verifierPin=(Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash
     $trust=Join-Path $release 'release-trust.json'
     $trustPin=(Get-FileHash -LiteralPath $trust -Algorithm SHA256).Hash
+    if($twoVersion){
+        Must ($targetSource -cne $previousSource) 'Distinct source revisions required'
+        & git fetch --no-tags --depth=1 origin $previousSource
+        Must ($LASTEXITCODE -eq 0) 'Previous source fetch failed'
+        & git worktree add --detach $previousWorktree $previousSource
+        Must ($LASTEXITCODE -eq 0) 'Previous source checkout failed'
+        Must ((& git -C $previousWorktree rev-parse HEAD) -ceq $previousSource) 'Previous source pin differs'
+        $env:GITHUB_SHA=$previousSource
+    }
     foreach($role in @('gateway','l4')){
         $project=if($role -eq 'gateway'){'control-center/GatewayCoreYarp.csproj'}else{'engines/L4/L4Proxy.csproj'}
         $package=Join-Path $payload $role
+        if($twoVersion){$project=Join-Path $previousWorktree $project}
         Invoke-Dotnet @('publish',$project,'-c','Release','-o',$package,
             '-p:GatewayCoreCommercial=true',"-p:GatewayCoreTrustFile=$keys\trust.json",
             '-p:GatewayCoreReleasePackage=true',"-p:GatewayCoreReleaseTrustFile=$release\release-trust.json",
             "-p:GatewayCoreReleaseSourceCommit=$env:GITHUB_SHA")
         Invoke-Dotnet @($dll,'--ci-release-manifest',$release,$package,$env:GITHUB_SHA)
+    }
+    if($twoVersion){
+        $targetRoot=Join-Path $fixture 'upgrade-target'
+        $targetPayload=Join-Path $targetRoot 'payload'
+        foreach($role in @('gateway','l4')){
+            $project=if($role -eq 'gateway'){'control-center/GatewayCoreYarp.csproj'}else{'engines/L4/L4Proxy.csproj'}
+            $package=Join-Path $targetPayload $role
+            Invoke-Dotnet @('publish',$project,'-c','Release','-o',$package,
+                '-p:GatewayCoreCommercial=true',"-p:GatewayCoreTrustFile=$keys\trust.json",
+                '-p:GatewayCoreReleasePackage=true',"-p:GatewayCoreReleaseTrustFile=$release\release-trust.json",
+                "-p:GatewayCoreReleaseSourceCommit=$targetSource")
+            Invoke-Dotnet @($dll,'--ci-release-manifest',$release,$package,$targetSource)
+        }
+        $targetSourceFile=Join-Path $targetRoot 'source.commit'
+        [IO.File]::WriteAllText($targetSourceFile,$targetSource,[Text.UTF8Encoding]::new($false))
+        [IO.File]::WriteAllText((Join-Path $targetRoot 'verifier.sha256'),$verifierPin)
+        [IO.File]::WriteAllText((Join-Path $targetRoot 'release.sha256'),$trustPin)
+        $env:GC_ADC_UPGRADE_TARGET_ROOT=$targetRoot
     }
     # Fixture trust pins are derived from the independently built verifier
     # and disposable issuer, not the candidate executable.
@@ -145,6 +177,19 @@ try{
         RefuseProductionSignature $env:GC_ADC_SIGNED_SETUP_SHA256 ('0'*64) 'Independent publisher certificate mismatch'
         RefuseProductionSignature $env:GC_ADC_SIGNED_SETUP_SHA256 $publisherPin 'Production Setup requires trusted Authenticode timestamp'
         Write-Output 'ADC_PRODUCTION_SETUP_SIGNATURE_REFUSALS_PASS'
+        if($twoVersion){
+            $targetArchive=Join-Path $targetRoot 'signed-payload.zip'
+            [IO.Compression.ZipFile]::CreateFromDirectory($targetPayload,$targetArchive,[IO.Compression.CompressionLevel]::Optimal,$false)
+            $targetSetupDir=Join-Path $targetRoot 'setup'
+            Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$targetSourceFile","-p:SignedPayloadArchive=$targetArchive",'-o',$targetSetupDir)
+            $targetSetup=Join-Path $targetSetupDir 'GatewayCore-Commercial-Setup.exe'
+            $signed=Set-AuthenticodeSignature -FilePath $targetSetup -Certificate $signer -HashAlgorithm SHA256
+            Must ($signed.Status -eq 'Valid' -and $signed.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Disposable target Setup signing failed'
+            $verifiedTarget=Get-AuthenticodeSignature -LiteralPath $targetSetup
+            Must ($verifiedTarget.Status -eq 'Valid' -and $verifiedTarget.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Target Setup signature verification failed'
+            $env:GC_ADC_UPGRADE_SETUP=$targetSetup
+            $env:GC_ADC_UPGRADE_SETUP_SHA256=(Get-FileHash -LiteralPath $targetSetup).Hash
+        }
         # Move the original extraction aside: a single-file offline setup
         # must install using only its signed embedded payload inventory.
         $hidden=$payload+'-unavailable'
@@ -402,11 +447,21 @@ try{
     $env:GC_ADC_FINALIZER_VERIFIER_PIN=$verifierPin
     $env:GC_ADC_FINALIZER_TRUST=$trust
     $env:GC_ADC_FINALIZER_TRUST_PIN=$trustPin
+    [IO.File]::WriteAllText((Join-Path $fixture 'verifier.sha256'),$verifierPin)
+    [IO.File]::WriteAllText((Join-Path $fixture 'release.sha256'),$trustPin)
     & python .\tests\AdcNative\windows_controller_quorum.py $fixture $scope
     Must ($LASTEXITCODE -eq 0) 'Real Windows controller quorum acceptance failed'
-    Controller @('verify') 78 $null # all disposable Raft members have stopped
+    if(-not $twoVersion){Controller @('verify') 78 $null} # previous-source verifier must not inspect upgraded target
+    else{
+        & $verifier verify-installed-adc $install $targetSource $trust $trustPin
+        Must ($LASTEXITCODE -eq 0) 'Final target inventory not verified'
+    }
     Write-Output 'ADC_SIGNED_WINDOWS_SCM_DPAPI_ACCEPTANCE_PASS'
-}finally{
+ }finally{
+    $env:GITHUB_SHA=$targetSource
+    if($twoVersion -and (Test-Path -LiteralPath $previousWorktree)){
+        & git worktree remove --force $previousWorktree
+    }
     foreach($name in $names){
         if(Get-Service $name -ErrorAction SilentlyContinue){
             Set-Service $name -StartupType Disabled
@@ -415,7 +470,12 @@ try{
             if($LASTEXITCODE -ne 0){throw 'Fixture service deletion failed'}
         }
     }
-    foreach($path in @($root,$install,$fixture)){
+    $cleanup=@($root,$install,$fixture)
+    if($twoVersion){
+        $parent=Split-Path -Parent $install
+        $cleanup+=@( (Join-Path $parent ('.adc-exchange-'+$targetSource)), (Join-Path $parent ('.adc-exchange-holding-'+$targetSource)) )
+    }
+    foreach($path in $cleanup){
         $deadline=[DateTime]::UtcNow.AddSeconds(30)
         while(Test-Path -LiteralPath $path){
             try{Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction Stop}catch{
