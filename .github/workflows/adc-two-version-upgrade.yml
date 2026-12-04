@@ -1,0 +1,149 @@
+name: ADC licensed native two-version upgrade acceptance
+on:
+  pull_request:
+    paths:
+      - 'control-center/**'
+      - 'engines/L4/**'
+      - 'tests/AdcNative/**'
+      - 'tests/WafEtcd/**'
+      - 'ops/adc/**'
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
+      - '.github/workflows/adc-two-version-upgrade.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'control-center/**'
+      - 'engines/L4/**'
+      - 'tests/AdcNative/**'
+      - 'tests/WafEtcd/**'
+      - 'ops/adc/**'
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
+      - '.github/workflows/adc-two-version-upgrade.yml'
+permissions:
+  contents: read
+concurrency:
+  group: adc-two-version-upgrade-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  licensed-two-version-raft-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-gc-nuget-v1-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', 'global.json', 'NuGet.config', 'nuget.config') }}
+          restore-keys: |
+            ${{ runner.os }}-gc-nuget-v1-
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Microsoft MsQuic for mandatory Linux HTTP/3 acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Disposable GitHub runner images may advertise unreachable regional
+          # HTTP mirrors ahead of a working official Ubuntu HTTPS archive.
+          # Prefer the already-configured official archive, retaining Ubuntu
+          # signature checks and the mandatory HTTP/3 integration assertions.
+          # Never edit production host repositories or accept unsigned APT data.
+          if [[ -f /etc/apt/apt-mirrors.txt ]] &&
+             grep -Eq '^https://archive[.]ubuntu[.]com/ubuntu/?' /etc/apt/apt-mirrors.txt; then
+            # Azure and AWS regional HTTP mirrors can be unreachable while
+            # the official HTTPS fallback is healthy. Remove ONLY the
+            # regional/default Ubuntu HTTP archive entries from this runner.
+            sudo sed -i -E '/^http:\/\/([[:alnum:].-]+\.)?archive\.ubuntu\.com\/ubuntu\/?/d' \
+              /etc/apt/apt-mirrors.txt
+          fi
+          # Fail loudly on an unresponsive package mirror rather than
+          # silently consuming the entire 25-minute application-test job.
+          # HTTP/3 acceptance below remains mandatory; no skip or fallback.
+          if ! apt-cache show libmsquic >/dev/null 2>&1; then
+            curl --fail --silent --show-error --location --retry 2 \
+              --connect-timeout 10 --max-time 60 \
+              https://packages.microsoft.com/config/ubuntu/24.04/packages-microsoft-prod.deb \
+              --output "$RUNNER_TEMP/packages-microsoft-prod.deb"
+            timeout 60s sudo dpkg -i "$RUNNER_TEMP/packages-microsoft-prod.deb"
+          fi
+          # Refresh only the already configured Microsoft source. Keep Ubuntu
+          # indexes available for dependency resolution; do not refresh unrelated
+          # unreachable mirrors or alter the repository trust configuration.
+          mapfile -t ms_sources < <(grep -lE 'https://packages[.]microsoft[.]com/ubuntu/24[.]04/prod' /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources 2>/dev/null || true)
+          if (( ${#ms_sources[@]} != 1 )); then
+            echo "Expected exactly one configured Microsoft Ubuntu 24.04 package source" >&2
+            exit 1
+          fi
+          timeout 180s sudo apt-get update \
+            -o "Dir::Etc::sourcelist=${ms_sources[0]}" \
+            -o Dir::Etc::sourceparts=- \
+            -o APT::Get::List-Cleanup=0 \
+            -o APT::Update::Error-Mode=any \
+            -o Acquire::Retries=3 \
+            -o Acquire::http::Timeout=20 \
+            -o Acquire::https::Timeout=20 \
+            -o DPkg::Lock::Timeout=30
+          timeout 120s sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes libmsquic \
+            -o Acquire::Retries=1 \
+            -o Acquire::http::Timeout=20 \
+            -o Acquire::https::Timeout=20 \
+            -o DPkg::Lock::Timeout=30
+      - name: Install pinned disposable authenticated STARTTLS fixture
+        run: python -m pip install aiosmtpd==1.4.6
+      - name: Build licensed shipping engines with disposable authority
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/adc-licensed-native"
+          mkdir -p "$root"
+          dotnet build tests/OfflineLicensing/OfflineLicensing.csproj -c Release -o "$root/fixture"
+          dotnet "$root/fixture/OfflineLicensing.dll" --ci-engine-key "$root/keys"
+          dotnet build control-center/GatewayAgent/GatewayCoreGatewayAgent.csproj -c Release -o "$root/agent" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
+          dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-key "$root/release"
+          dotnet publish tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$root/verifier"
+          # CI-only previous source: an actual earlier development revision,
+          # separately compiled and signed by the same disposable authority.
+          # This pin is NOT a production release authorization.
+          previous=3d2adcd1fef1a046064c3797b147e19a63f48487
+          target="$(git rev-parse HEAD)"
+          test "$previous" != "$target"
+          git fetch --no-tags --depth=1 origin "$previous"
+          git worktree add --detach "$RUNNER_TEMP/adc-previous-source" "$previous"
+          test "$(git -C "$RUNNER_TEMP/adc-previous-source" rev-parse HEAD)" = "$previous"
+          mkdir -p "$root/upgrade-target"
+          for row in gateway l4; do
+            if [[ $row == gateway ]]; then project=control-center/GatewayCoreYarp.csproj; else project=engines/L4/L4Proxy.csproj; fi
+            dotnet publish "$RUNNER_TEMP/adc-previous-source/$project" -c Release -r linux-x64 --self-contained true -o "$root/$row" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json" -p:GatewayCoreReleasePackage=true -p:GatewayCoreReleaseTrustFile="$root/release/release-trust.json" -p:GatewayCoreReleaseSourceCommit="$previous" -p:UseAppHost=true
+            dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-manifest "$root/release" "$root/$row" "$previous"
+            dotnet publish "$project" -c Release -r linux-x64 --self-contained true -o "$root/upgrade-target/$row" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json" -p:GatewayCoreReleasePackage=true -p:GatewayCoreReleaseTrustFile="$root/release/release-trust.json" -p:GatewayCoreReleaseSourceCommit="$target" -p:UseAppHost=true
+            dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-manifest "$root/release" "$root/upgrade-target/$row" "$target"
+          done
+          printf '%s' "$previous" > "$root/source.commit"
+          printf '%s' "$target" > "$root/upgrade-target/source.commit"
+          sha256sum "$root/verifier/GatewayCore.ReleasePackageVerifier" | cut -d' ' -f1 > "$root/verifier.sha256"
+          sha256sum "$root/release/release-trust.json" | cut -d' ' -f1 > "$root/release.sha256"
+          dotnet build control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj -c Release
+          dotnet build tests/FleetQuorumAcceptance/FleetQuorumAcceptance.csproj -c Release
+          image="quay.io/coreos/etcd@sha256:a9c7cc12156f4b26ca41f0b57ba5b76c45037ff6c1e47ea3d68cb7908d48a965"
+          docker pull "$image"
+          echo "ETCD_IMAGE=$image" >> "$GITHUB_ENV"
+      - name: Actual two-version licensed native upgrade, failure restoration and subsequent deployment under three-member Raft
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GC_ADC_NATIVE_ONLY=true
+          export GC_ADC_SEPARATE_IDENTITIES=true
+          export GC_ADC_COMMERCIAL_ROOT="$RUNNER_TEMP/adc-licensed-native"
+          export GC_ADC_UPGRADE_TARGET_ROOT="$GC_ADC_COMMERCIAL_ROOT/upgrade-target"
+          export GC_FLEET_QUORUM_DLL="$GITHUB_WORKSPACE/tests/FleetQuorumAcceptance/bin/Release/net10.0/FleetQuorumAcceptance.dll"
+          python3 tests/WafEtcd/commercial_fleet_quorum.py
+      - name: Remove disposable licensing material
+        if: always()
+        shell: bash
+        run: rm -rf -- "$RUNNER_TEMP/adc-licensed-native"
