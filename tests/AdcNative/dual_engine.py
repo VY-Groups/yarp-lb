@@ -281,10 +281,62 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             source=commissioned/"controller/import"
             import_names=("manifest.json","appsettings.json","listeners.json","l4.json","traffic.pfx","traffic.password","management.pfx","management.password","ca.crt")
             if not windows:import_names+=("dp.pfx","dp.password")
-            for name in import_names:
-                shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
-                if not windows:(source/name).chmod(0o600)
-            write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest().upper() for name in import_names})
+            if commercial:
+                # Commercial acceptance must stage the complete bootstrap inventory
+                # via the same authenticated installer operation as a customer.
+                # Keep the source outside commissioned state, with private ancestry.
+                external=pathlib.Path(resources.enter_context(tempfile.TemporaryDirectory(
+                    prefix="adc-bootstrap-",dir=fixture_parent if windows else "/root")))
+                if not windows:external.chmod(0o700)
+                for name in import_names:
+                    shutil.copyfile((cfg if name.endswith(".json") else sec)/name,external/name)
+                    if not windows:(external/name).chmod(0o600)
+                def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest().upper()
+                write(external/"import.json",{name:digest(external/name) for name in import_names})
+                if licensed_windows:
+                    setup=pathlib.Path(os.environ["GC_ADC_SIGNED_SETUP"])
+                    if digest(setup)!=os.environ["GC_ADC_SIGNED_SETUP_SHA256"]:
+                        raise RuntimeError("Signed setup digest changed")
+                    stage_prefix=[setup,"stage"]
+                    stage_marker="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage"
+                else:
+                    release_fixture=pathlib.Path(commercial)
+                    verifier=external/"verifier"
+                    trust=external/"release-trust.json"
+                    shutil.copyfile(release_fixture/"verifier/GatewayCore.ReleasePackageVerifier",verifier)
+                    verifier.chmod(0o700)
+                    shutil.copyfile(release_fixture/"release/release-trust.json",trust)
+                    trust.chmod(0o600)
+                    source_pin=(release_fixture/"source.commit").read_text().strip()
+                    verifier_pin=(release_fixture/"verifier.sha256").read_text().strip().upper()
+                    trust_pin=(release_fixture/"release.sha256").read_text().strip().upper()
+                    if digest(verifier)!=verifier_pin or digest(trust)!=trust_pin:
+                        raise RuntimeError("Independent bootstrap release pins differ")
+                    stage_prefix=["/usr/bin/python3","-I",repo/"ops/adc/stage-commercial-linux.py",
+                                  source_pin,verifier,verifier_pin,trust,trust_pin]
+                    stage_marker="ADC_LINUX_PROTECTED_EXTERNAL_STAGING_PASS "
+                def stage_bootstrap(name,pin,ok):
+                    result=run([*stage_prefix,name,external/name,pin],False,timeout=300)
+                    if result.returncode!=(0 if ok else 78):
+                        raise RuntimeError("Unexpected protected bootstrap staging result")
+                    expected=stage_marker if windows else stage_marker+name
+                    if ok and result.stdout.strip()!=expected:
+                        raise RuntimeError("Protected bootstrap staging evidence absent")
+                for name in (*import_names,"import.json"):
+                    pin=digest(external/name)
+                    stage_bootstrap(name,"0"*64,False)
+                    if (source/name).exists():raise RuntimeError("Wrong digest published bootstrap input")
+                    stage_bootstrap(name,pin,True)
+                    if digest(source/name)!=pin:raise RuntimeError("Staged bootstrap digest differs")
+                stage_bootstrap("import.json",digest(external/"import.json"),False)
+                if digest(source/"import.json")!=digest(external/"import.json"):
+                    raise RuntimeError("Repeated bootstrap staging changed inventory")
+                print("ADC_SIGNED_PROTECTED_BOOTSTRAP_STAGING_PASS",flush=True)
+            else:
+                for name in import_names:
+                    shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
+                    if not windows:(source/name).chmod(0o600)
+                write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest().upper() for name in import_names})
             import_pin=hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()
             if licensed_windows:
                 setup=pathlib.Path(os.environ["GC_ADC_SIGNED_SETUP"])
