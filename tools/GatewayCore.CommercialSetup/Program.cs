@@ -94,6 +94,8 @@ internal static class Setup
                     ["-AuthorityAction","role-verify","-AuthorityRole",roleName,"-AuthorityScope",scope],
                 ["role",var roleName,"import",var digest,var scope] when (roleName is "gateway" or "l4")&&Hex(digest,64)&&digest==digest.ToUpperInvariant()&&Hex(scope,64)&&scope==scope.ToUpperInvariant()=>
                     ["-AuthorityAction","role-import","-AuthorityRole",roleName,"-AuthorityPin",digest,"-AuthorityScope",scope],
+                ["stage",var item,var source,var digest] when Hex(digest,64)&&digest==digest.ToUpperInvariant()=>
+                    ["-AuthorityAction","stage","-StageItem",item,"-StageInput",Local(source,false),"-AuthorityPin",digest],
                 ["finalize",var policy,var pin] when Hex(pin,64)&&pin==pin.ToUpperInvariant()=>["-Finalize","-Policy",Local(policy,false),"-PolicySha256",pin],
                 _=>throw new ArgumentException("Usage: commission [PAYLOAD] | bind-scope SCOPE | finalize POLICY SHA256")
             };
@@ -145,7 +147,7 @@ internal static class Setup
                 info.ArgumentList.Add(arg);
             if(args[0]=="commission")
                 foreach(var arg in new[]{"-ProvisionScript",PathFor("provision.ps1"),"-ProvisionSha256",provision})info.ArgumentList.Add(arg);
-            if(args[0] is "bind-scope" or "authority" or "role")
+            if(args[0] is "bind-scope" or "authority" or "role" or "stage")
                 foreach(var arg in new[]{"-RoleLicenseScript",PathFor("role.ps1"),"-RoleLicenseSha256",role})info.ArgumentList.Add(arg);
             using var child=Process.Start(info)??throw new InvalidOperationException("Setup worker unavailable.");
             var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
@@ -156,6 +158,7 @@ internal static class Setup
                 "commission"=>"ADC_WINDOWS_SIGNED_COMMISSIONING_READY "+commit,
                 "bind-scope"=>"ADC_WINDOWS_LICENSE_SCOPE_BOUND "+args[1],
                 "authority"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[1],
+                "stage"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage",
                 "role"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE role-"+args[2]+" "+args[1],
                 _=>"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED "+commit};
             if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))

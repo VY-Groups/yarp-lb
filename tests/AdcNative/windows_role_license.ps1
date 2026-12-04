@@ -308,9 +308,17 @@ try{
     $controllerHash=(Get-FileHash -LiteralPath $controllerKey).Hash
     Must ($controllerHash -ne $keyHashes.gateway -and $controllerHash -ne $keyHashes.l4) 'Controller reused role identity'
     $staging=Join-Path $controller 'authority-import'
-    $allocation=Join-Path $staging 'controller.lic'
+    $allocation=Join-Path $fixture 'external-controller.lic'
     Invoke-Dotnet @($dll,'--ci-adc-fleet-license',$keys,(Join-Path $staging 'controller.gcr'),$allocation,'dc')
     $allocationPin=(Get-FileHash -LiteralPath $allocation).Hash
+    $destination=Join-Path $staging 'controller.lic'
+    $null=& $setup stage controller.lic $allocation ('0'*64)
+    Must ($LASTEXITCODE -eq 78 -and -not (Test-Path -LiteralPath $destination)) 'Wrong staging pin published license'
+    $out=@(& $setup stage controller.lic $allocation $allocationPin)
+    Must ($LASTEXITCODE -eq 0 -and $out -ccontains 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage') 'Protected external license staging failed'
+    $null=& $setup stage controller.lic $allocation $allocationPin
+    Must ($LASTEXITCODE -eq 78 -and (Get-FileHash -LiteralPath $destination).Hash -ceq $allocationPin) 'Repeated staging changed license'
+    Write-Output 'ADC_WINDOWS_SIGNED_PROTECTED_EXTERNAL_STAGING_PASS'
     SetupAuthority @('license-import',('0'*64)) 78 $null
     SetupAuthority @('license-scope') 78 $null
     SetupAuthority @('license-import',$allocationPin) 0 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE license-import'

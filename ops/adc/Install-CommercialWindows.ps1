@@ -17,7 +17,9 @@ param(
     [Parameter(Mandatory,ParameterSetName='Authority')][string]$RoleLicenseScript,
     [Parameter(Mandatory,ParameterSetName='BindScope')]
     [Parameter(Mandatory,ParameterSetName='Authority')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$RoleLicenseSha256,
-    [Parameter(Mandatory,ParameterSetName='Authority')][ValidateSet('prepare','license-init','license-request','license-import','license-scope','quorum-import','verify','bootstrap-import','role-init','role-request','role-import','role-verify')][string]$AuthorityAction,
+    [Parameter(Mandatory,ParameterSetName='Authority')][ValidateSet('prepare','license-init','license-request','license-import','license-scope','quorum-import','verify','bootstrap-import','role-init','role-request','role-import','role-verify','stage')][string]$AuthorityAction,
+    [Parameter(ParameterSetName='Authority')][string]$StageInput,
+    [Parameter(ParameterSetName='Authority')][string]$StageItem,
     [Parameter(ParameterSetName='Authority')][ValidatePattern('^[A-F0-9]{64}$')][string]$AuthorityPin,
     [Parameter(ParameterSetName='Authority')][ValidatePattern('^[A-F0-9]{64}$')][string]$AuthorityScope,
     [Parameter(ParameterSetName='Authority')][ValidateSet('gateway','l4')][string]$AuthorityRole,
@@ -120,11 +122,16 @@ if($finalizing){
     $inputs+=@($RoleLicenseScript)
 }elseif($authority){
     $roleAction=$AuthorityAction.StartsWith('role-',[StringComparison]::Ordinal)
-    $needsPin=$AuthorityAction -in @('license-import','quorum-import','bootstrap-import','role-import')
+    $needsPin=$AuthorityAction -in @('license-import','quorum-import','bootstrap-import','role-import','stage')
     $needsScope=$AuthorityAction -in @('role-import','role-verify')
     if($roleAction -ne [bool]$AuthorityRole -or $needsPin -ne [bool]$AuthorityPin -or $needsScope -ne [bool]$AuthorityScope){throw 'Unexpected commissioning authority arguments'}
     $RoleLicenseScript=Resolve-Local $RoleLicenseScript $false
     $inputs+=@($RoleLicenseScript)
+    if($AuthorityAction -eq 'stage'){
+        if(-not $StageItem -or -not $StageInput){throw 'Exact staging item and private input required'}
+        $StageInput=Resolve-Local $StageInput $false
+        $inputs+=@($StageInput)
+    }elseif($StageItem -or $StageInput){throw 'Unexpected staging arguments'}
 }else{
     $Payload=Resolve-Local $Payload $true
     $ProvisionScript=Resolve-Local $ProvisionScript $false
@@ -175,6 +182,70 @@ function Invoke-Controller([string]$Arguments) {
         if($process.ExitCode -ne 0){throw 'Licensed controller operation refused or incomplete'}
         return $observed
     }finally{$process.Dispose()}
+}
+function Invoke-ProtectedStage {
+    $roleSid=$null
+    $limit=1048576
+    $target=$null
+    switch -CaseSensitive ($StageItem){
+        'controller.lic' {$target=Join-Path $state 'controller\authority-import\controller.lic'}
+        'gateway.lic' {$target=Join-Path $state 'gateway\state\ControlPlane\license-exchange\activation.lic';$roleSid=([Security.Principal.NTAccount]::new('NT SERVICE\GatewayCoreYarp')).Translate([Security.Principal.SecurityIdentifier]).Value}
+        'l4.lic' {$target=Join-Path $state 'l4\state\license-exchange\activation.lic';$roleSid=([Security.Principal.NTAccount]::new('NT SERVICE\GatewayCoreL4')).Translate([Security.Principal.SecurityIdentifier]).Value}
+        {$_ -cin @('quorum.json','quorum-import.json','ca.pem','client.pem','client.key')} {$target=Join-Path $state ('controller\authority-import\'+$_);$limit=65536}
+        {$_ -cin @('import.json','manifest.json','appsettings.json','listeners.json','l4.json','traffic.pfx','traffic.password','management.pfx','management.password','ca.crt')} {$target=Join-Path $state ('controller\import\'+$_)}
+        default {throw 'Unknown fixed commissioning item'}
+    }
+    $parent=Split-Path -Parent $target
+    Assert-NoLinks $parent
+    Assert-NoLinks $target
+    if(Test-Path -LiteralPath $target){throw 'Existing commissioning input refused'}
+    if($StageInput.StartsWith($state+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'External staging source required'}
+    # Reject externally exposed secrets. Both the file and immediate parent
+    # must be private to the elevated operator, SYSTEM or Administrators.
+    $operator=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach($sourcePath in @($StageInput,(Split-Path -Parent $StageInput))){
+        $sourceAcl=Get-Acl -LiteralPath $sourcePath
+        $allowedSource=@($trusted)+@($operator)
+        if($sourceAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowedSource){throw 'Untrusted staging source owner'}
+        foreach($rule in $sourceAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+            if($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -notin $allowedSource){throw 'External staging source is not private'}
+        }
+    }
+    $allowed=@($trusted)
+    if($roleSid){$allowed+=@($roleSid)}
+    $parentAcl=Get-Acl -LiteralPath $parent
+    if($parentAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw 'Untrusted staging destination owner'}
+    foreach($rule in $parentAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+        if($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -notin $allowed){throw 'Unprotected staging destination'}
+    }
+    $pinned=Join-Path $scratch 'external-input.bin'
+    Copy-Pinned $StageInput $pinned $AuthorityPin $limit
+    $temporary=Join-Path $parent ('.adc-stage-'+[Guid]::NewGuid().ToString('N'))
+    $created=$false
+    try{
+        $inputFile=[IO.File]::Open($pinned,'Open','Read','Read')
+        try{
+            $outputFile=[IO.File]::Open($temporary,'CreateNew','Write','None')
+            $created=$true
+            try{$inputFile.CopyTo($outputFile);$outputFile.Flush($true)}finally{$outputFile.Dispose()}
+        }finally{$inputFile.Dispose()}
+        $acl=[Security.AccessControl.FileSecurity]::new()
+        $acl.SetAccessRuleProtection($true,$false)
+        $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
+        foreach($sid in $trusted){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($sid),'FullControl','Allow'))}
+        if($roleSid){$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($roleSid),'Read','Allow'))}
+        Set-Acl -LiteralPath $temporary -AclObject $acl
+        $actual=Get-Acl -LiteralPath $temporary
+        if(-not $actual.AreAccessRulesProtected -or $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or
+            $actual.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ne $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)){
+            throw 'Staged file protection readback differs'
+        }
+        if((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -cne $AuthorityPin){throw 'Staged input digest differs'}
+        Assert-NoLinks $parent
+        [IO.File]::Move($temporary,$target)
+        $created=$false
+        if((Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -cne $AuthorityPin){throw 'Published staging digest differs'}
+    }finally{if($created){Remove-Item -LiteralPath $temporary -Force -ErrorAction Stop}}
 }
 function Invoke-LicensedFinalization {
     if((Get-FileHash -LiteralPath $Policy -Algorithm SHA256).Hash -cne $PolicySha256){throw 'Independent activation policy digest mismatch'}
@@ -289,7 +360,9 @@ try{
             }
         }
         Assert-DisabledRoles
-        if($roleAction){
+        if($AuthorityAction -eq 'stage'){
+            Invoke-ProtectedStage
+        }elseif($roleAction){
             $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
             Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
             $command=$AuthorityAction.Substring(5)
