@@ -85,6 +85,7 @@ internal static class Setup
                 ["upgrade",var action,var worker,var policy,var pin] when
                     (action is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
                     [action,Local(worker,true),Local(policy,false),pin],
+                ["verify-release"]=>[],
                 ["commission"]=>[],
                 ["commission",var payload]=>["-Payload",Local(payload,true)],
                 ["bind-scope",var scope] when Hex(scope,64)&&scope==scope.ToUpperInvariant()=>["-BindScope","-ExpectedScope",scope],
@@ -131,18 +132,18 @@ internal static class Setup
             var role=Extract("role.ps1",PathFor("role.ps1"),1048576);
             _=Extract("installer.ps1",PathFor("installer.ps1"),1048576);
             _=Extract("source.commit",PathFor("source.commit"),128);
-            if(args is ["commission"])
+            if(args is ["commission"] or ["verify-release"])
             {
                 var embedded=PathFor("payload");
                 using var archive=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip")
                     ??throw new InvalidDataException("Missing signed embedded release payload.");
                 EmbeddedPayload.Extract(archive,embedded);
-                operation=["-Payload",embedded];
+                operation=args[0]=="verify-release"?[embedded]:["-Payload",embedded];
             }
             var commit=File.ReadAllText(PathFor("source.commit")).Trim();
             if(!Hex(commit,40)||commit!=commit.ToLowerInvariant())throw new InvalidDataException("Invalid signed source.");
             var powershell=Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
-            var upgrading=args[0] is "upgrade-stage" or "upgrade";
+            var upgrading=args[0] is "upgrade-stage" or "upgrade" or "verify-release";
             var info=new ProcessStartInfo(upgrading?PathFor("verifier.exe"):powershell){UseShellExecute=false,WorkingDirectory=directory,
                 RedirectStandardOutput=true,RedirectStandardError=true};
             info.Environment.Clear();
@@ -157,7 +158,9 @@ internal static class Setup
                 // The signed Setup embeds the independent verifier and trust
                 // inventory. Detached worker and pinned policy must survive
                 // Setup cleanup and a reboot; never extract them into scratch.
-                string[] native=args[0]=="upgrade-stage"?
+                string[] native=args[0]=="verify-release"?
+                    ["verify-private-adc",operation[0],commit,PathFor("trust.json"),trust]:
+                    args[0]=="upgrade-stage"?
                     ["prepare-windows-exchange",operation[0],commit,PathFor("trust.json"),trust]:
                     ["run-upgrade-worker",operation[1],commit,PathFor("trust.json"),trust,operation[0],operation[2],operation[3]];
                 foreach(var arg in native)info.ArgumentList.Add(arg);
@@ -176,6 +179,7 @@ internal static class Setup
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
             var result=stdout.GetAwaiter().GetResult();_=stderr.GetAwaiter().GetResult();
             var expected=args[0] switch{
+                "verify-release"=>"ADC_RELEASE_PACKAGES_VERIFIED "+commit,
                 "upgrade-stage"=>"ADC_WINDOWS_EXCHANGE_PREPARED "+commit,
                 "upgrade"=>(args[1]=="prepare-upgrade"?"ADC_TWO_VERSION_UPGRADE_PREPARED ":"ADC_TWO_VERSION_UPGRADE_COMMITTED ")+commit,
                 "commission"=>"ADC_WINDOWS_SIGNED_COMMISSIONING_READY "+commit,
@@ -224,7 +228,9 @@ internal static class Setup
                     throw new InvalidDataException("Public scope evidence invalid.");
                 expected=rows[0]+Environment.NewLine+expected;
             }
-            successMarker=expected;status=0;
+            successMarker=args[0]=="verify-release"?
+                "ADC_SETUP_EMBEDDED_RELEASE_VERIFIED "+commit+" "+verifier+" "+trust:expected;
+            status=0;
         }
         catch(Exception e){Console.Error.WriteLine("Commercial Setup refused: "+e.GetType().Name);}
         finally
