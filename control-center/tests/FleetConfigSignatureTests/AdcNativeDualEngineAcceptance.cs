@@ -330,6 +330,7 @@ internal static class AdcNativeDualEngineAcceptance
                     using var bootProof=JsonDocument.Parse(bootBytes);
                     Must(bootProof.RootElement.GetProperty("transaction").GetString()==tx&&
                          bootProof.RootElement.GetProperty("state").GetString()=="enabled"&&
+                         FleetRolloutJournal.IsDigest(bootProof.RootElement.GetProperty("bootIdentity").GetString())&&
                          BootEnabled(Engine.Gateway,gatewayPin)&&BootEnabled(Engine.L4,l4Pin),
                          "licensed initial installation enabled both native services at boot");
                     Must(Operator("recover-boot")==0&&File.ReadAllBytes(bootReceipt).SequenceEqual(bootBytes)&&
@@ -337,6 +338,9 @@ internal static class AdcNativeDualEngineAcceptance
                          "shipping boot receipt recovery is idempotent without process mutation");
                     Must(Read(config).Identity==before.Identity&&BootEnabled(Engine.Gateway,gatewayPin)&&BootEnabled(Engine.L4,l4Pin),
                         "automatic startup preserves licensed active configuration");
+                    Must(Operator("verify-reboot")==78&&File.ReadAllBytes(bootReceipt).SequenceEqual(bootBytes)&&
+                         Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,
+                         "same-boot readiness cannot masquerade as OS reboot acceptance");
                     Console.WriteLine("ADC_LICENSED_COMPLETE_INITIAL_INSTALL_PASS");
                     // Reset only the disposable fixture's startup policy
                     // for the later independent boot-interruption scenario.

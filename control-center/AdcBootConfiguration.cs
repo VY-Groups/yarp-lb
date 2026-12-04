@@ -8,7 +8,7 @@ using Pin=AdcNativeServiceControl.Pin;
 internal sealed class AdcBootConfiguration(string directory,string transaction,string policyPin,
     Pin gateway,Pin l4,Action requireCommitted,Action requireMajority)
 {
-    private sealed record Receipt(int Schema,string Transaction,string PolicyPin,string State);
+    private sealed record Receipt(int Schema,string Transaction,string PolicyPin,string State,string? BootIdentity=null);
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
     private string ReceiptPath=>Path.Combine(directory,"adc-boot-"+transaction+".json");
@@ -20,13 +20,14 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(ReceiptPath,"ADC boot receipt",4096,requireSingleLink:true);
         if(!StrictJsonPropertyNames.HasNoDuplicates(bytes))throw new InvalidDataException("Ambiguous boot receipt.");
         var r=JsonSerializer.Deserialize<Receipt>(bytes,Json);
-        if(r is null||r.Schema!=1||r.Transaction!=transaction||r.PolicyPin!=policyPin||r.State is not ("prepared" or "enabled" or "restored"))
+        if(r is null||r.Schema!=1||r.Transaction!=transaction||r.PolicyPin!=policyPin||r.State is not ("prepared" or "enabled" or "restored")||
+            (r.BootIdentity is not null&&(!FleetRolloutJournal.IsDigest(r.BootIdentity)||r.State!="enabled")))
             throw new InvalidDataException("Mismatched boot receipt.");
         return r;
     }
-    private void Save(string state,bool create=false)
+    private void Save(string state,bool create=false,string? bootIdentity=null)
     {
-        var r=new Receipt(1,transaction,policyPin,state);
+        var r=new Receipt(1,transaction,policyPin,state,bootIdentity);
         var tmp=Path.Combine(directory,".adc-boot-"+Guid.NewGuid().ToString("N"));
         try
         {
@@ -60,6 +61,60 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
             throw new InvalidOperationException("Manual-start baseline not restored.",first);
         Save("restored");
     }
+    // A real OS boot identity, not service PID or wall-clock uptime.
+    private static string CurrentBootIdentity()
+    {
+        string value;
+        if(OperatingSystem.IsLinux())
+        {
+            var raw=File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim();
+            if(!Guid.TryParseExact(raw,"D",out var id)||id==Guid.Empty)
+                throw new InvalidDataException("Linux boot identity unavailable.");
+            value="linux:"+id.ToString("D");
+        }
+        else if(OperatingSystem.IsWindows())
+        {
+            var raw=AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
+                ["-NoLogo","-NoProfile","-NonInteractive","-Command",
+                 "$ErrorActionPreference='Stop'; $o=Get-CimInstance Win32_OperatingSystem; $o.LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],Timeout).Trim();
+            if(!long.TryParse(raw,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out var ticks)||
+                ticks<=0||ticks>DateTime.UtcNow.Ticks)
+                throw new InvalidDataException("Windows boot identity unavailable.");
+            value="windows:"+ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        else throw new PlatformNotSupportedException();
+        return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
+    }
+
+    // Read-only post-install proof. Never starts services, rewrites a boot
+    // receipt or recovers a mixed startup policy by itself.
+    internal int VerifyAfterReboot(Action verifyRuntime)
+    {
+        if(!FleetRolloutJournal.IsTransaction(transaction)||!FleetRolloutJournal.IsDigest(policyPin))
+            throw new InvalidDataException("Pinned boot transaction required.");
+        AdcHostApproval.PrivateDirectory(directory);
+        var lockPath=Path.Combine(directory,"adc-host.lock");
+        using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true)){}
+        using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        requireCommitted();
+        var r=Read();
+        if(r is not {State:"enabled",BootIdentity:not null})
+            throw new InvalidOperationException("Boot receipt lacks original operating-system identity.");
+        var current=CurrentBootIdentity();
+        if(current==r.BootIdentity)
+            throw new InvalidOperationException("Actual operating-system reboot has not been observed.");
+        requireMajority();
+        VerifyRunning(true);
+        var before=States();
+        verifyRuntime();
+        VerifyRunning(true);
+        if(States()!=before||Read()!=r||CurrentBootIdentity()!=current)
+            throw new InvalidOperationException("Boot proof changed during inspection.");
+        requireCommitted();
+        requireMajority();
+        Console.WriteLine("ADC_POST_REBOOT_VERIFIED previous="+r.BootIdentity+" current="+current);
+        return 0;
+    }
     internal int Run(bool recovery)
     {
         if(!FleetRolloutJournal.IsTransaction(transaction)||!FleetRolloutJournal.IsDigest(policyPin))
@@ -83,12 +138,16 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
             Restore();return 78;
         }
         if(r is not null)throw new InvalidOperationException("Interrupted boot configuration requires recovery.");
-        requireMajority();VerifyRunning(false);Save("prepared",create:true);
+        requireMajority();VerifyRunning(false);
+        var originalBoot=CurrentBootIdentity();
+        Save("prepared",create:true);
         try
         {
             requireMajority();AdcNativeServiceControl.SetBoot(Engine.L4,l4,true,Timeout);
             requireMajority();AdcNativeServiceControl.SetBoot(Engine.Gateway,gateway,true,Timeout);
-            VerifyRunning(true);requireCommitted();requireMajority();Save("enabled");
+            VerifyRunning(true);requireCommitted();requireMajority();
+            if(CurrentBootIdentity()!=originalBoot)throw new InvalidOperationException("Operating-system boot changed during enablement.");
+            Save("enabled",bootIdentity:originalBoot);
             Console.WriteLine("ADC_AUTOMATIC_STARTUP_ENABLED");
             return 0;
         }

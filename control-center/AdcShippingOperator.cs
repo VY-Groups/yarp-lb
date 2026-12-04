@@ -110,10 +110,11 @@ internal static class AdcShippingOperator
 
     internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false)
     {
-        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot"))
+        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
-        var boot=args[1] is "enable-boot" or "recover-boot";
+        var rebootProof=args[1]=="verify-reboot";
+        var boot=rebootProof||args[1] is "enable-boot" or "recover-boot";
         var activation=boot||args[1] is "activate" or "recover-activation";
         if(activation?(!requireProvisioned||cfg.Schema!=2||cfg.Purpose!="initial-activation"):cfg.Purpose is not null)
             throw new InvalidDataException("Dedicated initial-activation policy required; cannot reuse deployment approval.");
@@ -174,7 +175,7 @@ internal static class AdcShippingOperator
                 {
                     var session=Parse<Session>(Read(cfg.Management.SessionFile,32768));
                     return(session.SessionToken,session.PrivacyToken);
-                },cfg.Management.InitialCredentials is { } first?
+                },!rebootProof&&cfg.Management.InitialCredentials is { } first?
                     new AdcInitialManagementSession(()=>Parse<AdcInitialManagementSession.ApprovedInput>(ReadPinned(first,16384))):null);
             var beforeProbes=Probes(cfg.BeforeProbes,owned);
             var afterProbes=Probes(cfg.AfterProbes,owned);
@@ -212,8 +213,26 @@ internal static class AdcShippingOperator
                         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
                         quorum.VerifyAvailability(deadline.Token).GetAwaiter().GetResult();
                     }
-                    return new AdcBootConfiguration(cfg.LockDirectory,approved.Transaction,args[3],
-                        cfg.GatewayService,cfg.L4Service,initial.RequireCommitted,Majority).Run(args[1]=="recover-boot");
+                    var startup=new AdcBootConfiguration(cfg.LockDirectory,approved.Transaction,args[3],
+                        cfg.GatewayService,cfg.L4Service,initial.RequireCommitted,Majority);
+                    if(rebootProof)
+                        return startup.VerifyAfterReboot(()=>
+                        {
+                            // Read-only readiness: no fence acquisition,
+                            // service mutation or first-administrator bootstrap.
+                            var g=AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30));
+                            var l=AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30));
+                            if(!g.Enabled||!l.Enabled)throw new InvalidOperationException("Both automatic startup definitions required.");
+                            var observed=Active();
+                            var runtimePolicy=new AdcActivationHostPolicy(approval,Majority,beforeProbes,management,
+                                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4);
+                            var verifier=new AdcNativeHostLifecycle(runtimePolicy,g.Current,l.Current,TimeSpan.FromSeconds(30));
+                            verifier.ValidateShippingConfigurations(observed);
+                            var result=verifier.Probe(observed);
+                            if(!result.GatewayReady||!result.L4Ready||Active().Identity!=observed.Identity)
+                                throw new InvalidOperationException("Post-reboot authenticated protocol readiness not confirmed.");
+                        });
+                    return startup.Run(args[1]=="recover-boot");
                 }
                 return initial.Run(args[1]=="recover-activation");
             }
