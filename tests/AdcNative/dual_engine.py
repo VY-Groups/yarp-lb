@@ -131,7 +131,11 @@ def shared_http_udp_origin():
             return
     raise RuntimeError("Unable to reserve a shared HTTP/UDP origin")
 
-with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as tcp_backend, shared_http_udp_origin() as (backend,udp_backend), contextlib.ExitStack() as resources:
+# The Windows TEMP environment can contain an 8.3 short-name alias.
+# The independently pinned installer deliberately rejects noncanonical
+# paths. Use the already accepted protected commissioning workspace.
+fixture_parent=str(pathlib.Path(commercial).resolve(strict=True)) if licensed_windows else None
+with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) as temp, bound() as tcp_backend, shared_http_udp_origin() as (backend,udp_backend), contextlib.ExitStack() as resources:
     root=pathlib.Path(temp)
     state=(root/"operator"/"ControlPlane" if separate else pathlib.Path(os.environ["ProgramData"])/"GatewayCoreYarp"/"ControlPlane") if windows else root/"state"
     if state.exists() or (windows and state.parent.exists()):raise SystemExit("REFUSED: existing state")

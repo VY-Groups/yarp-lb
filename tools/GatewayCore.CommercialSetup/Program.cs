@@ -34,6 +34,7 @@ internal static class Setup
     {
         string? scratch=null;
         int status=78;
+        string? successMarker=null;
         try
         {
             if(!Environment.Is64BitProcess||!OperatingSystem.IsWindowsVersionAtLeast(10,0,20348))
@@ -100,7 +101,7 @@ internal static class Setup
                 _=>"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED "+commit};
             if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))
                 throw new InvalidOperationException("Signed setup operation refused or incomplete.");
-            Console.WriteLine(expected);status=0;
+            successMarker=expected;status=0;
         }
         catch(Exception e){Console.Error.WriteLine("Commercial Setup refused: "+e.GetType().Name);}
         finally
@@ -116,6 +117,7 @@ internal static class Setup
                 }
             }
         }
+        if(status==0)Console.WriteLine(successMarker);
         return status;
     }
 }
