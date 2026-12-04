@@ -1,11 +1,14 @@
 using System.Security.Cryptography;
+using System.Diagnostics;
+using GatewayCore.Gslb.Contracts;
 using System.Text.Json;
 using GatewayCore.Licensing;
 
 if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-private-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc" or "prepare-linux-exchange" or "prepare-windows-exchange") ||
       (args.Length == 6 && args[0] is "stage-adc" or "backup-installed-adc") ||
       (args.Length == 6 && args[0] is "select-adc" or "rollback-adc") ||
-      (args.Length == 7 && args[0] is "exchange-linux-adc" or "exchange-windows-adc" or "verify-exchange-pair")))
+      (args.Length == 7 && args[0] is "exchange-linux-adc" or "exchange-windows-adc" or "verify-exchange-pair") ||
+      (args.Length == 8 && args[0] == "run-upgrade-worker")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       verify-installed-adc <fixed-Windows-install-directory> <source-commit> <trust-json> <trust-sha256>");
@@ -19,6 +22,7 @@ if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-private-adc" or "v
     Console.Error.WriteLine("       prepare-windows-exchange <private-payload> <target-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       exchange-windows-adc <fixed-install-root> <target-commit> <trust-json> <trust-sha256> <expected-current-commit> <slot-commit>");
     Console.Error.WriteLine("       verify-exchange-pair <fixed-install-root> <target-commit> <trust-json> <trust-sha256> <previous-commit> <slot-commit>");
+    Console.Error.WriteLine("       run-upgrade-worker <private-detached-payload> <target-source> <trust-json> <trust-sha256> <prepare-upgrade|upgrade|recover-upgrade> <policy> <policy-sha256>");
     return 64;
 }
 
@@ -86,6 +90,75 @@ try
         if (!OperatingSystem.IsLinux()) throw new InvalidDataException("Linux package publication required.");
         PackageStage.InstallLinux(root, directory => VerifyPayload(directory));
         Console.WriteLine("ADC_LINUX_RELEASE_INSTALLED " + commit);
+    }
+    else if (args[0] == "run-upgrade-worker")
+    {
+        // This executable itself must be independently authenticated before
+        // launch. Authenticate the detached worker before executing any of
+        // its code; never run an apphost from the tree being exchanged.
+        if(args[5] is not ("prepare-upgrade" or "upgrade" or "recover-upgrade")||
+            args[7].Length!=64||args[7].Any(c=>!char.IsAsciiHexDigit(c)))
+            throw new InvalidDataException("Explicit upgrade operation and independent policy pin required.");
+        var fixedParent=OperatingSystem.IsWindows()?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"GatewayCore"):"/opt/gatewaycore";
+        var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+        static bool Within(string parent,string child,StringComparison comparison)=>string.Equals(parent,child,comparison)||
+            child.StartsWith(Path.TrimEndingDirectorySeparator(parent)+Path.DirectorySeparatorChar,comparison);
+        if(Within(fixedParent,root,comparison)||Within(root,fixedParent,comparison))
+            throw new InvalidDataException("Detached worker must be outside the installation tree.");
+        if(OperatingSystem.IsWindows())
+        {
+            using var identity=System.Security.Principal.WindowsIdentity.GetCurrent();
+            if(!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+                throw new UnauthorizedAccessException("Elevated permanent controller identity required.");
+        }
+        else if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
+        var policy=Path.GetFullPath(args[6]);
+        if(!Path.IsPathFullyQualified(args[6])||Within(root,policy,comparison)||Within(fixedParent,policy,comparison))
+            throw new InvalidDataException("External protected upgrade policy required.");
+        PackageStage.RequirePrivateDirectory(root,false);
+        PackageStage.VerifyProtectedTree(root);
+        VerifyPayload(root);
+        PackageStage.RequirePrivateDirectory(Path.GetDirectoryName(policy)!,false);
+        using(var policyStream=PrivateKeyFileSecurity.OpenPrivateFileRead(policy,"ADC upgrade policy",requireSingleLink:true))
+        {
+            if(policyStream.Length<1||policyStream.Length>262144||
+                !CryptographicOperations.FixedTimeEquals(SHA256.HashData(policyStream),Convert.FromHexString(args[7])))
+                throw new InvalidDataException("Independent upgrade policy digest mismatch.");
+        }
+        var gateway=Path.Combine(root,"gateway");
+        var info=new ProcessStartInfo(Path.Combine(gateway,"GatewayCoreYarp"+executable))
+            {UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=gateway,RedirectStandardOutput=true,RedirectStandardError=true};
+        info.Environment.Clear();
+        if(OperatingSystem.IsWindows())
+        {
+            foreach(var key in new[]{"SystemRoot","WINDIR","SystemDrive","USERPROFILE","LOCALAPPDATA","APPDATA","USERDOMAIN","USERNAME","ProgramFiles","ProgramData"})
+                if(Environment.GetEnvironmentVariable(key) is {} value)info.Environment[key]=value;
+            info.Environment["PATH"]=Environment.SystemDirectory;
+            info.Environment["YARP_CONTROL_PLANE_DIR"]=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"GatewayCoreADC","controller");
+        }
+        else
+        {
+            // The worker also independently enforces root and commissioned
+            // controller ownership before opening any authority.
+            info.Environment["PATH"]="/usr/sbin:/usr/bin:/sbin:/bin";
+            info.Environment["HOME"]="/root";
+            info.Environment["YARP_CONTROL_PLANE_DIR"]="/var/lib/gatewaycore-adc/controller";
+        }
+        foreach(var arg in new[]{"--adc-controller",args[5],policy,args[7].ToUpperInvariant()})info.ArgumentList.Add(arg);
+        using var child=Process.Start(info)??throw new InvalidOperationException("Detached worker unavailable.");
+        var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
+        using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(30));
+        try{child.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult();Task.WhenAll(output,error).WaitAsync(deadline.Token).GetAwaiter().GetResult();}
+        catch(OperationCanceledException){if(!child.HasExited){child.Kill(true);child.WaitForExit();}throw new InvalidOperationException("Upgrade interrupted; recover the original intent.");}
+        if(child.ExitCode!=0||output.Result.Length>8192||error.Result.Length>8192)
+            throw new InvalidOperationException("Detached upgrade worker refused or incomplete.");
+        var marker=output.Result.Trim();
+        if(args[5]=="prepare-upgrade"?marker!="ADC_TWO_VERSION_UPGRADE_PREPARED":
+            args[5]=="upgrade"?marker!="ADC_TWO_VERSION_UPGRADE_COMMITTED":
+            marker is not ("ADC_TWO_VERSION_UPGRADE_COMMITTED" or "ADC_TWO_VERSION_UPGRADE_ROLLEDBACK"))
+            throw new InvalidDataException("Exact detached worker terminal evidence required.");
+        PackageStage.VerifyProtectedTree(root);VerifyPayload(root);
+        Console.WriteLine(marker+" "+commit);
     }
     else if (args[0] == "verify-exchange-pair")
     {
