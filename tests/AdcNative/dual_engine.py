@@ -3,6 +3,7 @@ Both real engines, signed four-file coordinator, authenticated management,
 and exact HTTP/3/TCP/UDP. Commercial Linux acceptance also runs with distinct
 provisioned service identities and a controller-only Raft credential.
 """
+import contextlib
 import hashlib
 import http.server
 import http.cookiejar
@@ -96,7 +97,20 @@ class Backend(http.server.BaseHTTPRequestHandler):
         self.send_response(200);self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
     def log_message(self,*args):pass
 
-with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as tcp_backend, bound(socket.SOCK_DGRAM) as udp_backend, http.server.ThreadingHTTPServer(("127.0.0.1",0),Backend) as backend:
+@contextlib.contextmanager
+def shared_http_udp_origin():
+    # Real HTTP and UDP origins at the same IPv4 endpoint. Use two native
+    # sockets rather than changing either engine's protocol acceptance.
+    for _ in range(32):
+        with http.server.ThreadingHTTPServer(("127.0.0.1",0),Backend) as server, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as datagram:
+            if windows:datagram.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+            try:datagram.bind(("127.0.0.1",server.server_port))
+            except OSError:continue
+            yield server,datagram
+            return
+    raise RuntimeError("Unable to reserve a shared HTTP/UDP origin")
+
+with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as tcp_backend, shared_http_udp_origin() as (backend,udp_backend):
     root=pathlib.Path(temp)
     state=(root/"operator"/"ControlPlane" if separate else pathlib.Path(os.environ["ProgramData"])/"GatewayCoreYarp"/"ControlPlane") if windows else root/"state"
     if state.exists() or (windows and state.parent.exists()):raise SystemExit("REFUSED: existing state")
@@ -161,6 +175,10 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                    "Clusters":{"backend":{"Destinations":{"a":{"Address":f"http://127.0.0.1:{backend.server_port}/"}},
                      "HealthCheck":{"Active":{"Enabled":True,"Interval":"00:00:01","Timeout":"00:00:01",
                                 "Policy":"ConsecutiveFailures","Path":"/api/identity"}}}}}
+            # Explicit empty catalogs make both forward and reverse
+            # transitions reviewable; omission must never erase objects.
+            for key in ("AdminRealServers","AdminServiceGroups","AdminCrossEngineBindings"):
+                proxy[key]={}
             write(directory/"appsettings.json",{"Logging":{"LogLevel":{"Default":"Warning"}},"FixtureMarker":marker,"ReverseProxy":proxy})
             write(directory/"l4.json",{"Tcp":[{"Name":"tcp","ListenHost":"127.0.0.1","ListenPort":t,
                   "Backends":[{"Host":"127.0.0.1","Port":tcp_backend.getsockname()[1]}]}],
@@ -571,6 +589,62 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 raise RuntimeError("Same-socket deployment altered listener definition")
         wait(readiness,"authenticated readiness after same-socket backend update")
         print("ADC_NATIVE_SAME_SOCKET_BACKEND_UPDATE_ROLLBACK_PASS",flush=True)
+        # Real lifecycle of a reusable object across the live HTTP route
+        # and UDP virtual server. Both use the paired origin above; the
+        # independent TCP and HTTP/3 readiness probes remain mandatory.
+        unlinked={name:f.read_bytes() for name,f in active.items()}
+        def shared_candidate(weight,port):
+            for name,data in unlinked.items():(candidate/name).write_bytes(data)
+            gateway_doc=json.loads(unlinked["appsettings.json"])
+            proxy=gateway_doc["ReverseProxy"]
+            cluster=proxy["Clusters"]["backend"]
+            origin=f"http://127.0.0.1:{port}/"
+            cluster["Destinations"]["a"]={"Address":origin,
+                "Metadata":{"Weight":str(weight),"TrafficRole":"primary"}}
+            cluster["LoadBalancingPolicy"]="WeightedRoundRobin"
+            cluster["Metadata"]={"ADC.ServiceGroupTemplate":"shared"}
+            # The shared group has no monitor reference; remove the
+            # independently configured L7 active monitor in this draft.
+            # Readiness is still verified by every real protocol probe.
+            cluster.pop("HealthCheck",None)
+            proxy["AdminRealServers"]={"a":{"Address":origin,"Description":"Shared HTTP/UDP origin"}}
+            proxy["AdminServiceGroups"]={"shared":{"Policy":"WeightedRoundRobin",
+                "MonitorProfile":"","Members":{"a":{"Weight":str(weight),"TrafficRole":"primary"}}}}
+            proxy["AdminCrossEngineBindings"]={"udp":{"Cluster":"backend","ServiceGroup":"shared","Protocol":"UDP"}}
+            l4_doc=json.loads(unlinked["l4.json"])
+            l4_doc["Udp"][0]["BalancingPolicy"]="WeightedRoundRobin"
+            l4_doc["Udp"][0]["Backends"]=[{"Host":"127.0.0.1","Port":port,"Weight":weight}]
+            write(candidate/"appsettings.json",gateway_doc)
+            write(candidate/"l4.json",l4_doc)
+        def verify_object_commit(label):
+            for f in candidate.iterdir():
+                if active[f.name].read_bytes()!=f.read_bytes():
+                    raise RuntimeError(label+" exact active byte mismatch: "+f.name)
+            for name in ("manifest.json","listeners.json"):
+                if active[name].read_bytes()!=unlinked[name]:
+                    raise RuntimeError(label+" changed listener identity")
+            wait(readiness,label+" authenticated readiness")
+        shared_candidate(2,backend.server_port)
+        invoke("commit",6);verify_object_commit("shared object creation")
+        print("ADC_NATIVE_SHARED_OBJECT_CREATE_PASS",flush=True)
+        shared_candidate(3,backend.server_port)
+        invoke("commit",7);verify_object_commit("shared object update")
+        print("ADC_NATIVE_SHARED_OBJECT_UPDATE_PASS",flush=True)
+        original={name:f.read_bytes() for name,f in active.items()}
+        # A syntactically valid, synchronized but unavailable shared origin
+        # must reach deployment and then restore the prior linked catalog.
+        # Hold both transports to ensure no other process can respond.
+        with bound() as unavailable, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as no_echo:
+            if windows:no_echo.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+            no_echo.bind(("127.0.0.1",unavailable.getsockname()[1]))
+            shared_candidate(4,unavailable.getsockname()[1])
+            invoke("rollback",8);verify_restored()
+        print("ADC_NATIVE_SHARED_OBJECT_ROLLBACK_PASS",flush=True)
+        for name,data in unlinked.items():(candidate/name).write_bytes(data)
+        invoke("commit",9);verify_object_commit("shared object unlink/delete")
+        for name,data in unlinked.items():
+            if active[name].read_bytes()!=data:raise RuntimeError("Shared object deletion failed exact baseline restoration")
+        print("ADC_NATIVE_SHARED_OBJECT_DELETE_PASS",flush=True)
         if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if separate:
             boot_state=state/"journal"/"boot-interrupted"
