@@ -242,6 +242,9 @@ if (-not $actual.AreAccessRulesProtected -or
                 service("create",name,"binPath=",str(binary),"start=","disabled")
                 created.append(name)
             assert dotnet(verifier,"prepare-windows-exchange",next_candidate,wrong_source,trust,pin)=="ADC_WINDOWS_EXCHANGE_PREPARED "+wrong_source
+            def pair():
+                assert dotnet(verifier,"verify-exchange-pair",installed,wrong_source,trust,pin,source,wrong_source)=="ADC_EXCHANGE_PAIR_VERIFIED "+source+" "+wrong_source
+            pair()
             service("config",names[0],"start=","demand")
             swap(wrong_source,source,78)
             verify_installed(source)
@@ -251,6 +254,18 @@ if (-not $actual.AreAccessRulesProtected -or
             swap(wrong_source,source)
             swap(source,wrong_source)
             verify_installed(source)
+            # Directly restore the old release from both interrupted forward
+            # checkpoints without completing a candidate activation.
+            installed.rename(holding)
+            pair()
+            swap(source,wrong_source)
+            verify_installed(source)
+            installed.rename(holding)
+            slot.rename(installed)
+            pair()
+            swap(source,wrong_source)
+            verify_installed(source)
+            pair()
             # Simulate the two exact interrupted rename checkpoints on the
             # disposable stopped host; recovery must use the same signed pair.
             installed.rename(holding)
@@ -312,6 +327,7 @@ if (-not $actual.AreAccessRulesProtected -or
             def swap(target,current,status=0):
                 output=root_verifier("exchange-linux-adc",installed,target,root_trust,pin,current,wrong_source,status=status)
                 assert output==("ADC_LINUX_BINARY_EXCHANGE_COMMITTED "+target if status==0 else "")
+            assert root_verifier("verify-exchange-pair",installed,wrong_source,root_trust,pin,source,wrong_source)=="ADC_EXCHANGE_PAIR_VERIFIED "+source+" "+wrong_source
             swap(wrong_source,source,78)
             for unit in units:
                 subprocess.run(sudo+["systemctl","mask",unit],check=True);masked.append(unit)
