@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.request
 
 if os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
@@ -63,13 +64,27 @@ def wait(predicate,label,seconds=40):
         except (OSError,TimeoutError): pass
         time.sleep(.25)
     raise RuntimeError(label+" timed out")
-def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
+def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1",port=0):
     s=socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET,kind)
-    if windows: s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
-    s.bind((ip,0))
-    return s
-def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
-    with bound(kind,ip) as s:return s.getsockname()[1]
+    try:
+        if windows:s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        s.bind((ip,port))
+        return s
+    except BaseException:
+        s.close()
+        raise
+def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
+    # Avoid the normal ephemeral ranges used by client connections, and
+    # verify both native transports for the mandatory HTTP/3 listener.
+    for _ in range(128):
+        port=20000+secrets.randbelow(10000)
+        try:
+            with bound(kind,ip,port):
+                if dual:
+                    with bound(socket.SOCK_DGRAM,ip,port):pass
+                return port
+        except OSError:continue
+    raise RuntimeError("Unable to reserve requested native listener transports")
 def write(path,value):
     path.write_bytes(json.dumps(value,separators=(",",":")).encode())
     if not windows:path.chmod(0o600)
@@ -132,11 +147,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             for f in sec.iterdir():f.chmod(0o600)
         thumb=hashlib.sha256(ssl.PEM_cert_to_DER_cert((sec/"client.crt").read_text())).hexdigest().upper()
         ports=[]
-        def unique(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
-            while True:
-                port=reserve(kind,ip)
+        def unique(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
+            for _ in range(128):
+                port=reserve(kind,ip,dual)
                 if port not in ports:ports.append(port);return port
-        http_port,https_port,admin,metrics=unique(),unique(),unique(ip="::1"),unique(ip="::1")
+            raise RuntimeError("Unable to reserve a distinct listener")
+        http_port,https_port,admin,metrics=unique(),unique(dual=True),unique(ip="::1"),unique(ip="::1")
         tcp,udp,vip=unique(),unique(socket.SOCK_DGRAM),unique()
         print(f"Native listener ports: HTTP={http_port} HTTPS3={https_port} ADMIN={admin} METRICS={metrics} TCP={tcp} UDP={udp} VIP={vip}",flush=True)
         def files(directory,t,v,marker):
@@ -380,7 +396,15 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                                           urllib.request.HTTPCookieProcessor(jar))
         def http_ready():
             with opener.open(base+"/gateway/health/ready",timeout=2) as r:return r.status==200
-        wait(http_ready,"actual gateway health")
+        try:
+            wait(http_ready,"actual gateway health")
+        except RuntimeError:
+            # Keep diagnostics restricted to native state, not credentials
+            # or the raw unit environment.
+            for name in names:
+                args=["sc.exe","queryex",name] if windows else ["systemctl","show",name,"--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,NRestarts"]
+                print(name+" startup state: "+run(args,False).stdout,flush=True)
+            raise
         admin_base=f"https://[::1]:{admin}"
         def admin_call(method,path,data=None,csrf=None):
             headers={"Accept":"application/json"}
@@ -394,9 +418,69 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         def admin_listener_ready():
             with socket.create_connection(("::1",admin),timeout=2):return True
         wait(admin_listener_ready,"actual IPv6 management listener")
-        admin_call("POST","/admin/api/bootstrap",{"username":"native_ci_admin","password":secrets.token_hex(24),"email":"native-ci@example.invalid"})
+        # Exercise the shipping initial-session class on the live pinned
+        # management listener, not a simulated login or a pre-minted cookie.
+        initial_session=admin_call("GET","/admin/api/session")
+        if initial_session["initialized"]:
+            raise RuntimeError("Expected fresh management state")
+        approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
+                        "email":"native-ci@example.invalid","privacyVersion":initial_session["privacyVersion"]}
+        def initial_management(scenario,approved):
+            result=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine","initial-management",
+                                   str(state),str(scenario)],input=json.dumps(approved),capture_output=True,
+                                  text=True,timeout=30)
+            # Captured child-process output must never contain the supplied
+            # disposable credential, even in a refusal or an exception.
+            if approved["password"] in result.stdout or approved["password"] in result.stderr:
+                raise RuntimeError("Initial management command leaked approved input")
+            if result.returncode or "ADC_INITIAL_MANAGEMENT_NATIVE_"+str(scenario)+"_PASS" not in result.stdout:
+                raise RuntimeError("Native initial management scenario failed: "+str(scenario)+
+                                   " (exit "+str(result.returncode)+")")
+        wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
+        initial_management(0,dict(approved_input,privacyVersion=wrong_version))
+        initial_management(3,approved_input)
+        if admin_call("GET","/admin/api/session")["initialized"]:
+            raise RuntimeError("Unapproved management input mutated account state")
+        initial_management(1,approved_input)
+        if not admin_call("GET","/admin/api/session")["initialized"]:
+            raise RuntimeError("Shipping bootstrap did not initialize account state")
+        initial_management(2,approved_input)
+        initial_management(4,dict(approved_input,password=secrets.token_hex(24)))
+        # Obtain the baseline fixture session through the real existing-user
+        # login so the original deployment/rollback acceptance still runs.
+        result=admin_call("POST","/admin/api/login",{"username":approved_input["username"],
+                          "password":approved_input["password"],"provider":"local"})
+        if not result.get("authenticated"):
+            raise RuntimeError("Baseline management login refused")
+        del approved_input
+        print("ADC_NATIVE_INITIAL_MANAGEMENT_BOOTSTRAP_LOGIN_REFUSALS_PASS",flush=True)
         session=admin_call("GET","/admin/api/session")
-        if not session["privacyAccepted"]:admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
+        # A new login must not inherit another session's acknowledgement.
+        if session["privacyAccepted"] or not session["authenticated"] or session["username"]!="native_ci_admin":
+            raise RuntimeError("Unexpected baseline login or privacy state")
+        def privacy_refusal(version,csrf,status):
+            try:
+                admin_call("POST","/admin/api/privacy/accept",{"version":version},csrf)
+            except urllib.error.HTTPError as exc:
+                if exc.code!=status:raise RuntimeError("Unexpected privacy refusal status") from None
+                exc.close()
+            else:
+                raise RuntimeError("Unapproved privacy acknowledgement accepted")
+            if admin_call("GET","/admin/api/session")["privacyAccepted"]:
+                raise RuntimeError("Rejected privacy request mutated acknowledgement")
+            if any(cookie.name=="GatewayCorePrivacy" for cookie in jar):
+                raise RuntimeError("Rejected privacy request issued acknowledgement cookie")
+        privacy_refusal(session["privacyVersion"],None,403)
+        privacy_refusal(session["privacyVersion"],"wrong-csrf",403)
+        privacy_refusal(wrong_version,session["csrf"],409)
+        admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
+        accepted=admin_call("GET","/admin/api/session")
+        if not accepted["privacyAccepted"] or accepted["privacyVersion"]!=session["privacyVersion"]:
+            raise RuntimeError("Approved privacy acknowledgement not confirmed")
+        accounts=admin_call("GET","/admin/api/users")
+        if len(accounts)!=1 or accounts[0]["username"]!="native_ci_admin" or accounts[0]["role"]!="Administrator":
+            raise RuntimeError("Initial bootstrap/login changed administrator inventory")
+        print("ADC_NATIVE_CSRF_PRIVACY_SINGLE_ADMIN_PASS",flush=True)
         cookies={c.name:c.value for c in jar}
         write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
         def readiness():
