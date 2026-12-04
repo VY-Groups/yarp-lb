@@ -5,9 +5,9 @@ set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset BASH_ENV ENV CDPATH
-[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after|prepare-migration|migrate-state|recover-migration]' >&2; exit 64; }
+[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after|prepare-migration|migrate-state|recover-migration|verify-reboot]' >&2; exit 64; }
 proof=${8:-}
-[[ $# == 7 || $proof == before || $proof == after || $proof == prepare-migration || $proof == migrate-state || $proof == recover-migration ]] || exit 64
+[[ $# == 7 || $proof == before || $proof == after || $proof == prepare-migration || $proof == migrate-state || $proof == recover-migration || $proof == verify-reboot ]] || exit 64
 source=$1
 verifier=$2
 verifier_pin=${3^^}
@@ -87,6 +87,9 @@ if [[ -n $proof ]]; then
         prepare-migration) [[ $observed == ADC_CUSTOMER_MIGRATION_PREPARED ]] || exit 78 ;;
         migrate-state) [[ $observed == ADC_CUSTOMER_MIGRATION_COMMITTED ]] || exit 78 ;;
         recover-migration) [[ $observed == ADC_CUSTOMER_MIGRATION_COMMITTED || $observed == ADC_CUSTOMER_MIGRATION_ROLLEDBACK ]] || exit 78 ;;
+        verify-reboot)
+            [[ $observed =~ ^ADC_POST_REBOOT_VERIFIED\ previous=([A-F0-9]{64})\ current=([A-F0-9]{64})$ ]] || exit 78
+            [[ ${BASH_REMATCH[1]} != "${BASH_REMATCH[2]}" ]] || exit 78 ;;
     esac
 else
     invoke_controller
@@ -94,6 +97,7 @@ fi
 verify
 case "$proof" in
     before|after) echo "ADC_LINUX_SIGNED_RUNTIME_VERIFIED $source $proof" ;;
+    verify-reboot) echo "ADC_LINUX_SIGNED_REBOOT_VERIFIED $source $observed" ;;
     prepare-migration|migrate-state|recover-migration) echo "ADC_LINUX_SIGNED_MIGRATION $source $observed" ;;
     '') echo "ADC_LINUX_SIGNED_INSTALL_FINALIZED $source" ;;
 esac
