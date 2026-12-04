@@ -87,17 +87,44 @@ try{
         PublishPackage $trustPin 78
         MustUncommissioned
     }finally{[IO.File]::WriteAllBytes($manifest,$saved)}
-    PublishPackage $trustPin 0
+    $provision=(Resolve-Path -LiteralPath '.\ops\adc\Provision-Identities.ps1').Path
+    $provisionPin=(Get-FileHash -LiteralPath $provision -Algorithm SHA256).Hash
+    function Commission($vPin,$tPin,$pPin,$expected){
+        $parameters=@{Payload=$payload;SourceCommit=$env:GITHUB_SHA;ReleaseVerifier=$verifier;VerifierSha256=$vPin;ReleaseTrust=$trust;ReleaseTrustSha256=$tPin;ProvisionScript=$provision;ProvisionSha256=$pPin}
+        $passed=$false
+        try{
+            $output=@(& .\ops\adc\Install-CommercialWindows.ps1 @parameters)
+            Must ($output -ccontains ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$env:GITHUB_SHA)) 'Missing commissioning evidence'
+            $passed=$true
+        }catch{
+            if(-not $expected -or $_.Exception.Message -ne $expected){throw}
+        }
+        Must ($passed -eq (-not $expected)) 'Unexpected installer outcome'
+    }
+    Commission ('0'*64) $trustPin $provisionPin 'Independent release authority digest mismatch'
+    MustUncommissioned
+    Commission $verifierPin ('0'*64) $provisionPin 'Independent release authority digest mismatch'
+    MustUncommissioned
+    Commission $verifierPin $trustPin ('0'*64) 'Independent release authority digest mismatch'
+    MustUncommissioned
+    try{
+        [IO.File]::WriteAllText($manifest,'invalid manifest')
+        Commission $verifierPin $trustPin $provisionPin 'Independent package verification failed'
+        MustUncommissioned
+    }finally{[IO.File]::WriteAllBytes($manifest,$saved)}
+    Commission $verifierPin $trustPin $provisionPin $null
     & $verifier verify-installed-adc $install $env:GITHUB_SHA $trust $trustPin
     Must ($LASTEXITCODE -eq 0) 'Independent installed payload verification refused'
     $installedManifest=Join-Path $install 'l4\gatewaycore.integrity'
     $installedPin=(Get-FileHash -LiteralPath $installedManifest -Algorithm SHA256).Hash
-    PublishPackage $trustPin 78
-    Must ((Get-FileHash -LiteralPath $installedManifest -Algorithm SHA256).Hash -eq $installedPin) 'Repeated publication mutated installed payload'
-    Must (-not (Test-Path -LiteralPath $root)) 'Package publication created identity state'
-    foreach($name in $names){Must (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) 'Package publication registered a service'}
+    Commission $verifierPin $trustPin $provisionPin 'Existing installation or state: reviewed migration required'
+    Must ((Get-FileHash -LiteralPath $installedManifest -Algorithm SHA256).Hash -eq $installedPin) 'Repeated commissioning mutated installed payload'
+    foreach($name in $names){
+        $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+        Must ($service.StartName -eq ('NT SERVICE\'+$name) -and $service.State -eq 'Stopped' -and $service.StartMode -eq 'Disabled' -and $service.ProcessId -eq 0) 'Commissioning activated a service'
+    }
     Write-Output 'ADC_WINDOWS_SIGNED_FRESH_PUBLICATION_PASS'
-    & .\ops\adc\Provision-Identities.ps1
+    Write-Output 'ADC_WINDOWS_SIGNED_COMMISSIONING_PASS'
     function RefusePackage($verifierDigest,$trustDigest,$expected){
         $refused=$false
         try{
