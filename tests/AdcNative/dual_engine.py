@@ -16,6 +16,8 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
+import re
 import tempfile
 import threading
 import time
@@ -110,7 +112,7 @@ def shared_http_udp_origin():
             return
     raise RuntimeError("Unable to reserve a shared HTTP/UDP origin")
 
-with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as tcp_backend, shared_http_udp_origin() as (backend,udp_backend):
+with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as tcp_backend, shared_http_udp_origin() as (backend,udp_backend), contextlib.ExitStack() as resources:
     root=pathlib.Path(temp)
     state=(root/"operator"/"ControlPlane" if separate else pathlib.Path(os.environ["ProgramData"])/"GatewayCoreYarp"/"ControlPlane") if windows else root/"state"
     if state.exists() or (windows and state.parent.exists()):raise SystemExit("REFUSED: existing state")
@@ -119,6 +121,24 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         run([dotnet,controller,"--disposable-dual-engine","init",state,"0"])
         initialized=True
         cfg=state/"config";candidate=state/"candidate";sec=state/"secrets"
+        if commercial and separate:
+            # Reuse the independently tested authenticated STARTTLS relay.
+            # Install only this disposable CA on the hosted VM, before either
+            # managed process starts. No TLS/revocation validation bypass.
+            sys.path.insert(0,str(repo/"tests/E2E"))
+            from real_smtp_otp import local_smtp, MAIL_USER, MAIL_PASSWORD, plaintext_mail
+            mailport=reserve()
+            mailbox,mail_ca=resources.enter_context(local_smtp(root,mailport))
+            trust_anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-adc-"+secrets.token_hex(8)+".crt")
+            if trust_anchor.exists() or trust_anchor.is_symlink():
+                raise RuntimeError("Unexpected existing fixture CA")
+            def remove_mail_trust():
+                trust_anchor.unlink(missing_ok=True)
+                run(["/usr/sbin/update-ca-certificates"],timeout=90)
+            resources.callback(remove_mail_trust)
+            with trust_anchor.open("xb") as out:out.write(mail_ca.read_bytes())
+            trust_anchor.chmod(0o644)
+            run(["/usr/sbin/update-ca-certificates"],timeout=90)
         threading.Thread(target=echo_tcp,args=(tcp_backend,),daemon=True).start()
         threading.Thread(target=echo_udp,args=(udp_backend,),daemon=True).start()
         threading.Thread(target=backend.serve_forever,daemon=True).start()
@@ -543,7 +563,6 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                           "password":approved_input["password"],"provider":"local"})
         if not result.get("authenticated"):
             raise RuntimeError("Baseline management login refused")
-        del approved_input
         print("ADC_NATIVE_INITIAL_MANAGEMENT_BOOTSTRAP_LOGIN_REFUSALS_PASS",flush=True)
         session=admin_call("GET","/admin/api/session")
         # A new login must not inherit another session's acknowledgement.
@@ -572,6 +591,70 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         if len(accounts)!=1 or accounts[0]["username"]!="native_ci_admin" or accounts[0]["role"]!="Administrator":
             raise RuntimeError("Initial bootstrap/login changed administrator inventory")
         print("ADC_NATIVE_CSRF_PRIVACY_SINGLE_ADMIN_PASS",flush=True)
+        if licensed_initial:
+            # Enable a verified real mail relay through the authenticated
+            # product API, not by replacing private state or faking a challenge.
+            mail={"enabled":False,"host":"127.0.0.1","port":mailport,
+                  "from":"noreply@example.invalid","username":MAIL_USER,
+                  "password":MAIL_PASSWORD,"startTls":True}
+            admin_call("POST","/admin/api/mail",mail,accepted["csrf"])
+            if not admin_call("POST","/admin/api/mail/test",{},accepted["csrf"]).get("tested"):
+                raise RuntimeError("Actual SMTP delivery test did not pass")
+            if len(mailbox.messages)!=1 or mailbox.auth_calls<1:
+                raise RuntimeError("Actual authenticated relay evidence missing")
+            mail["enabled"]=True
+            admin_call("POST","/admin/api/mail",mail,accepted["csrf"])
+            if not admin_call("GET","/admin/api/mail")["enabled"]:
+                raise RuntimeError("Interactive OTP was not enabled")
+            # The initial-install fixture explicitly restored manual startup
+            # after proving the committed boot receipt. Stop both processes
+            # to establish a genuine signed stopped-baseline retry.
+            before_otp={name:f.read_bytes() for name,f in active.items()}
+            users_file=engine_state/"admin-users.json"
+            original_users=users_file.read_bytes()
+            for name in names:
+                if native("stop",name).returncode:
+                    raise RuntimeError("Unable to establish OTP stopped baseline")
+            for name in names:wait(lambda:stopped(name),"OTP stopped baseline")
+            delivered=len(mailbox.messages)
+            activate("activation-rollback",103,approved_input)
+            if len(mailbox.messages)<=delivered:
+                raise RuntimeError("Installer refused without actual delivered OTP challenge")
+            if not all(stopped(name) for name in names):
+                raise RuntimeError("Interactive OTP refusal left a service running")
+            if any(active[name].read_bytes()!=data for name,data in before_otp.items()) or users_file.read_bytes()!=original_users:
+                raise RuntimeError("OTP refusal altered approved configuration or administrator inventory")
+            # Resume only the disposable fixture for remaining native
+            # deployment tests. Authenticate with the real delivered OTP,
+            # then restore its original disabled-OTP test configuration.
+            jar.clear()
+            for name in reversed(names):
+                if native("start",name).returncode:
+                    raise RuntimeError("Disposable fixture restart failed")
+            wait(http_ready,"Gateway after OTP refusal")
+            wait(admin_listener_ready,"management after OTP refusal")
+            if admin_call("GET","/admin/api/session")["authenticated"]:
+                raise RuntimeError("Unauthenticated client has installer session")
+            delivered=len(mailbox.messages)
+            challenge=admin_call("POST","/admin/api/login",{"username":approved_input["username"],
+                "password":approved_input["password"],"provider":"local"})
+            if not challenge.get("otpRequired") or challenge.get("authenticated") or len(mailbox.messages)!=delivered+1:
+                raise RuntimeError("Actual interactive challenge missing")
+            if any(c.name in ("GatewayCoreYarpAdmin","GatewayCorePrivacy") for c in jar):
+                raise RuntimeError("Challenge issued authentication cookies before OTP")
+            codes=re.findall(r"\b[0-9]{6}\b",plaintext_mail(mailbox.messages[-1]))
+            if len(codes)!=1:raise RuntimeError("Unexpected disposable OTP message format")
+            if not admin_call("POST","/admin/api/login/verify",{"challengeId":challenge["challengeId"],"code":codes[0]}).get("authenticated"):
+                raise RuntimeError("Actual OTP verification refused")
+            session=admin_call("GET","/admin/api/session")
+            admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
+            session=admin_call("GET","/admin/api/session")
+            mail["enabled"]=False
+            admin_call("POST","/admin/api/mail",mail,session["csrf"])
+            if admin_call("GET","/admin/api/mail")["enabled"]:
+                raise RuntimeError("Disposable relay state not restored")
+            print("ADC_LICENSED_SIGNED_INSTALL_INTERACTIVE_OTP_ROLLBACK_PASS",flush=True)
+        del approved_input
         cookies={c.name:c.value for c in jar}
         write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
         def readiness():

@@ -185,6 +185,8 @@ jobs:
             -o Acquire::http::Timeout=20 \
             -o Acquire::https::Timeout=20 \
             -o DPkg::Lock::Timeout=30
+      - name: Install pinned disposable authenticated STARTTLS fixture
+        run: python -m pip install aiosmtpd==1.4.6
       - name: Build licensed shipping engines with disposable authority
         shell: bash
         run: |
