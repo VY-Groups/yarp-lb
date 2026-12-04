@@ -91,7 +91,7 @@ def destination(item):
         return CONTROLLER + "/authority-import", item, None, 65536
     if item in ("import.json", "manifest.json", "appsettings.json", "listeners.json",
                 "l4.json", "traffic.pfx", "traffic.password", "management.pfx",
-                "management.password", "ca.crt"):
+                "management.password", "ca.crt", "dp.pfx", "dp.password"):
         return CONTROLLER + "/import", item, None, 1048576
     raise ValueError("Unknown fixed item")
 
