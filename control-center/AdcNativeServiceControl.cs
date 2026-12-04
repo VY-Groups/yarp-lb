@@ -13,7 +13,7 @@ internal sealed class AdcNativeServiceControl
     internal enum Engine { Gateway, L4 }
     internal sealed record Pin(string DefinitionSha256,string ExecutablePath);
     internal sealed record Status(string DefinitionSha256,string State,int Pid,string ConfiguredExecutablePath,string Principal,
-        string? StartupMode=null,string? ManualDefinition=null,string? AutomaticDefinition=null,string? ManagedScope=null);
+        string? StartupMode=null,string? ManualDefinition=null,string? AutomaticDefinition=null,string? ManagedScope=null,string? DisabledDefinition=null);
     internal sealed record ProcessIdentity(int Pid,long StartUtcTicks,string ExecutablePath);
     private readonly Engine engine;
     private readonly Pin pin;
@@ -30,7 +30,7 @@ internal sealed class AdcNativeServiceControl
         this.engine=engine;this.pin=pin;this.requireAuthority=requireAuthority;this.timeout=timeout;
     }
 
-    private static string Name(Engine engine) => (Windows,engine) switch
+    internal static string Name(Engine engine) => (Windows,engine) switch
     {
         (true,Engine.Gateway)=>"GatewayCoreYarp",
         (true,Engine.L4)=>"GatewayCoreL4",
@@ -101,13 +101,14 @@ internal sealed class AdcNativeServiceControl
                 "$bound=if($scope.Count -eq 1 -and $managed.Count -eq 1){$scope[0].Substring($scope[0].IndexOf('=')+1)}else{$null}; "+
                 "$actual=$d|ConvertTo-Json -Compress -Depth 5; $d.start='Manual'; $manual=$d|ConvertTo-Json -Compress -Depth 5; "+
                 "$d.start='Auto'; $automatic=$d|ConvertTo-Json -Compress -Depth 5; "+
-                "[ordered]@{definition=$actual;manual=$manual;automatic=$automatic;startup=$s.StartMode;scope=$bound;state=$s.State;pid=[int]$s.ProcessId;executable=$exe;principal=$sid}|ConvertTo-Json -Compress";
+                "$d.start='Disabled'; $disabled=$d|ConvertTo-Json -Compress -Depth 5; "+
+                "[ordered]@{definition=$actual;manual=$manual;automatic=$automatic;disabled=$disabled;startup=$s.StartMode;scope=$bound;state=$s.State;pid=[int]$s.ProcessId;executable=$exe;principal=$sid}|ConvertTo-Json -Compress";
             using var json=JsonDocument.Parse(Run(Ps(),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],timeout));
             var row=json.RootElement;
             return new(Digest(row.GetProperty("definition").GetString()!),row.GetProperty("state").GetString()!,
                 row.GetProperty("pid").GetInt32(),row.GetProperty("executable").GetString()!,
                 row.GetProperty("principal").GetString()!,
-                row.GetProperty("startup").GetString(),Digest(row.GetProperty("manual").GetString()!),Digest(row.GetProperty("automatic").GetString()!),row.GetProperty("scope").GetString());
+                row.GetProperty("startup").GetString(),Digest(row.GetProperty("manual").GetString()!),Digest(row.GetProperty("automatic").GetString()!),row.GetProperty("scope").GetString(),Digest(row.GetProperty("disabled").GetString()!));
         }
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
         var output=Run(Systemctl,["--no-ask-password","show",name,"--no-pager","--all",
