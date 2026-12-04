@@ -30,15 +30,17 @@ internal sealed class AdcUpgradeCoordinator
     internal enum Phase { Prepared, Applying, Verifying, RollingBack, Committed, RolledBack }
     internal sealed record Intent(string Transaction,long Sequence,string Scope,string PolicySha256,
         string PreviousSource,string TargetSource,Snapshot Before,Snapshot After);
-    internal sealed record Receipt(int Schema,Intent Intent,Phase Phase,AdcUpgradeObservation? Evidence);
+    internal sealed record Receipt(int Schema,Intent Intent,Phase Phase,AdcUpgradeObservation? Evidence,string? DispatchBootIdentity=null);
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
     private readonly Intent intent;
     private readonly string directory,path;
     private readonly IAdcUpgradeRuntime runtime;
-    internal AdcUpgradeCoordinator(string directory,Intent intent,IAdcUpgradeRuntime runtime)
+    private readonly Func<string> bootIdentity;
+    internal AdcUpgradeCoordinator(string directory,Intent intent,IAdcUpgradeRuntime runtime,Func<string>? bootIdentity=null)
     {
         this.intent=intent;this.directory=directory;this.runtime=runtime;
+        this.bootIdentity=bootIdentity??AdcBootConfiguration.CurrentBootIdentity;
         if(!FleetRolloutJournal.IsTransaction(intent.Transaction)||intent.Sequence<=0||
             !FleetRolloutJournal.IsDigest(intent.Scope)||!FleetRolloutJournal.IsDigest(intent.PolicySha256)||
             !Commit(intent.PreviousSource)||!Commit(intent.TargetSource)||intent.PreviousSource==intent.TargetSource||
@@ -57,7 +59,8 @@ internal sealed class AdcUpgradeCoordinator
     private static bool Terminal(Phase p)=>p is Phase.Committed or Phase.RolledBack;
     private void Validate(Receipt? r)
     {
-        if(r is null||r.Schema!=1||r.Intent!=intent||!Enum.IsDefined(r.Phase)||
+        if(r is null||r.Schema is not (1 or 2)||r.Intent!=intent||!Enum.IsDefined(r.Phase)||
+            (r.Schema==2?!FleetRolloutJournal.IsDigest(r.DispatchBootIdentity):r.DispatchBootIdentity is not null)||
             (Terminal(r.Phase)?!Ready(r.Evidence,r.Phase==Phase.Committed):r.Evidence is not null))
             throw new InvalidDataException("Mismatched or unverified upgrade receipt.");
     }
@@ -77,7 +80,9 @@ internal sealed class AdcUpgradeCoordinator
         if(create?previous is not null||next!=Phase.Prepared:
             previous is null||!Allowed(previous.Phase,next))
             throw new InvalidOperationException("Invalid or replayed upgrade transition.");
-        var row=new Receipt(1,intent,next,evidence);Validate(row);
+        var row=create?new Receipt(2,intent,next,evidence,bootIdentity()):
+            previous! with {Phase=next,Evidence=evidence};
+        Validate(row);
         var tmp=Path.Combine(directory,".adc-upgrade-"+Guid.NewGuid().ToString("N"));
         try
         {
@@ -161,6 +166,27 @@ internal sealed class AdcUpgradeCoordinator
         _=Observe(false);
         Save(Phase.Prepared,create:true);
         return Save(Phase.RolledBack,Observe(false));
+    }
+    // A distinct OS boot is mandatory for reboot-specific proof. Legacy
+    // receipts can still be recovered normally but cannot certify a reboot.
+    internal (Receipt Receipt,string Previous,string Current) RequireChangedBoot()
+    {
+        runtime.RequireAuthority();
+        var receipt=Read()??throw new InvalidOperationException("Missing original upgrade dispatch receipt.");
+        var current=bootIdentity();
+        if(receipt.Schema!=2||!FleetRolloutJournal.IsDigest(receipt.DispatchBootIdentity)||
+            !FleetRolloutJournal.IsDigest(current)||current==receipt.DispatchBootIdentity)
+            throw new InvalidOperationException("Actual OS reboot since upgrade dispatch not established.");
+        return(receipt,receipt.DispatchBootIdentity!,current);
+    }
+    internal (string Previous,string Current) VerifyAfterReboot()
+    {
+        var (receipt,previous,current)=RequireChangedBoot();
+        if(!Terminal(receipt.Phase))throw new InvalidOperationException("Unresolved upgrade requires original transaction recovery.");
+        _=Observe(receipt.Phase==Phase.Committed);
+        if(Read()!=receipt||bootIdentity()!=current)throw new InvalidOperationException("Upgrade reboot evidence changed.");
+        runtime.RequireAuthority();
+        return(previous,current);
     }
     internal Receipt Recover()
     {
