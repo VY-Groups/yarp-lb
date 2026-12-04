@@ -154,6 +154,7 @@ try{
     [IO.Compression.ZipFile]::CreateFromDirectory($payload,$archive,[IO.Compression.CompressionLevel]::Optimal,$false)
     Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$sourceFile","-p:SignedPayloadArchive=$archive",'-o',$setupDir)
     $setup=Join-Path $setupDir 'GatewayCore-Commercial-Setup.exe'
+    $unsignedSetupPin=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
     $signer=New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Disposable GatewayCore Setup '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
     $signerFile=Join-Path $fixture 'setup-signer.cer'
     try{
@@ -176,6 +177,30 @@ try{
         RefuseProductionSignature ('0'*64) $publisherPin 'Independent Setup digest mismatch'
         RefuseProductionSignature $env:GC_ADC_SIGNED_SETUP_SHA256 ('0'*64) 'Independent publisher certificate mismatch'
         RefuseProductionSignature $env:GC_ADC_SIGNED_SETUP_SHA256 $publisherPin 'Production Setup requires trusted Authenticode timestamp'
+        # The source-bound handoff must inspect the embedded release without
+        # commissioning a host. The test-only signature MUST still fail the
+        # production timestamp gate before any handoff acceptance.
+        $releaseOutput=@(& $setup verify-release)
+        Must ($LASTEXITCODE -eq 0 -and $releaseOutput.Count -eq 1 -and $releaseOutput[0] -ceq ('ADC_SETUP_EMBEDDED_RELEASE_VERIFIED '+$env:GITHUB_SHA+' '+$verifierPin+' '+$trustPin)) 'Embedded source and release authority verification failed'
+        MustUncommissioned
+        $receipt=Join-Path $fixture 'disposable-signing-receipt.json'
+        $receiptRow=[ordered]@{schema=1;unsignedSha256=$unsignedSetupPin;signedSha256=$env:GC_ADC_SIGNED_SETUP_SHA256;publisherCertificateSha256=$publisherPin}
+        [IO.File]::WriteAllText($receipt,($receiptRow|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+        $receiptPin=(Get-FileHash -LiteralPath $receipt -Algorithm SHA256).Hash
+        $handoff=@{Setup=$setup;SigningReceipt=$receipt;ApprovedReceiptSha256=$receiptPin;ApprovedSource=$env:GITHUB_SHA;ApprovedUnsignedSha256=$unsignedSetupPin;ApprovedSignedSha256=$env:GC_ADC_SIGNED_SETUP_SHA256;PublisherCertificateSha256=$publisherPin;ApprovedVerifierSha256=$verifierPin;ApprovedTrustSha256=$trustPin}
+        function RefuseHandoff($override,$reason){
+            $inputPins=$handoff.Clone()
+            foreach($name in $override.Keys){$inputPins[$name]=$override[$name]}
+            $refused=$false
+            try{& .\ops\adc\Verify-CommercialReleaseHandoff.ps1 @inputPins | Out-Null}
+            catch{if($_.Exception.Message -ne $reason){throw};$refused=$true}
+            Must $refused 'Production release handoff incorrectly accepted'
+            MustUncommissioned
+        }
+        RefuseHandoff @{ApprovedReceiptSha256=('0'*64)} 'Independent signing receipt digest mismatch'
+        RefuseHandoff @{ApprovedUnsignedSha256=('0'*64)} 'Signing receipt does not match independent approval'
+        RefuseHandoff @{} 'Production Setup requires trusted Authenticode timestamp'
+        Write-Output 'ADC_SOURCE_BOUND_RELEASE_HANDOFF_REFUSALS_PASS'
         Write-Output 'ADC_PRODUCTION_SETUP_SIGNATURE_REFUSALS_PASS'
         if($twoVersion){
             $targetArchive=Join-Path $targetRoot 'signed-payload.zip'
