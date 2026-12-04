@@ -51,10 +51,13 @@ internal sealed class AdcNativeUpgradeServices(Pin gateway,Pin l4,bool gatewayBo
         }
         require();return new(s.DefinitionSha256,p.ExecutablePath);
     }
-    internal void VerifyBaseline()
+    internal (AdcNativeServiceControl.ProcessIdentity Gateway,AdcNativeServiceControl.ProcessIdentity L4) VerifyBaseline()
     {
         var g=Loaded(Engine.Gateway,false);var l=Loaded(Engine.L4,false);
-        AdcNativeServiceControl.VerifyIndependentRunning(g,l,Timeout);require();
+        AdcNativeServiceControl.VerifyIndependentRunning(g,l,Timeout);
+        var identities=(new AdcNativeServiceControl(Engine.Gateway,g,require,Timeout).RunningIdentity(),
+            new AdcNativeServiceControl(Engine.L4,l,require,Timeout).RunningIdentity());
+        require();return identities;
     }
     private void Offline(Engine e)
     {
