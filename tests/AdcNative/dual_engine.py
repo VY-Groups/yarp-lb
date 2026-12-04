@@ -37,6 +37,8 @@ if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
 controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
+upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
+if upgrade_target and (windows or not commercial or not separate):raise RuntimeError("Explicit licensed Linux two-source fixture required")
 licensed_windows=bool(windows and commercial and separate and os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
 if commercial and windows and not licensed_windows:raise RuntimeError("Explicit commissioned Windows activation fixture required")
 installed=(pathlib.Path(os.environ["ProgramFiles"])/"GatewayCore/ADC") if windows else pathlib.Path("/opt/gatewaycore/adc")
@@ -452,7 +454,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 # Reject unsupported fixture paths instead of emitting quotes.
                 if not app.is_absolute() or any(c.isspace() or c in '%"\\' for c in str(app)):
                     raise RuntimeError("unsupported systemd working directory")
-                unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in (dotnet,app/(exe+".dll"),*args))+"\n"
+                executable=(app/exe,*args) if upgrade_target else (dotnet,app/(exe+".dll"),*args)
+                unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in executable)+"\n"
                 def public_path(value):
                     value=pathlib.Path(value)
                     if not value.is_absolute():
@@ -499,7 +502,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 # Boot-policy acceptance requires persistent, installable units.
                 # Only the independently commissioned disposable fixture uses them.
                 if separate:unit+="[Install]\nWantedBy=multi-user.target\n"
-                path=pathlib.Path("/etc/systemd/system" if separate else "/run/systemd/system")/name
+                path=pathlib.Path("/usr/lib/systemd/system" if upgrade_target else "/etc/systemd/system" if separate else "/run/systemd/system")/name
                 # Exclusive creation under umask 077; never publish a peer-readable unit.
                 with path.open("x",encoding="utf-8") as stream:stream.write(unit)
                 path.chmod(0o600);created.append(name)
@@ -1050,6 +1053,62 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 raise RuntimeError("Native boot transaction not proven")
             wait(readiness,"authenticated readiness after automatic startup transaction")
             print("ADC_NATIVE_BOOT_INTERRUPTION_AND_TRANSACTION_PASS",flush=True)
+        if upgrade_target:
+            # A second separately compiled source, signed by the disposable
+            # release authority. Never relabel one installed binary as another.
+            target=pathlib.Path(upgrade_target)
+            previous=(pathlib.Path(commercial)/"source.commit").read_text().strip()
+            selected=(target/"source.commit").read_text().strip()
+            if previous==selected:raise RuntimeError("Distinct built source revisions required")
+            for role,exe in (("gateway","GatewayCoreYarp"),("l4","L4Proxy")):
+                if hashlib.sha256((installed/role/(exe+".dll")).read_bytes()).digest()==hashlib.sha256((target/role/(exe+".dll")).read_bytes()).digest():
+                    raise RuntimeError("Distinct compiled engine assemblies required")
+            worker=root/"upgrade-worker"
+            worker.mkdir(mode=0o700)
+            for role in ("gateway","l4"):shutil.copytree(target/role,worker/role)
+            for child in worker.rglob("*"):
+                if child.is_symlink():raise RuntimeError("Linked detached worker")
+                child.chmod(0o700 if child.is_dir() or child.name in ("GatewayCoreYarp","L4Proxy") else 0o600)
+            authority=commissioned/"controller/installer-authority"
+            verifier=authority/"verifier";trust=authority/"trust.json"
+            trust_pin=hashlib.sha256(trust.read_bytes()).hexdigest().upper()
+            if trust_pin!=(pathlib.Path(commercial)/"release.sha256").read_text().strip().upper() or hashlib.sha256(verifier.read_bytes()).hexdigest().upper()!=(pathlib.Path(commercial)/"verifier.sha256").read_text().strip().upper():
+                raise RuntimeError("Independent upgrade authority digest mismatch")
+            verify_env={"PATH":"/usr/bin:/bin","HOME":"/root","DOTNET_BUNDLE_EXTRACT_BASE_DIR":str(authority/"bundle")}
+            result=run([verifier,"prepare-linux-exchange",worker,selected,trust,trust_pin],timeout=180,env=verify_env)
+            if result.stdout.strip()!="ADC_LINUX_EXCHANGE_PREPARED "+selected:raise RuntimeError("Missing signed target staging evidence")
+            upgrade_env=dict(os.environ,GC_ADC_UPGRADE_WORKER=str(worker),GC_ADC_UPGRADE_TARGET_SOURCE=selected)
+            def native_upgrade(operation,sequence):
+                result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=1400,env=upgrade_env)
+                print(result.stdout,flush=True)
+                if "ADC_NATIVE_TWO_VERSION_"+("ROLLBACK" if operation=="upgrade-rollback" else "COMMIT")+"_PASS" not in result.stdout:
+                    raise RuntimeError("Native two-source terminal acceptance missing")
+            original={name:f.read_bytes() for name,f in active.items()}
+            with bound() as blocker:
+                blocker.listen()
+                files(candidate,blocker.getsockname()[1],reserve(),"upgrade-failure")
+                rewrite(candidate)
+                native_upgrade("upgrade-rollback",10)
+            if any(active[name].read_bytes()!=data for name,data in original.items()):
+                raise RuntimeError("Native upgrade rollback changed configuration bytes")
+            wait(readiness,"authenticated prior release after real upgrade failure")
+            files(candidate,reserve(),reserve(),"upgrade-success")
+            rewrite(candidate)
+            native_upgrade("upgrade-commit",11)
+            wait(readiness,"authenticated target release after real upgrade")
+            # Reuse normal deployment operator on the upgraded source and
+            # require the sequence/snapshot reconciled by upgrade.
+            original={name:f.read_bytes() for name,f in active.items()}
+            os.environ["GC_ADC_COMMERCIAL_ROOT"]=str(target)
+            (target/"verifier.sha256").write_text((pathlib.Path(commercial)/"verifier.sha256").read_text())
+            (target/"release.sha256").write_text((pathlib.Path(commercial)/"release.sha256").read_text())
+            for name,data in original.items():(candidate/name).write_bytes(data)
+            obj=json.loads(original["appsettings.json"])
+            obj["ReverseProxy"]["Clusters"]["backend"]["Destinations"]["a"]["Metadata"]={"Weight":"2"}
+            write(candidate/"appsettings.json",obj)
+            invoke("commit",12)
+            wait(readiness,"ordinary deployment after reconciled native upgrade")
+            print("ADC_LICENSED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
         if licensed_windows:
@@ -1067,7 +1126,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             else:
                 run(["journalctl","--no-pager","-u",name,"-n","40"],False)
                 if separate:run(["systemctl","disable",name])
-                (pathlib.Path("/etc/systemd/system" if separate else "/run/systemd/system")/name).unlink()
+                if upgrade_target:
+                    run(["systemctl","unmask",name])
+                (pathlib.Path("/usr/lib/systemd/system" if upgrade_target else "/etc/systemd/system" if separate else "/run/systemd/system")/name).unlink()
         if created and not windows:run(["systemctl","daemon-reload"])
         if initialized and windows:shutil.rmtree(state.parent)
         # Provisioning is confined to a fresh hosted VM; never remove the
