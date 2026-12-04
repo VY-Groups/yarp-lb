@@ -62,7 +62,7 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         Save("restored");
     }
     // A real OS boot identity, not service PID or wall-clock uptime.
-    private static string CurrentBootIdentity()
+    internal static string CurrentBootIdentity()
     {
         string value;
         if(OperatingSystem.IsLinux())
