@@ -229,15 +229,28 @@ if (-not $actual.AreAccessRulesProtected -or
             state=subprocess.run(["systemctl","show",unit,"--property=LoadState","--value"],capture_output=True,text=True)
             if state.stdout.strip()!="not-found":
                 raise RuntimeError("Existing GatewayCore service refused")
+        # Hosted Ubuntu images can give the runner ownership of /opt.
+        # Establish the same protected disposable installation boundary as
+        # commercial_controller.py. Never change production validation.
+        opt=Path("/opt")
+        if opt.is_symlink() or not opt.is_dir():
+            raise RuntimeError("Unexpected hosted installation parent")
+        before=opt.stat()
         private=Path(subprocess.check_output(sudo+["mktemp","-d","/root/adc-exchange-ci.XXXXXXXX"],text=True).strip())
         masked=[]
         def root_verifier(*args,status=0):
-            result=subprocess.run(sudo+[shutil.which("dotnet"),str(verifier),*map(str,args)],capture_output=True,text=True,timeout=180)
+            result=subprocess.run(sudo+[shutil.which("dotnet"),str(private/"verifier"/verifier.name),*map(str,args)],capture_output=True,text=True,timeout=180)
             if result.returncode!=status:
                 raise RuntimeError("Unexpected fixed binary exchange result: "+result.stderr[-2000:])
             return result.stdout.strip()
         try:
-            for src,name in ((candidate,"old"),(next_candidate,"new"),(trust,"trust.json")):
+            subprocess.run(sudo+["chown","0:0","--",str(opt)],check=True)
+            subprocess.run(sudo+["chmod","0755","--",str(opt)],check=True)
+            after=opt.stat()
+            if (after.st_uid,after.st_gid,after.st_mode&0o7777)!=(0,0,0o755):
+                raise RuntimeError("Unable to establish protected hosted installation parent")
+            print("ADC_FIXTURE_OPT_PROTECTED",flush=True)
+            for src,name in ((candidate,"old"),(next_candidate,"new"),(trust,"trust.json"),(verifier.parent,"verifier")):
                 subprocess.run(sudo+["cp","-a","--",str(src),str(private/name)],check=True)
                 subprocess.run(sudo+["chown","-R","root:root",str(private/name)],check=True)
             old=private/"old";new=private/"new";root_trust=private/"trust.json";installed=fixed/"adc"
@@ -261,4 +274,8 @@ if (-not $actual.AreAccessRulesProtected -or
         finally:
             for unit in masked:subprocess.run(sudo+["systemctl","unmask",unit],check=True)
             subprocess.run(sudo+["systemctl","daemon-reload"],check=True)
-            subprocess.run(sudo+["rm","-rf","--",str(private),str(fixed)],check=True)
+            try:
+                subprocess.run(sudo+["rm","-rf","--",str(private),str(fixed)],check=True)
+            finally:
+                subprocess.run(sudo+["chown",f"{before.st_uid}:{before.st_gid}","--",str(opt)],check=True)
+                subprocess.run(sudo+["chmod",format(before.st_mode&0o7777,"04o"),"--",str(opt)],check=True)
