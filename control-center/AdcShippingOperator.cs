@@ -255,8 +255,12 @@ internal static class AdcShippingOperator
             var runtime=new AdcNativeUpgradeRuntime(release,cfg,approval,preparation,storage,Active,Candidate,Host,quorum.Scope,Require);
             var coordinator=new AdcUpgradeCoordinator(cfg.JournalDirectory,intent,runtime);
             Require();
-            var prior=new AdcDeploymentJournal(cfg.JournalDirectory).Read();
-            if(prior is not null&&(prior.Phase is not (AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack)||
+            var history=new AdcDeploymentJournal(cfg.JournalDirectory);
+            var existing=coordinator.Read();
+            var prior=history.Read();
+            var alreadyReconciled=existing is {Phase:AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack}&&
+                prior==AdcDeploymentJournal.UpgradeBaseline(existing);
+            if(!alreadyReconciled&&prior is not null&&(prior.Phase is not (AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack)||
                 prior.Sequence>=a.Sequence||(prior.Phase==AdcDeploymentJournal.Phase.Committed?prior.After:prior.Before)!=a.Before))
                 throw new InvalidOperationException("Previous deployment is unresolved or differs from the approved baseline.");
             if(args[1]=="prepare-upgrade")
@@ -273,11 +277,16 @@ internal static class AdcShippingOperator
                 Console.WriteLine("ADC_TWO_VERSION_UPGRADE_PREPARED");return 0;
             }
             preparation.RequirePrepared();
-            var existing=coordinator.Read();
             if(existing is {Phase:AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack})
             {
                 if(args[1]!="recover-upgrade")throw new InvalidOperationException("Upgrade already terminal.");
-                requireLicense();fence.CompleteUpgrade(existing);
+                requireLicense();
+                if(!alreadyReconciled)
+                {
+                    fence.Acquire(recoveryOnly:true);acquired=true;
+                    Require();history.ReconcileUpgrade(existing,Require);
+                }
+                fence.CompleteUpgrade(existing);acquired=false;
                 Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+existing.Phase.ToString().ToUpperInvariant());return 0;
             }
             if(args[1]=="upgrade")
@@ -298,6 +307,7 @@ internal static class AdcShippingOperator
                     terminal=coordinator.Run();
                 }
                 else terminal=existing is null?coordinator.RecoverUndispatched():coordinator.Recover();
+                Require();history.ReconcileUpgrade(terminal,Require);
                 Require();fence.CompleteUpgrade(terminal);acquired=false;
                 Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+terminal.Phase.ToString().ToUpperInvariant());
                 return terminal.Phase==AdcUpgradeCoordinator.Phase.Committed||args[1]=="recover-upgrade"?0:78;
@@ -306,7 +316,14 @@ internal static class AdcShippingOperator
             {
                 var terminal=coordinator.Read();
                 if(terminal is {Phase:AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack})
-                {requireLicense();fence.CompleteUpgrade(terminal);acquired=false;}
+                {
+                    requireLicense();
+                    if(history.Read()!=AdcDeploymentJournal.UpgradeBaseline(terminal))
+                    {
+                        Require();history.ReconcileUpgrade(terminal,Require);
+                    }
+                    fence.CompleteUpgrade(terminal);acquired=false;
+                }
                 throw;
             }
         }
