@@ -249,6 +249,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         if not windows:gw_env.update({"YARP_LINUX_DP_CERT_PFX_PATH":str(engine_secrets/"dp.pfx"),"YARP_LINUX_DP_CERT_PASSWORD_FILE":str(engine_secrets/"dp.password")})
         if separate:gw_env["GATEWAYCORE_ADC_MANAGED_RUNTIME"]="1"
         l4_env=dict(common)
+        managed_scope=None
         if commercial:
             # Copy only the pinned client inventory and credentials into
             # the root-owned fixture directory; keep runner-owned originals
@@ -277,6 +278,15 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run([dotnet,fixture,kind,keys,request,envelope,feature])
                 run([dotnet,binary,"--license-import",envelope],env=env)
             if separate:
+                # The integrated shipping runtime requires both role services
+                # to bind to the commissioned controller allocation. Read only
+                # the public scope digest from the protected controller config.
+                managed_scope=json.loads((commissioned/"controller/quorum/quorum.json").read_text())["scope"]
+                if (not isinstance(managed_scope,str) or len(managed_scope)!=64 or
+                    any(ch not in "0123456789ABCDEF" for ch in managed_scope) or managed_scope!=q["scope"]):
+                    raise RuntimeError("Commissioned license scope mismatch")
+                gw_env["GATEWAYCORE_ADC_LICENSE_SCOPE"]=managed_scope
+                l4_env.update({"GATEWAYCORE_ADC_MANAGED_RUNTIME":"1","GATEWAYCORE_ADC_LICENSE_SCOPE":managed_scope})
                 # commercial_controller.py has already issued and verified
                 # each license under its permanent, distinct service identity.
                 l4_store=commissioned/"gateway-l4/state/commercial-license"
@@ -343,9 +353,14 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                              public_path(directory))
                     if separate:
                         settings+='Environment="GATEWAYCORE_ADC_MANAGED_RUNTIME=1"\n'
+                    if managed_scope is not None:
+                        settings+='Environment="GATEWAYCORE_ADC_LICENSE_SCOPE={}"\n'.format(managed_scope)
                 elif name==names[1]:
                     if commercial:
                         settings+='Environment="GATEWAYCORE_ENGINE_LICENSE_DIR={}"\n'.format(public_path(l4_store))
+                    if managed_scope is not None:
+                        settings+='Environment="GATEWAYCORE_ADC_MANAGED_RUNTIME=1"\n'
+                        settings+='Environment="GATEWAYCORE_ADC_LICENSE_SCOPE={}"\n'.format(managed_scope)
                 else:
                     raise RuntimeError("Unexpected native service")
                 # Check exact parity without allowing env to influence the
