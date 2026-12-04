@@ -177,7 +177,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                                 "Policy":"ConsecutiveFailures","Path":"/api/identity"}}}}}
             # Explicit empty catalogs make both forward and reverse
             # transitions reviewable; omission must never erase objects.
-            for key in ("AdminRealServers","AdminServiceGroups","AdminCrossEngineBindings"):
+            for key in ("AdminRealServers","AdminMonitorProfiles","AdminServiceGroups","AdminCrossEngineBindings"):
                 proxy[key]={}
             write(directory/"appsettings.json",{"Logging":{"LogLevel":{"Default":"Warning"}},"FixtureMarker":marker,"ReverseProxy":proxy})
             write(directory/"l4.json",{"Tcp":[{"Name":"tcp","ListenHost":"127.0.0.1","ListenPort":t,
@@ -603,13 +603,14 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 "Metadata":{"Weight":str(weight),"TrafficRole":"primary"}}
             cluster["LoadBalancingPolicy"]="WeightedRoundRobin"
             cluster["Metadata"]={"ADC.ServiceGroupTemplate":"shared"}
-            # The shared group has no monitor reference; remove the
-            # independently configured L7 active monitor in this draft.
-            # Readiness is still verified by every real protocol probe.
-            cluster.pop("HealthCheck",None)
+            # Preserve the real enabled HTTP health check as a reusable
+            # profile. Authenticated readiness explicitly requires at
+            # least one active healthy destination, not just HTTP traffic.
+            proxy["AdminMonitorProfiles"]={"shared-http-health":{
+                "Active":cluster["HealthCheck"]["Active"],"Metadata":{}}}
             proxy["AdminRealServers"]={"a":{"Address":origin,"Description":"Shared HTTP/UDP origin"}}
             proxy["AdminServiceGroups"]={"shared":{"Policy":"WeightedRoundRobin",
-                "MonitorProfile":"","Members":{"a":{"Weight":str(weight),"TrafficRole":"primary"}}}}
+                "MonitorProfile":"shared-http-health","Members":{"a":{"Weight":str(weight),"TrafficRole":"primary"}}}}
             proxy["AdminCrossEngineBindings"]={"udp":{"Cluster":"backend","ServiceGroup":"shared","Protocol":"UDP"}}
             l4_doc=json.loads(unlinked["l4.json"])
             l4_doc["Udp"][0]["BalancingPolicy"]="WeightedRoundRobin"
