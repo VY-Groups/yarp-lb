@@ -73,7 +73,8 @@ internal static class AdcNativeDualEngineAcceptance
             return;
         }
         var activation=operation is "activation-rollback" or "activation-commit";
-        if(!activation&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
+        var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
+        if(!activation&&!upgrade&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
         long sequence=long.Parse(argument,System.Globalization.CultureInfo.InvariantCulture);
         const string node="native-ci";
         var revision=new string('A',64);
@@ -233,7 +234,27 @@ internal static class AdcNativeDualEngineAcceptance
                 if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
                 using var file=new FileStream(lockPath,options);file.Flush(true);
             }
-            var migration=separate&&!activation&&sequence is 1 or 3;
+            var migration=separate&&!activation&&!upgrade&&sequence is 1 or 3;
+            string RequireUpgradeEnv(string name)=>Environment.GetEnvironmentVariable(name)??throw new InvalidOperationException("Missing native upgrade fixture input.");
+            string? previousSource=null,targetSource=null,worker=null,verifierPath=null,trustPath=null,trustPin=null;
+            object? upgradePolicy=null;
+            if(upgrade)
+            {
+                if(!separate||!OperatingSystem.IsLinux())throw new InvalidOperationException("Licensed disposable Linux upgrade fixture required.");
+                previousSource=File.ReadAllText(Path.Combine(commercial,"source.commit")).Trim();
+                targetSource=RequireUpgradeEnv("GC_ADC_UPGRADE_TARGET_SOURCE");
+                worker=RequireUpgradeEnv("GC_ADC_UPGRADE_WORKER");
+                var release=Path.Combine(adcRoot,"controller","installer-authority");
+                verifierPath=Path.Combine(release,"verifier");trustPath=Path.Combine(release,"trust.json");
+                trustPin=File.ReadAllText(Path.Combine(commercial,"release.sha256")).Trim().ToUpperInvariant();
+                Must(previousSource!=targetSource&&
+                    Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(verifierPath)))==File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant()&&
+                    Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(trustPath)))==trustPin,
+                    "two distinct sources and independent verifier/trust pins");
+                upgradePolicy=new {previousSource,targetSource,workerPayload=worker,verifier=PinFile(verifierPath),trust=PinFile(trustPath),
+                    gatewayBoot=AdcNativeServiceControl.BootState(Engine.Gateway,gatewayPin,timeout).Enabled,
+                    l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled};
+            }
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
             Write(policyPath,new {schema=separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
@@ -241,7 +262,7 @@ internal static class AdcNativeDualEngineAcceptance
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
-                    purpose=activation?"initial-activation":migration?"customer-state-migration":null});
+                    purpose=activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy});
             string? healthJson=null;
             int Operator(string command)
             {
@@ -449,6 +470,51 @@ internal static class AdcNativeDualEngineAcceptance
                         "disposable test teardown restored manual startup");
                 }
                 Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
+                return;
+            }
+            if(upgrade)
+            {
+                var rollback=operation=="upgrade-rollback";
+                var pin=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
+                int InvokeUpgrade(string action,string? marker=null)
+                {
+                    var info=new ProcessStartInfo(verifierPath!){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+                    info.Environment.Clear();info.Environment["PATH"]="/usr/bin:/bin";info.Environment["HOME"]="/root";
+                    info.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"]=Path.Combine(Path.GetDirectoryName(verifierPath!)!,"bundle");
+                    foreach(var arg in new[]{"run-upgrade-worker",worker!,targetSource!,trustPath!,trustPin!,action,policyPath,pin})info.ArgumentList.Add(arg);
+                    using var child=Process.Start(info)??throw new InvalidOperationException("Native upgrade verifier unavailable.");
+                    var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
+                    if(!child.WaitForExit(1200000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Native upgrade deadline expired.");}
+                    var observed=output.GetAwaiter().GetResult();var diagnostics=error.GetAwaiter().GetResult();
+                    if(child.ExitCode!=0)Console.Error.WriteLine("Native upgrade refused: "+diagnostics);
+                    if(marker is not null)Must(observed.Trim()==marker+" "+targetSource,"exact independent upgrade marker");
+                    return child.ExitCode;
+                }
+                var upgradeReceipt=Path.Combine(journalDir,"adc-upgrade-"+tx+".json");
+                Must(InvokeUpgrade("prepare-upgrade","ADC_TWO_VERSION_UPGRADE_PREPARED")==0,"native two-source preparation");
+                Must(!File.Exists(upgradeReceipt)&&Read(config).Identity==before.Identity&&Identity(Engine.Gateway)==oldGateway&&Identity(Engine.L4)==oldL4,
+                    "preparation preserves live services and configuration");
+                Must(InvokeUpgrade("upgrade",rollback?null:"ADC_TWO_VERSION_UPGRADE_COMMITTED")== (rollback?78:0),
+                    "native upgrade returns exact terminal result");
+                var selected=rollback?before:after;
+                using var evidence=JsonDocument.Parse(File.ReadAllBytes(upgradeReceipt));
+                Must(evidence.RootElement.GetProperty("phase").GetInt32()==(int)(rollback?AdcUpgradeCoordinator.Phase.RolledBack:AdcUpgradeCoordinator.Phase.Committed)&&
+                    evidence.RootElement.GetProperty("evidence").GetProperty("source").GetString()==(rollback?previousSource:targetSource),
+                    "actual release-bound terminal upgrade receipt");
+                var history=new AdcDeploymentJournal(journalDir).Read();
+                Must(history?.Transaction==tx&&history.Sequence==sequence&&history.Evidence?.Snapshot==selected.Identity&&
+                    history.Phase==(rollback?Phase.RolledBack:Phase.Committed),"native upgrade reconciles deployment history");
+                using var fence=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(journalDir,"adc-fence-"+tx+".json")));
+                Must(fence.RootElement.GetProperty("released").GetBoolean()&&fence.RootElement.GetProperty("epoch").GetInt64()>0,
+                    "original Raft fence released only after verified native upgrade");
+                Must(Read(config).Identity==selected.Identity&&Identity(Engine.Gateway)!=oldGateway&&Identity(Engine.L4)!=oldL4,
+                    "actual native processes restarted and exact managed bytes selected");
+                var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
+                var bytes=File.ReadAllBytes(upgradeReceipt);
+                Must(InvokeUpgrade("recover-upgrade",rollback?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED")==0&&
+                    Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
+                    "native upgrade terminal recovery is read-only and idempotent");
+                Console.WriteLine("ADC_NATIVE_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
                 return;
             }
             if(migration)
