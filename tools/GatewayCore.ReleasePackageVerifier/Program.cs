@@ -5,7 +5,7 @@ using GatewayCore.Licensing;
 if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc" or "prepare-linux-exchange" or "prepare-windows-exchange") ||
       (args.Length == 6 && args[0] is "stage-adc" or "backup-installed-adc") ||
       (args.Length == 6 && args[0] is "select-adc" or "rollback-adc") ||
-      (args.Length == 7 && args[0] is "exchange-linux-adc" or "exchange-windows-adc")))
+      (args.Length == 7 && args[0] is "exchange-linux-adc" or "exchange-windows-adc" or "verify-exchange-pair")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       verify-installed-adc <fixed-Windows-install-directory> <source-commit> <trust-json> <trust-sha256>");
@@ -18,6 +18,7 @@ if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or 
     Console.Error.WriteLine("       exchange-linux-adc <fixed-install-root> <target-commit> <trust-json> <trust-sha256> <expected-current-commit> <slot-commit>");
     Console.Error.WriteLine("       prepare-windows-exchange <private-payload> <target-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       exchange-windows-adc <fixed-install-root> <target-commit> <trust-json> <trust-sha256> <expected-current-commit> <slot-commit>");
+    Console.Error.WriteLine("       verify-exchange-pair <fixed-install-root> <target-commit> <trust-json> <trust-sha256> <previous-commit> <slot-commit>");
     return 64;
 }
 
@@ -42,7 +43,7 @@ try
     // The fixed Windows install name can be temporarily absent after the
     // first durable rename. The exchange implementation validates the exact
     // fixed root and all remaining paths under its protected parent.
-    if (args[0] == "exchange-windows-adc" && OperatingSystem.IsWindows() && !Path.Exists(root))
+    if ((args[0] is "exchange-windows-adc" or "verify-exchange-pair") && OperatingSystem.IsWindows() && !Path.Exists(root))
         RejectLinkedPath(Path.GetDirectoryName(root) ?? throw new InvalidDataException("Missing exchange parent."));
     else RejectLinkedPath(root);
     RejectLinkedPath(trustPath);
@@ -85,6 +86,40 @@ try
         if (!OperatingSystem.IsLinux()) throw new InvalidDataException("Linux package publication required.");
         PackageStage.InstallLinux(root, directory => VerifyPayload(directory));
         Console.WriteLine("ADC_LINUX_RELEASE_INSTALLED " + commit);
+    }
+    else if (args[0] == "verify-exchange-pair")
+    {
+        var previous=args[5];
+        var slotCommit=args[6];
+        if(previous.Length!=40||previous.Any(c=>c is not (>= 'a' and <= 'f' or >= '0' and <= '9'))||
+            previous==commit||slotCommit!=commit)
+            throw new InvalidDataException("Exact target and previous exchange pair required.");
+        var windows=OperatingSystem.IsWindows();
+        var fixedRoot=windows?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"GatewayCore","ADC"):PackageStage.LinuxInstallRoot;
+        if(!windows&&!OperatingSystem.IsLinux()||!string.Equals(root,fixedRoot,windows?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
+            throw new InvalidDataException("Fixed exchange root required.");
+        var parent=Path.GetDirectoryName(root)!;
+        var paths=new List<string>{root,Path.Combine(parent,".adc-exchange-"+slotCommit)};
+        if(windows)paths.Add(Path.Combine(parent,".adc-exchange-holding-"+slotCommit));
+        var actual=new List<string>();
+        foreach(var path in paths)
+        {
+            if(new DirectoryInfo(path).LinkTarget is not null||File.Exists(path))throw new InvalidDataException("Linked or invalid exchange path.");
+            if(!Directory.Exists(path))continue;
+            RejectLinkedPath(path);
+            if(OperatingSystem.IsWindows())PackageStage.VerifyInstalledWindowsTree(path);
+            else if(OperatingSystem.IsLinux())PackageStage.VerifyInstalledLinuxTree(path);
+            actual.Add(path);
+        }
+        if(actual.Count!=2)throw new InvalidDataException("Exactly two complete exchange inventories required.");
+        bool Matches(string path,string source)
+        {
+            try{VerifyPayload(path,source);return true;}
+            catch(Exception e) when(e is InvalidDataException or IOException or CryptographicException or ArgumentException or InvalidOperationException){return false;}
+        }
+        if(Matches(actual[0],previous))VerifyPayload(actual[1],commit);
+        else {VerifyPayload(actual[0],commit);VerifyPayload(actual[1],previous);}
+        Console.WriteLine("ADC_EXCHANGE_PAIR_VERIFIED "+previous+" "+commit);
     }
     else if (args[0] == "prepare-windows-exchange")
     {
