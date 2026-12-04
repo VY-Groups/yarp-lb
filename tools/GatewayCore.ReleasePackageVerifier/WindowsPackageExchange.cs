@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using System.Security.Principal;
-using Microsoft.Win32;
 
 // Offline, recoverable Windows binary exchange. SCM services must remain
 // disabled and stopped. No customer state is copied, migrated or deleted.
@@ -47,13 +46,25 @@ internal static class WindowsPackageExchange
         {
             foreach(var name in new[]{"GatewayCoreYarp","GatewayCoreL4"})
             {
-                using var key=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\"+name);
-                if(key?.GetValue("Start") is not int start||start!=4)
-                    throw new InvalidDataException("Both native services must be disabled.");
-                var service=OpenService(manager,name,4);
+                // Query the live SCM configuration, not a registry value
+                // that may have changed without updating the running SCM.
+                var service=OpenService(manager,name,1|4);
                 if(service==IntPtr.Zero)throw new Win32Exception(Marshal.GetLastWin32Error());
                 try
                 {
+                    if(QueryServiceConfig(service,IntPtr.Zero,0,out var needed)||Marshal.GetLastWin32Error()!=122||
+                        needed<Marshal.SizeOf<ServiceConfig>()||needed>8192)
+                        throw new InvalidDataException("Native SCM configuration unavailable.");
+                    var buffer=Marshal.AllocHGlobal(needed);
+                    try
+                    {
+                        if(!QueryServiceConfig(service,buffer,needed,out _))
+                            throw new Win32Exception(Marshal.GetLastWin32Error());
+                        var config=Marshal.PtrToStructure<ServiceConfig>(buffer);
+                        if(config.StartType!=4)
+                            throw new InvalidDataException("Both native services must be disabled in SCM.");
+                    }
+                    finally{Marshal.FreeHGlobal(buffer);}
                     if(!QueryServiceStatusEx(service,0,out var status,Marshal.SizeOf<ServiceStatus>(),out _))
                         throw new Win32Exception(Marshal.GetLastWin32Error());
                     if(status.CurrentState!=1||status.ProcessId!=0)
@@ -135,6 +146,17 @@ internal static class WindowsPackageExchange
         if(Exists(to)||!MoveFileEx(from,to,8))
             throw new IOException("Durable non-overwriting directory move failed.",new Win32Exception(Marshal.GetLastWin32Error()));
     }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceConfig
+    {
+        public uint ServiceType,StartType,ErrorControl;
+        public IntPtr BinaryPathName,LoadOrderGroup;
+        public uint TagId;
+        public IntPtr Dependencies,ServiceStartName,DisplayName;
+    }
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceConfig(IntPtr service,IntPtr config,int size,out int needed);
     [StructLayout(LayoutKind.Sequential)]
     private struct ServiceStatus
     {
