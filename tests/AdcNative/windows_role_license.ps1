@@ -125,6 +125,22 @@ try{
     }
     Write-Output 'ADC_WINDOWS_SIGNED_FRESH_PUBLICATION_PASS'
     Write-Output 'ADC_WINDOWS_SIGNED_COMMISSIONING_PASS'
+    $backupParent=Join-Path $fixture 'rollback-releases'
+    [IO.Directory]::CreateDirectory($backupParent,$acl)|Out-Null
+    $candidate=Join-Path $backupParent ('candidate-'+$env:GITHUB_SHA)
+    & $verifier backup-installed-adc $install $env:GITHUB_SHA $trust ('0'*64) $backupParent
+    Must ($LASTEXITCODE -eq 78 -and @(Get-ChildItem -LiteralPath $backupParent -Force).Count -eq 0) 'Wrong trust published backup'
+    & $verifier backup-installed-adc $install $env:GITHUB_SHA $trust $trustPin $backupParent
+    Must ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $candidate)) 'Installed release backup refused'
+    & $verifier verify-adc $candidate $env:GITHUB_SHA $trust $trustPin
+    Must ($LASTEXITCODE -eq 0) 'Backup inventory verification failed'
+    $backupManifest=Join-Path $candidate 'l4\gatewaycore.integrity'
+    Must ((Get-FileHash -LiteralPath $backupManifest).Hash -eq $installedPin) 'Backup manifest differs'
+    & $verifier backup-installed-adc $install $env:GITHUB_SHA $trust $trustPin $backupParent
+    Must ($LASTEXITCODE -eq 78 -and (Get-FileHash -LiteralPath $backupManifest).Hash -eq $installedPin) 'Existing backup changed'
+    & $verifier verify-installed-adc $install $env:GITHUB_SHA $trust $trustPin
+    Must ($LASTEXITCODE -eq 0) 'Backup changed installed inventory'
+    Write-Output 'ADC_WINDOWS_SIGNED_INSTALLED_RELEASE_BACKUP_PASS'
     function RefusePackage($verifierDigest,$trustDigest,$expected){
         $refused=$false
         try{

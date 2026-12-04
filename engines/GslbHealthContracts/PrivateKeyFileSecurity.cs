@@ -114,15 +114,29 @@ public static class PrivateKeyFileSecurity
     // credentials or general private files: those retain the original checks.
     public static void VerifyRootOwnedLinuxPackageFile(string path, bool executable)
     {
+        using var verified = OpenRootOwnedLinuxPackageFile(path, executable);
+    }
+
+    // Package-only reader for copying verified installed release inventories.
+    // Transfer the inspected handle; do not reopen a pathname after validation.
+    public static FileStream OpenRootOwnedLinuxPackageFile(string path, bool executable)
+    {
         if (!OperatingSystem.IsLinux() || GetEffectiveUid() != 0)
             throw new UnauthorizedAccessException("Root Linux package verification required.");
-        using var handle = OpenLinuxNoFollow(path, "Installed ADC package");
-        var metadata = ValidateLinuxOpenedObject(handle, "Installed ADC package",
-            isDirectory: false, allowGroupOrOtherRead: true, requireSingleLink: true,
-            allowGroupOrOtherExecute: executable);
-        var mode = executable ? 0x1ed : 0x1a4; // exactly 0755 or 0644
-        if (metadata.OwnerUid != 0 || (metadata.Mode & 0xfff) != mode)
-            throw new InvalidDataException("Unexpected installed package ownership or mode.");
+        SafeFileHandle? handle = OpenLinuxNoFollow(path, "Installed ADC package");
+        try
+        {
+            var metadata = ValidateLinuxOpenedObject(handle, "Installed ADC package",
+                isDirectory: false, allowGroupOrOtherRead: true, requireSingleLink: true,
+                allowGroupOrOtherExecute: executable);
+            var mode = executable ? 0x1ed : 0x1a4; // exactly 0755 or 0644
+            if (metadata.OwnerUid != 0 || (metadata.Mode & 0xfff) != mode)
+                throw new InvalidDataException("Unexpected installed package ownership or mode.");
+            var stream = new FileStream(handle, FileAccess.Read);
+            handle = null;
+            return stream;
+        }
+        finally { handle?.Dispose(); }
     }
 
     /// <summary>Read bounded bytes from one validated, no-follow handle.</summary>

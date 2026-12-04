@@ -3,7 +3,7 @@ using System.Text.Json;
 using GatewayCore.Licensing;
 
 if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc") ||
-      (args.Length == 6 && args[0] == "stage-adc") ||
+      (args.Length == 6 && args[0] is "stage-adc" or "backup-installed-adc") ||
       (args.Length == 6 && args[0] is "select-adc" or "rollback-adc")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
@@ -11,6 +11,7 @@ if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or 
     Console.Error.WriteLine("       install-windows-adc <private-extracted-payload> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       install-linux-adc <private-extracted-payload> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       stage-adc <payload-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
+    Console.Error.WriteLine("       backup-installed-adc <fixed-install-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
     Console.Error.WriteLine("       select-adc|rollback-adc <private-store> <target-commit> <trust-json> <trust-sha256> <expected-current-or-none>");
     return 64;
 }
@@ -56,11 +57,12 @@ try
     }
     var verifier = new ReleaseIntegrityVerifier(keys);
     var executable = OperatingSystem.IsWindows() ? ".exe" : "";
-    if (args[0] == "stage-adc")
+    if (args[0] is "stage-adc" or "backup-installed-adc")
     {
         var parent = Path.GetFullPath(args[5]);
-        PackageStage.Publish(root, parent, commit, directory => VerifyPayload(directory));
-        Console.WriteLine("ADC_RELEASE_PACKAGES_STAGED " + commit);
+        var backup = args[0] == "backup-installed-adc";
+        PackageStage.Publish(root, parent, commit, directory => VerifyPayload(directory), installedSource: backup);
+        Console.WriteLine((backup ? "ADC_INSTALLED_RELEASE_BACKED_UP " : "ADC_RELEASE_PACKAGES_STAGED ") + commit);
     }
     else if (args[0] == "install-windows-adc")
     {

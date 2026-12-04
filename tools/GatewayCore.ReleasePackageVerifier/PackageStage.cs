@@ -13,14 +13,38 @@ internal static class PackageStage
     private const UnixFileMode PrivateDirectory = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
     private const UnixFileMode PrivateFile = UnixFileMode.UserRead | UnixFileMode.UserWrite;
 
-    internal static void Publish(string source, string parent, string commit, Action<string> verify)
+    internal static void Publish(string source, string parent, string commit, Action<string> verify,
+        bool installedSource = false)
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows())
             throw new PlatformNotSupportedException();
         source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
         parent = Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent));
-        RequirePrivateDirectory(source, false);
+        if (installedSource) VerifyInstalledSource();
+        else RequirePrivateDirectory(source, false);
         RequirePrivateDirectory(parent, true);
+
+        void VerifyInstalledSource()
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                var fixedRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GatewayCore", "ADC");
+                if (!string.Equals(source, fixedRoot, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Unexpected installed backup source.");
+                using var identity = WindowsIdentity.GetCurrent();
+                if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                    throw new UnauthorizedAccessException("Elevated package backup required.");
+                VerifyInstalledWindowsTree(source);
+            }
+            else if (OperatingSystem.IsLinux())
+            {
+                if (GetEffectiveUid() != 0 || source != LinuxInstallRoot)
+                    throw new UnauthorizedAccessException("Fixed root-owned installed backup source required.");
+                VerifyInstalledLinuxTree(source);
+            }
+            else throw new PlatformNotSupportedException();
+            verify(source);
+        }
         var relative = Path.GetRelativePath(source, parent);
         if (!Path.IsPathFullyQualified(relative) && relative != ".." &&
             !relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal))
@@ -37,13 +61,17 @@ internal static class PackageStage
             RequirePrivateDirectory(temporary, false);
             var entries = 0;
             long bytes = 0;
-            CopyTree(source, temporary, 0, ref entries, ref bytes);
+            CopyTree(source, temporary, 0, ref entries, ref bytes, installedSource);
+            if (installedSource) VerifyInstalledSource();
             // Recheck both inventories with the same independently pinned
             // trust, including every copied byte, before publishing a name.
             verify(source);
             verify(temporary);
             RequirePrivateDirectory(parent, true);
+            VerifyProtectedTree(temporary);
+            PackageSelection.FlushDirectory(temporary);
             Directory.Move(temporary, destination); // no overwrite
+            PackageSelection.FlushDirectory(parent);
             created = false;
             RequirePrivateDirectory(destination, false);
             verify(destination);
@@ -239,13 +267,13 @@ internal static class PackageStage
     private static extern uint GetEffectiveUid();
 
     private static void CopyTree(string source, string destination, int depth,
-        ref int entries, ref long bytes)
+        ref int entries, ref long bytes, bool installedSource = false)
     {
         if (depth > 32) throw new InvalidDataException("Package directory nesting exceeds bound.");
         if (OperatingSystem.IsLinux())
             PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory(source, "ADC source package");
         else if (OperatingSystem.IsWindows())
-            CheckWindowsAcl(new DirectoryInfo(source), false);
+            CheckWindowsAcl(new DirectoryInfo(source), false, installedSource);
         foreach (var item in Directory.EnumerateFileSystemEntries(source))
         {
             if (++entries > MaxEntries) throw new InvalidDataException("Package entry bound exceeded.");
@@ -260,14 +288,18 @@ internal static class PackageStage
             if ((attributes & FileAttributes.Directory) != 0)
             {
                 CreateDirectory(target);
-                CopyTree(item, target, depth + 1, ref entries, ref bytes);
+                CopyTree(item, target, depth + 1, ref entries, ref bytes, installedSource);
                 continue;
             }
-            if (OperatingSystem.IsWindows()) CheckWindowsAcl(new FileInfo(item), false);
-            // Same-handle checks reject special files, symlinks and hardlinks;
-            // input extraction must not grant other principals write/execute.
-            using var input = PrivateKeyFileSecurity.OpenPrivateFileRead(item,
-                "ADC extracted package file", allowGroupOrOtherRead: true, requireSingleLink: true);
+            if (OperatingSystem.IsWindows()) CheckWindowsAcl(new FileInfo(item), false, installedSource);
+            // Installed package executables have an exact public execute
+            // mode. Extracted packages keep the original private-file checks.
+            using var input = installedSource && OperatingSystem.IsLinux()
+                ? PrivateKeyFileSecurity.OpenRootOwnedLinuxPackageFile(item, depth == 1 &&
+                    ((Path.GetFileName(source) == "gateway" && name == "GatewayCoreYarp") ||
+                     (Path.GetFileName(source) == "l4" && name == "L4Proxy")))
+                : PrivateKeyFileSecurity.OpenPrivateFileRead(item,
+                    "ADC extracted package file", allowGroupOrOtherRead: true, requireSingleLink: true);
             var length = input.Length;
             if (length < 0 || length > 2L * 1024 * 1024 * 1024 || length > MaxBytes - bytes)
                 throw new InvalidDataException("Package byte bound exceeded.");

@@ -125,6 +125,27 @@ with tempfile.TemporaryDirectory(prefix="adc-linux-install-",dir="/root") as wor
     assert root.is_dir() and app_root.is_dir()
     print("ADC_LINUX_SIGNED_FRESH_PUBLICATION_PASS",flush=True)
     print("ADC_LINUX_SIGNED_INSTALLER_COMMISSIONING_PASS",flush=True)
+    backup_parent=private/"rollback-releases"
+    backup_parent.mkdir(mode=0o700)
+    candidate=backup_parent/("candidate-"+source)
+    def backup(digest,status):
+        result=subprocess.run([str(verifier),"backup-installed-adc",str(app_root),source,str(trust),digest,str(backup_parent)],
+            env={"PATH":"/usr/bin:/bin","HOME":str(private),"TMPDIR":str(private),
+                 "DOTNET_BUNDLE_EXTRACT_BASE_DIR":str(extraction)},capture_output=True,text=True,timeout=150)
+        if result.returncode!=status or (status==0 and result.stdout.strip()!="ADC_INSTALLED_RELEASE_BACKED_UP "+source):
+            raise RuntimeError("Unexpected installed backup result")
+    backup("0"*64,78)
+    assert not list(backup_parent.iterdir())
+    backup(trust_pin,0)
+    publish(trust_pin,0,"verify-adc",candidate)
+    for file in candidate.rglob("*"):
+        assert file.stat().st_mode&0o077==0
+        if file.is_file():assert file.read_bytes()==(app_root/file.relative_to(candidate)).read_bytes()
+    before=(candidate/"l4/gatewaycore.integrity").read_bytes()
+    backup(trust_pin,78)
+    assert (candidate/"l4/gatewaycore.integrity").read_bytes()==before
+    publish(trust_pin,0,"verify-installed-adc",app_root)
+    print("ADC_LINUX_SIGNED_INSTALLED_RELEASE_BACKUP_PASS",flush=True)
 command("prepare",marker="ADC_CONTROLLER_AUTHORITY_STAGING_READY")
 command("license-init",marker="ADC_CONTROLLER_LICENSE_IDENTITY_READY")
 command("license-init",ok=False)
