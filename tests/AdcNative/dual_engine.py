@@ -64,13 +64,27 @@ def wait(predicate,label,seconds=40):
         except (OSError,TimeoutError): pass
         time.sleep(.25)
     raise RuntimeError(label+" timed out")
-def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
+def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1",port=0):
     s=socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET,kind)
-    if windows: s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
-    s.bind((ip,0))
-    return s
-def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
-    with bound(kind,ip) as s:return s.getsockname()[1]
+    try:
+        if windows:s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        s.bind((ip,port))
+        return s
+    except BaseException:
+        s.close()
+        raise
+def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
+    # Avoid the normal ephemeral ranges used by client connections, and
+    # verify both native transports for the mandatory HTTP/3 listener.
+    for _ in range(128):
+        port=20000+secrets.randbelow(10000)
+        try:
+            with bound(kind,ip,port):
+                if dual:
+                    with bound(socket.SOCK_DGRAM,ip,port):pass
+                return port
+        except OSError:continue
+    raise RuntimeError("Unable to reserve requested native listener transports")
 def write(path,value):
     path.write_bytes(json.dumps(value,separators=(",",":")).encode())
     if not windows:path.chmod(0o600)
@@ -133,11 +147,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             for f in sec.iterdir():f.chmod(0o600)
         thumb=hashlib.sha256(ssl.PEM_cert_to_DER_cert((sec/"client.crt").read_text())).hexdigest().upper()
         ports=[]
-        def unique(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
-            while True:
-                port=reserve(kind,ip)
+        def unique(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
+            for _ in range(128):
+                port=reserve(kind,ip,dual)
                 if port not in ports:ports.append(port);return port
-        http_port,https_port,admin,metrics=unique(),unique(),unique(ip="::1"),unique(ip="::1")
+            raise RuntimeError("Unable to reserve a distinct listener")
+        http_port,https_port,admin,metrics=unique(),unique(dual=True),unique(ip="::1"),unique(ip="::1")
         tcp,udp,vip=unique(),unique(socket.SOCK_DGRAM),unique()
         print(f"Native listener ports: HTTP={http_port} HTTPS3={https_port} ADMIN={admin} METRICS={metrics} TCP={tcp} UDP={udp} VIP={vip}",flush=True)
         def files(directory,t,v,marker):
@@ -384,7 +399,15 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                                           urllib.request.HTTPCookieProcessor(jar))
         def http_ready():
             with opener.open(base+"/gateway/health/ready",timeout=2) as r:return r.status==200
-        wait(http_ready,"actual gateway health")
+        try:
+            wait(http_ready,"actual gateway health")
+        except RuntimeError:
+            # Keep diagnostics restricted to native state, not credentials
+            # or the raw unit environment.
+            for name in names:
+                args=["sc.exe","queryex",name] if windows else ["systemctl","show",name,"--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,NRestarts"]
+                print(name+" startup state: "+run(args,False).stdout,flush=True)
+            raise
         admin_base=f"https://[::1]:{admin}"
         def admin_call(method,path,data=None,csrf=None):
             headers={"Accept":"application/json"}
