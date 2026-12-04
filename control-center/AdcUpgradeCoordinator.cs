@@ -150,6 +150,18 @@ internal sealed class AdcUpgradeCoordinator
             throw new InvalidOperationException("Upgrade failed; previous release and configuration restored.",failure);
         }
     }
+    // Recovery after a crash between the durable Raft acquisition and local
+    // upgrade receipt. Only an unchanged healthy previous release is accepted.
+    // Caller must recover the original persisted fence, never acquire a new one.
+    internal Receipt RecoverUndispatched()
+    {
+        runtime.RequireAuthority();
+        if(Read() is not null)throw new InvalidOperationException("Upgrade intent already exists.");
+        runtime.VerifyPrepared(intent.PreviousSource,intent.TargetSource,intent.Before,intent.After);
+        _=Observe(false);
+        Save(Phase.Prepared,create:true);
+        return Save(Phase.RolledBack,Observe(false));
+    }
     internal Receipt Recover()
     {
         runtime.RequireAuthority();
