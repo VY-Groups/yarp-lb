@@ -81,6 +81,10 @@ internal static class Setup
             if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))throw new UnauthorizedAccessException();
             string[] operation=args switch
             {
+                ["upgrade-stage",var worker]=>[Local(worker,true)],
+                ["upgrade",var action,var worker,var policy,var pin] when
+                    (action is "prepare-upgrade" or "upgrade" or "recover-upgrade")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
+                    [action,Local(worker,true),Local(policy,false),pin],
                 ["commission"]=>[],
                 ["commission",var payload]=>["-Payload",Local(payload,true)],
                 ["bind-scope",var scope] when Hex(scope,64)&&scope==scope.ToUpperInvariant()=>["-BindScope","-ExpectedScope",scope],
@@ -138,7 +142,8 @@ internal static class Setup
             var commit=File.ReadAllText(PathFor("source.commit")).Trim();
             if(!Hex(commit,40)||commit!=commit.ToLowerInvariant())throw new InvalidDataException("Invalid signed source.");
             var powershell=Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
-            var info=new ProcessStartInfo(powershell){UseShellExecute=false,WorkingDirectory=directory,
+            var upgrading=args[0] is "upgrade-stage" or "upgrade";
+            var info=new ProcessStartInfo(upgrading?PathFor("verifier.exe"):powershell){UseShellExecute=false,WorkingDirectory=directory,
                 RedirectStandardOutput=true,RedirectStandardError=true};
             info.Environment.Clear();
             foreach(var key in new[]{"SystemRoot","WINDIR","SystemDrive","USERPROFILE","LOCALAPPDATA","APPDATA","USERDOMAIN","USERNAME","ProgramFiles","ProgramData","ALLUSERSPROFILE","COMPUTERNAME"})
@@ -147,7 +152,17 @@ internal static class Setup
             info.Environment["PSModulePath"]=string.Join(Path.PathSeparator,Path.Combine(Path.GetDirectoryName(powershell)!,"Modules"),
                 Path.Combine(programFiles,"WindowsPowerShell","Modules"));
             info.Environment["TEMP"]=directory;info.Environment["TMP"]=directory;
-            foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",PathFor("installer.ps1"),
+            if(upgrading)
+            {
+                // The signed Setup embeds the independent verifier and trust
+                // inventory. Detached worker and pinned policy must survive
+                // Setup cleanup and a reboot; never extract them into scratch.
+                string[] native=args[0]=="upgrade-stage"?
+                    ["prepare-windows-exchange",operation[0],commit,PathFor("trust.json"),trust]:
+                    ["run-upgrade-worker",operation[1],commit,PathFor("trust.json"),trust,operation[0],operation[2],operation[3]];
+                foreach(var arg in native)info.ArgumentList.Add(arg);
+            }
+            else foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",PathFor("installer.ps1"),
                 "-SourceCommit",commit,"-ReleaseVerifier",PathFor("verifier.exe"),"-VerifierSha256",verifier,
                 "-ReleaseTrust",PathFor("trust.json"),"-ReleaseTrustSha256",trust}.Concat(operation))
                 info.ArgumentList.Add(arg);
@@ -157,10 +172,12 @@ internal static class Setup
                 foreach(var arg in new[]{"-RoleLicenseScript",PathFor("role.ps1"),"-RoleLicenseSha256",role})info.ArgumentList.Add(arg);
             using var child=Process.Start(info)??throw new InvalidOperationException("Setup worker unavailable.");
             var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
-            if(!child.WaitForExit(900000))
+            if(!child.WaitForExit(upgrading?1860000:900000))
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
             var result=stdout.GetAwaiter().GetResult();_=stderr.GetAwaiter().GetResult();
             var expected=args[0] switch{
+                "upgrade-stage"=>"ADC_WINDOWS_EXCHANGE_PREPARED "+commit,
+                "upgrade"=>(args[1]=="prepare-upgrade"?"ADC_TWO_VERSION_UPGRADE_PREPARED ":"ADC_TWO_VERSION_UPGRADE_COMMITTED ")+commit,
                 "commission"=>"ADC_WINDOWS_SIGNED_COMMISSIONING_READY "+commit,
                 "bind-scope"=>"ADC_WINDOWS_LICENSE_SCOPE_BOUND "+args[1],
                 "authority"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[1],
@@ -170,6 +187,11 @@ internal static class Setup
                 "verify-reboot"=>"ADC_WINDOWS_SIGNED_REBOOT_VERIFIED "+commit,
                 "verify-runtime"=>"ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED "+commit+" "+args[1],
                 _=>"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED "+commit};
+            if(args is ["upgrade","recover-upgrade",_,_,_])
+            {
+                var rollback="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK "+commit;
+                if(result.Split('\n').Any(line=>line.Trim()==rollback))expected=rollback;
+            }
             if(args is ["migration","recover-migration",_,_])
             {
                 var rollback="ADC_WINDOWS_SIGNED_MIGRATION "+commit+" ADC_CUSTOMER_MIGRATION_ROLLEDBACK";
