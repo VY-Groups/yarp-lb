@@ -233,6 +233,7 @@ internal static class AdcNativeDualEngineAcceptance
                 if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
                 using var file=new FileStream(lockPath,options);file.Flush(true);
             }
+            var migration=separate&&!activation&&sequence is 1 or 3;
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
             Write(policyPath,new {schema=separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
@@ -240,7 +241,7 @@ internal static class AdcNativeDualEngineAcceptance
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
-                    purpose=activation?"initial-activation":null});
+                    purpose=activation?"initial-activation":migration?"customer-state-migration":null});
             string? healthJson=null;
             int Operator(string command)
             {
@@ -387,7 +388,30 @@ internal static class AdcNativeDualEngineAcceptance
                 Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
                 return;
             }
-            var exit=Operator("deploy");
+            if(migration)
+            {
+                var archiveDirectory=Path.Combine(journalDir,"adc-migration-"+tx);
+                Must(Operator("migrate-state")==78&&!Directory.Exists(archiveDirectory)&&
+                    Identity(Engine.Gateway)==oldGateway&&Identity(Engine.L4)==oldL4&&Read(config).Identity==before.Identity,
+                    "unprepared migration refuses without service or active configuration mutation");
+                Must(Operator("prepare-migration")==0,"licensed preparation publishes exact rollback archive");
+                var prepared=Path.Combine(archiveDirectory,"prepared.json");
+                var archive=Path.Combine(archiveDirectory,tx+"-"+sequence.ToString(System.Globalization.CultureInfo.InvariantCulture)+".json");
+                var preparedBytes=File.ReadAllBytes(prepared);
+                var archiveBytes=File.ReadAllBytes(archive);
+                Must(Operator("prepare-migration")==0&&File.ReadAllBytes(prepared).SequenceEqual(preparedBytes)&&
+                    File.ReadAllBytes(archive).SequenceEqual(archiveBytes),
+                    "migration preparation replay preserves original durable archive");
+                File.WriteAllBytes(archive,new byte[]{0});
+                try
+                {
+                    Must(Operator("migrate-state")==78&&Identity(Engine.Gateway)==oldGateway&&
+                        Identity(Engine.L4)==oldL4&&Read(config).Identity==before.Identity,
+                        "tampered migration archive refuses before dispatch");
+                }
+                finally{File.WriteAllBytes(archive,archiveBytes);}
+            }
+            var exit=Operator(migration?"migrate-state":"deploy");
             var terminal=new AdcDeploymentJournal(journalDir).Read();
             Console.WriteLine("ADC_OPERATOR_RESULT "+exit+" JOURNAL_PHASE "+(terminal?.Phase.ToString()??"absent"));
             Must(exit==(operation=="rollback"?78:0),"licensed shipping operator reported correct deployment result");
@@ -404,7 +428,7 @@ internal static class AdcNativeDualEngineAcceptance
             Must(Read(config).Identity==target.Identity&&Identity(Engine.Gateway)!=oldGateway&&Identity(Engine.L4)!=oldL4,
                 "licensed services restarted and all four active files verified");
             var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
-            Must(Operator("recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
+            Must(Operator(migration?"recover-migration":"recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
                 "shipping terminal recovery is idempotent without service mutation");
             if(separate)
             {
@@ -485,6 +509,7 @@ internal static class AdcNativeDualEngineAcceptance
                     "shared UDP probe evidence observed without service or configuration mutation");
                 Console.WriteLine("ADC_LICENSED_CONTROLLER_HEALTH_PASS");
             }
+            if(migration)Console.WriteLine("ADC_LICENSED_CUSTOMER_MIGRATION_"+operation.ToUpperInvariant()+"_PASS");
             Console.WriteLine("ADC_NATIVE_DUAL_"+operation.ToUpperInvariant()+"_PASS");
             return;
         }
