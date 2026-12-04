@@ -282,6 +282,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             for field in ("caFile","certFile","keyFile"):
                 dest=sec/("quorum-"+field+".pem")
                 shutil.copyfile(q[field],dest);dest.chmod(0o600);q[field]=str(dest)
+            # Keep controller quorum metadata separate from private key material.
             quorum=state/"quorum-client-config.json"
             write(quorum,q)
             if quorum.stat().st_mode & 0o077:
@@ -508,7 +509,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 if not windows:
                     if evidence.stat().st_mode&0o777!=0o600:
                         raise RuntimeError("L4 diagnostic evidence is not private")
-                    run(["runuser","-u","gateway-gateway","--","test","-r",evidence],False)
+                    if run(["runuser","-u","gateway-gateway","--","test","-r",evidence],False).returncode!=1:
+                        raise RuntimeError("Gateway principal can read L4 private evidence or access check failed")
                 return True
             wait(probe_evidence,"actual L4 probe evidence")
             print("ADC_LICENSED_L4_PROBE_EVIDENCE_PASS",flush=True)
