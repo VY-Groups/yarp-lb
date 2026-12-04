@@ -42,6 +42,11 @@ internal sealed class AdcCustomerMigrationPreparation
             throw new InvalidDataException("Prepared migration does not match the approved transaction.");
         _=new AdcDeploymentBackupStore(directory).Load(expected.Transaction,expected.Sequence,expected.Before);
     }
+    internal AdcDeploymentBundle LoadBefore()
+    {
+        RequirePrepared();
+        return new AdcDeploymentBackupStore(directory).Load(expected.Transaction,expected.Sequence,expected.Before);
+    }
     // Caller holds the host lock and verifies the signed grant and live
     // baseline before publishing; no service or active file mutation here.
     internal void Prepare(AdcDeploymentBundle before,Action requireUnchanged)
