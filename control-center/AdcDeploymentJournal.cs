@@ -199,7 +199,7 @@ internal sealed class AdcDeploymentJournal
     {
         var i=receipt.Intent;
         var committed=receipt.Phase==AdcUpgradeCoordinator.Phase.Committed;
-        if(receipt.Schema!=1||receipt.Phase is not (AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack)||
+        if(receipt.Schema is not (1 or 2)||(receipt.Schema==2&&!FleetRolloutJournal.IsDigest(receipt.DispatchBootIdentity))||receipt.Phase is not (AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack)||
             receipt.Evidence is not {GatewayReady:true,L4Ready:true} observed||
             observed.Source!=(committed?i.TargetSource:i.PreviousSource)||
             observed.Configuration!=(committed?i.After:i.Before)||
