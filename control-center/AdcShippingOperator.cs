@@ -277,9 +277,26 @@ internal static class AdcShippingOperator
                 Console.WriteLine("ADC_TWO_VERSION_UPGRADE_PREPARED");return 0;
             }
             preparation.RequirePrepared();
+            if(args[1]=="verify-upgrade-reboot")
+            {
+                if(!alreadyReconciled||existing is null||!release.GatewayBoot||!release.L4Boot)
+                    throw new InvalidOperationException("Reconciled terminal upgrade with both automatic startup policies required.");
+                fence.RequireReleasedUpgrade(existing);
+                var boot=coordinator.VerifyAfterReboot();
+                fence.RequireReleasedUpgrade(existing);
+                if(history.Read()!=prior)throw new InvalidOperationException("Deployment history changed during reboot proof.");
+                Console.WriteLine("ADC_UPGRADE_POST_REBOOT_VERIFIED previous="+boot.Previous+" current="+boot.Current);
+                return 0;
+            }
+            if(args[1]=="recover-upgrade-after-reboot")
+            {
+                // Must have a durable dispatch intent from an earlier OS
+                // boot, not merely a service restart or a fabricated PID.
+                _=coordinator.RequireChangedBoot();
+            }
             if(existing is {Phase:AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack})
             {
-                if(args[1]!="recover-upgrade")throw new InvalidOperationException("Upgrade already terminal.");
+                if(args[1] is not ("recover-upgrade" or "recover-upgrade-after-reboot"))throw new InvalidOperationException("Upgrade already terminal.");
                 requireLicense();
                 if(!alreadyReconciled)
                 {
@@ -296,7 +313,7 @@ internal static class AdcShippingOperator
                 runtime.VerifyWorkerAndPair();
                 Host(Candidate()).ValidateShippingConfigurations(Candidate());
             }
-            fence.Acquire(recoveryOnly:args[1]=="recover-upgrade");acquired=true;
+            fence.Acquire(recoveryOnly:args[1] is "recover-upgrade" or "recover-upgrade-after-reboot");acquired=true;
             try
             {
                 Require();
@@ -310,7 +327,7 @@ internal static class AdcShippingOperator
                 Require();history.ReconcileUpgrade(terminal,Require);
                 Require();fence.CompleteUpgrade(terminal);acquired=false;
                 Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+terminal.Phase.ToString().ToUpperInvariant());
-                return terminal.Phase==AdcUpgradeCoordinator.Phase.Committed||args[1]=="recover-upgrade"?0:78;
+                return terminal.Phase==AdcUpgradeCoordinator.Phase.Committed||args[1] is "recover-upgrade" or "recover-upgrade-after-reboot"?0:78;
             }
             catch
             {
@@ -332,10 +349,10 @@ internal static class AdcShippingOperator
 
     internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false,Action? requireLicense=null)
     {
-        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration" or "prepare-upgrade" or "upgrade" or "recover-upgrade"))
+        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration" or "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
-        var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade";
+        var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot";
         if(upgrade?(!requireProvisioned||requireLicense is null||cfg.Upgrade is null||cfg.Purpose!="two-version-upgrade"):cfg.Upgrade is not null)
             throw new InvalidDataException("Dedicated licensed two-version upgrade policy required.");
         var health=args[1]=="health";
