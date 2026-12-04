@@ -205,6 +205,37 @@ try{
         Must ((Get-Service $name).Status -eq 'Stopped') 'Replay service still running'
         Remove-Item $job
     }
+    # Valid role allocations do not authorize the independent controller.
+    $policy=Join-Path $root 'controller\uncommissioned-policy.json'
+    [IO.File]::WriteAllText($policy,'{}',[Text.UTF8Encoding]::new($false))
+    $policyPin=(Get-FileHash -LiteralPath $policy -Algorithm SHA256).Hash
+    function RefuseFinalization($vPin,$tPin,$pPin,$message){
+        $params=@{Finalize=$true;SourceCommit=$env:GITHUB_SHA;ReleaseVerifier=$verifier;VerifierSha256=$vPin;
+            ReleaseTrust=$trust;ReleaseTrustSha256=$tPin;Policy=$policy;PolicySha256=$pPin}
+        $refused=$false
+        try{& .\ops\adc\Install-CommercialWindows.ps1 @params}catch{
+            if($_.Exception.Message -ne $message){throw}
+            $refused=$true
+        }
+        Must $refused 'Unapproved finalization accepted'
+        foreach($name in $names){
+            $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+            Must ($service.State -eq 'Stopped' -and $service.StartMode -eq 'Disabled' -and $service.ProcessId -eq 0) 'Refused finalization changed service'
+        }
+        Must (-not (Test-Path (Join-Path $root 'controller\commercial-license'))) 'Refused finalization created controller identity'
+        Must (@(Get-ChildItem -LiteralPath (Join-Path $root 'controller\journal') -Force).Count -eq 0) 'Refused finalization created activation receipt'
+        Must ((Get-FileHash -LiteralPath $installedManifest).Hash -eq $installedPin) 'Refused finalization modified installed manifest'
+    }
+    RefuseFinalization ('0'*64) $trustPin $policyPin 'Independent release authority digest mismatch'
+    RefuseFinalization $verifierPin ('0'*64) $policyPin 'Independent release authority digest mismatch'
+    RefuseFinalization $verifierPin $trustPin ('0'*64) 'Independent activation policy digest mismatch'
+    RefuseFinalization $verifierPin $trustPin $policyPin 'Licensed finalization refused or incomplete'
+    foreach($role in @('gateway','l4')){
+        RoleJob $role 'verify' $null $scope $true
+        $base=Join-Path $root $(if($role -eq 'gateway'){'gateway\state\ControlPlane'}else{'l4\state'})
+        Must ((Get-FileHash -LiteralPath (Join-Path $base 'commercial-license\installation.key')).Hash -eq $keyHashes[$role]) 'Finalization refusal changed DPAPI identity'
+    }
+    Write-Output 'ADC_WINDOWS_SIGNED_FINALIZATION_REFUSALS_PASS'
     Write-Output 'ADC_SIGNED_WINDOWS_SCM_DPAPI_ACCEPTANCE_PASS'
 }finally{
     foreach($name in $names){

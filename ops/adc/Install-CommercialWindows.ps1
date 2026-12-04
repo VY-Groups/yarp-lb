@@ -1,17 +1,20 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
-# Fresh commissioning only. Run from an independently authenticated installer.
+# Fresh commissioning or licensed finalization. Run from an independently authenticated installer.
 # All pins must originate from that installer or the authorized release operator.
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName='Commission')]
 param(
-    [Parameter(Mandatory)][string]$Payload,
+    [Parameter(Mandatory,ParameterSetName='Commission')][string]$Payload,
     [Parameter(Mandatory)][ValidatePattern('^[a-f0-9]{40}$')][string]$SourceCommit,
     [Parameter(Mandatory)][string]$ReleaseVerifier,
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$VerifierSha256,
     [Parameter(Mandatory)][string]$ReleaseTrust,
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ReleaseTrustSha256,
-    [Parameter(Mandatory)][string]$ProvisionScript,
-    [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ProvisionSha256
+    [Parameter(Mandatory,ParameterSetName='Commission')][string]$ProvisionScript,
+    [Parameter(Mandatory,ParameterSetName='Commission')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ProvisionSha256,
+    [Parameter(Mandatory,ParameterSetName='Finalize')][switch]$Finalize,
+    [Parameter(Mandatory,ParameterSetName='Finalize')][string]$Policy,
+    [Parameter(Mandatory,ParameterSetName='Finalize')][ValidatePattern('^[A-F0-9]{64}$')][string]$PolicySha256
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -91,13 +94,64 @@ function Invoke-Verified([string]$Action,[string]$Path,[string]$Marker){
         if($process.ExitCode -ne 0 -or $observed -cne ($Marker+' '+$SourceCommit)){throw 'Independent package verification failed'}
     }finally{$process.Dispose()}
 }
-$Payload=Resolve-Local $Payload $true
+$finalizing=$PSCmdlet.ParameterSetName -eq 'Finalize'
 $ReleaseVerifier=Resolve-Local $ReleaseVerifier $false
 $ReleaseTrust=Resolve-Local $ReleaseTrust $false
-$ProvisionScript=Resolve-Local $ProvisionScript $false
-foreach($path in @($ReleaseVerifier,$ReleaseTrust,$ProvisionScript)){
-    if($path.StartsWith($Payload+'\',[StringComparison]::OrdinalIgnoreCase) -or
+$inputs=@($ReleaseVerifier,$ReleaseTrust)
+if($finalizing){
+    if(-not $Finalize){throw 'Explicit finalization required'}
+    $Policy=Resolve-Local $Policy $false
+    $inputs+=@($Policy)
+}else{
+    $Payload=Resolve-Local $Payload $true
+    $ProvisionScript=Resolve-Local $ProvisionScript $false
+    $inputs+=@($ProvisionScript)
+}
+foreach($path in $inputs){
+    if(((-not $finalizing) -and $path.StartsWith($Payload+'\',[StringComparison]::OrdinalIgnoreCase)) -or
        $path.StartsWith($installed+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Release authority must be outside engine payloads'}
+}
+function Invoke-LicensedFinalization {
+    $controller=Join-Path $state 'controller'
+    Assert-NoLinks $controller
+    $controllerAcl=Get-Acl -LiteralPath $controller
+    if(-not $controllerAcl.AreAccessRulesProtected -or $controllerAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Unprotected controller authority'}
+    foreach($rule in $controllerAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+        if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted){throw 'Unexpected controller principal'}
+    }
+    if((Get-FileHash -LiteralPath $Policy -Algorithm SHA256).Hash -cne $PolicySha256){throw 'Independent activation policy digest mismatch'}
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.FileName=Join-Path $installed 'gateway\GatewayCoreYarp.exe'
+    $info.Arguments='--adc-controller complete-initial-install "{0}" {1}' -f $Policy,$PolicySha256
+    $info.WorkingDirectory=Join-Path $installed 'gateway'
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardOutput=$true
+    $info.RedirectStandardError=$true
+    # Retain the permanent controller user's profile for user-scoped DPAPI.
+    # Do not inherit runtime, configuration or dynamic loader overrides.
+    $info.EnvironmentVariables.Clear()
+    foreach($name in @('SystemRoot','WINDIR','SystemDrive','USERPROFILE','LOCALAPPDATA','APPDATA','USERDOMAIN','USERNAME','ProgramFiles','ProgramData','ALLUSERSPROFILE')){
+        $value=[Environment]::GetEnvironmentVariable($name)
+        if($value){$info.EnvironmentVariables[$name]=$value}
+    }
+    $info.EnvironmentVariables['PATH']=(Join-Path $env:SystemRoot 'System32')
+    $info.EnvironmentVariables['TEMP']=$scratch
+    $info.EnvironmentVariables['TMP']=$scratch
+    $info.EnvironmentVariables['YARP_CONTROL_PLANE_DIR']=$controller
+    $process=[Diagnostics.Process]::Start($info)
+    try{
+        $stdout=$process.StandardOutput.ReadToEndAsync()
+        $stderr=$process.StandardError.ReadToEndAsync()
+        if(-not $process.WaitForExit(240000)){
+            $process.Kill();$process.WaitForExit()
+            throw 'Licensed finalization interrupted: reviewed controller recovery required'
+        }
+        $process.WaitForExit()
+        $null=$stdout.GetAwaiter().GetResult()
+        $null=$stderr.GetAwaiter().GetResult()
+        if($process.ExitCode -ne 0){throw 'Licensed finalization refused or incomplete'}
+    }finally{$process.Dispose()}
 }
 Assert-NoLinks $programFiles
 # Serialize cooperating fresh installers. An abandoned mutex is not an
@@ -108,7 +162,7 @@ $scratch=$null
 try{
     try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true;throw 'Interrupted installation: reviewed recovery required'}
     if(-not $locked){throw 'Installation lock held'}
-    Assert-Fresh
+    if(-not $finalizing){Assert-Fresh}
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -128,19 +182,24 @@ try{
     }
     $pinnedVerifier=Join-Path $scratch 'GatewayCore.ReleasePackageVerifier.exe'
     $pinnedTrust=Join-Path $scratch 'release-trust.json'
-    $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
     Copy-Pinned $ReleaseVerifier $pinnedVerifier $VerifierSha256 536870912
     Copy-Pinned $ReleaseTrust $pinnedTrust $ReleaseTrustSha256 16384
-    Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576
-    # No engine or provisioning code runs before independent verification.
-    Invoke-Verified 'install-windows-adc' $Payload 'ADC_WINDOWS_RELEASE_INSTALLED'
-    Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
-    & $pinnedProvision
-    Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
-    foreach($name in $names){
-        $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
-        if(-not $service -or $service.StartName -ne ('NT SERVICE\'+$name) -or
-           $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Commissioned service is not disabled/stopped under its dedicated identity'}
+    if($finalizing){
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        Invoke-LicensedFinalization
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+    }else{
+        $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
+        Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576
+        Invoke-Verified 'install-windows-adc' $Payload 'ADC_WINDOWS_RELEASE_INSTALLED'
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        & $pinnedProvision
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        foreach($name in $names){
+            $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+            if(-not $service -or $service.StartName -ne ('NT SERVICE\'+$name) -or
+               $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Commissioned service is not disabled/stopped under its dedicated identity'}
+        }
     }
 }finally{
     try{
@@ -160,4 +219,5 @@ try{
         }
     }finally{if($locked){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
-Write-Output ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$SourceCommit)
+if($finalizing){Write-Output ('ADC_WINDOWS_SIGNED_INSTALL_FINALIZED '+$SourceCommit)}
+else{Write-Output ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$SourceCommit)}
