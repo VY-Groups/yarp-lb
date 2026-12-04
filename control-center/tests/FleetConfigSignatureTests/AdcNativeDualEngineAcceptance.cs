@@ -238,7 +238,7 @@ internal static class AdcNativeDualEngineAcceptance
             int Operator(string command)
             {
                 var info=new ProcessStartInfo("dotnet"){UseShellExecute=false};
-                foreach(var arg in new[]{Path.Combine(commercial,"gateway","GatewayCoreYarp.dll"),separate?"--adc-controller":"--adc-deploy",
+                foreach(var arg in new[]{Path.Combine(separate&&OperatingSystem.IsLinux()?"/opt/gatewaycore/adc":commercial,"gateway","GatewayCoreYarp.dll"),separate?"--adc-controller":"--adc-deploy",
                     command,policyPath,Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)))})info.ArgumentList.Add(arg);
                 // The licensed controller owns its own installation identity
                 // and quorum credential. Never point the operator at either

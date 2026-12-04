@@ -35,8 +35,9 @@ controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net1
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
 if commercial and windows:raise RuntimeError("licensed quorum fixture is Linux-only")
-gateway=pathlib.Path(commercial)/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
-l4=pathlib.Path(commercial)/"l4" if commercial else repo/"artifacts/adc-native/l4"
+installed=pathlib.Path("/opt/gatewaycore/adc")
+gateway=(installed if separate else pathlib.Path(commercial))/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
+l4=(installed if separate else pathlib.Path(commercial))/"l4" if commercial else repo/"artifacts/adc-native/l4"
 for binary in (controller,gateway/("GatewayCoreYarp.exe" if windows else "GatewayCoreYarp.dll"),l4/("L4Proxy.exe" if windows else "L4Proxy.dll")):
     if not binary.is_file():raise RuntimeError("Required shipping build artifact missing: "+str(binary))
 names=["GatewayCoreYarp","GatewayCoreL4"] if windows else ["gatewaycore-yarp.service","gatewaycore-l4.service"]
@@ -216,7 +217,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             active={"manifest.json":commissioned/"shared/manifest.json",
                     "appsettings.json":role/"config/appsettings.json","listeners.json":role/"config/listeners.json",
                     "l4.json":commissioned/("l4" if windows else "gateway-l4")/"config/l4.json"}
-            if not windows:
+            if not windows and not commercial:
                 # Serve only root-owned, non-writable engine payloads.
                 app_root=pathlib.Path("/opt/gatewaycore-adc-ci")
                 if app_root.exists():raise RuntimeError("Existing engine payload root")

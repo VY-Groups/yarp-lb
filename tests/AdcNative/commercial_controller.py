@@ -5,7 +5,8 @@ if os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMEN
 os.umask(0o077)
 repo=pathlib.Path(__file__).resolve().parents[2]
 build=pathlib.Path(os.environ["GC_ADC_COMMERCIAL_ROOT"])
-gateway=build/"gateway/GatewayCoreYarp.dll"
+app_root=pathlib.Path("/opt/gatewaycore/adc")
+gateway=app_root/"gateway/GatewayCoreYarp.dll"
 issuer=build/"fixture/OfflineLicensing.dll"
 root=pathlib.Path("/var/lib/gatewaycore-adc")
 ctl=root/"controller"
@@ -23,6 +24,52 @@ if os.environ.get("GC_ADC_CONTROLLER_VERIFY_ONLY")=="true":
     print("PASS: commissioned controller refuses lost Raft majority")
     raise SystemExit(0)
 if root.exists() or root.is_symlink():raise RuntimeError("Existing commissioned root")
+# Independent CI release authority: copy the separately built verifier
+# and both signed packages into a root-only extraction before execution.
+# These disposable pins are fixture inputs; production pins must be
+# authenticated independently of the delivered engine packages.
+import tempfile
+with tempfile.TemporaryDirectory(prefix="adc-linux-install-",dir="/root") as work:
+    private=pathlib.Path(work)
+    payload=private/"payload"
+    payload.mkdir(mode=0o700)
+    for role in ("gateway","l4"):
+        shutil.copytree(build/role,payload/role)
+    for child in payload.rglob("*"):
+        if child.is_symlink():raise RuntimeError("Linked CI package input")
+        child.chmod(0o700 if child.is_dir() or child.name in ("GatewayCoreYarp","L4Proxy") else 0o600)
+    verifier=private/"verifier"
+    shutil.copyfile(build/"verifier/GatewayCore.ReleasePackageVerifier",verifier)
+    verifier.chmod(0o700)
+    trust=private/"release-trust.json"
+    shutil.copyfile(build/"release/release-trust.json",trust)
+    trust.chmod(0o600)
+    source=(build/"source.commit").read_text().strip()
+    trust_pin=(build/"release.sha256").read_text().strip().upper()
+    if digest(verifier)!=(build/"verifier.sha256").read_text().strip().upper() or digest(trust)!=trust_pin:
+        raise RuntimeError("Independent release pins differ")
+    extraction=private/"bundle";extraction.mkdir(mode=0o700)
+    def publish(pin,status,operation="install-linux-adc",path=payload):
+        result=subprocess.run([str(verifier),operation,str(path),source,str(trust),pin],
+            env={"PATH":"/usr/bin:/bin","HOME":str(private),"TMPDIR":str(private),
+                 "DOTNET_BUNDLE_EXTRACT_BASE_DIR":str(extraction)},
+            capture_output=True,text=True,timeout=120)
+        if result.returncode!=status:raise RuntimeError("Unexpected signed publication exit: "+result.stdout+result.stderr)
+        if status==0 and source not in result.stdout:raise RuntimeError("Missing source-bound verification evidence")
+    publish("0"*64,78)
+    assert not app_root.exists() and not root.exists()
+    manifest=payload/"l4/gatewaycore.integrity"
+    saved=manifest.read_bytes()
+    try:
+        manifest.write_bytes(b"invalid")
+        publish(trust_pin,78)
+        assert not app_root.exists() and not root.exists()
+    finally:manifest.write_bytes(saved)
+    publish(trust_pin,0)
+    publish(trust_pin,0,"verify-installed-adc",app_root)
+    publish(trust_pin,78)
+    assert not root.exists()
+    print("ADC_LINUX_SIGNED_FRESH_PUBLICATION_PASS",flush=True)
 run(["bash",repo/"ops/adc/provision-identities.sh"])
 command("prepare",marker="ADC_CONTROLLER_AUTHORITY_STAGING_READY")
 command("license-init",marker="ADC_CONTROLLER_LICENSE_IDENTITY_READY")
@@ -78,15 +125,10 @@ print("PASS: separate controller identity, signed allocation, protected quorum i
 
 # Role commands run as the actual permanent users with the verified commercial
 # binaries, not as the installer. Only public requests/envelopes cross roles.
-app_root=pathlib.Path("/opt/gatewaycore-adc-commercial-ci")
-if app_root.exists():raise RuntimeError("Existing commercial payload root")
-app_root.mkdir(mode=0o755);app_root.chmod(0o755)
 for role,user,exe in (("gateway","gateway-gateway","GatewayCoreYarp.dll"),("l4","gateway-l4","L4Proxy.dll")):
     dest=app_root/role
-    shutil.copytree(build/role,dest)
-    for child in [dest,*dest.rglob("*")]:
-        if child.is_symlink():raise RuntimeError("Linked commercial payload")
-        child.chmod(0o755 if child.is_dir() or child.stat().st_mode&0o111 else 0o644)
+    run(["runuser","-u",user,"--","test","!","-w",dest/exe])
+    run(["runuser","-u",user,"--","test","!","-w",dest])
     state=root/user/"state"
     exchange=state/"license-exchange"
     def role_command(*args,ok=True,marker=None):

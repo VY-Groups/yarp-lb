@@ -2,13 +2,14 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using GatewayCore.Licensing;
 
-if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc") ||
+if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc") ||
       (args.Length == 6 && args[0] == "stage-adc") ||
       (args.Length == 6 && args[0] is "select-adc" or "rollback-adc")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       verify-installed-adc <fixed-Windows-install-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       install-windows-adc <private-extracted-payload> <source-commit> <trust-json> <trust-sha256>");
+    Console.Error.WriteLine("       install-linux-adc <private-extracted-payload> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       stage-adc <payload-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
     Console.Error.WriteLine("       select-adc|rollback-adc <private-store> <target-commit> <trust-json> <trust-sha256> <expected-current-or-none>");
     return 64;
@@ -67,6 +68,12 @@ try
         PackageStage.InstallWindows(root, directory => VerifyPayload(directory));
         Console.WriteLine("ADC_WINDOWS_RELEASE_INSTALLED " + commit);
     }
+    else if (args[0] == "install-linux-adc")
+    {
+        if (!OperatingSystem.IsLinux()) throw new InvalidDataException("Linux package publication required.");
+        PackageStage.InstallLinux(root, directory => VerifyPayload(directory));
+        Console.WriteLine("ADC_LINUX_RELEASE_INSTALLED " + commit);
+    }
     else if (args[0] is "select-adc" or "rollback-adc")
     {
         PackageSelection.Apply(root, commit, trustSha256.ToUpperInvariant(), args[5], args[0] == "rollback-adc",
@@ -77,11 +84,19 @@ try
     {
         if (args[0] == "verify-installed-adc")
         {
-            if (!OperatingSystem.IsWindows()) throw new InvalidDataException("Windows installed package required.");
-            var fixedRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GatewayCore", "ADC");
-            if (!string.Equals(root, fixedRoot, StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException("Unexpected installed package path.");
-            PackageStage.VerifyInstalledWindowsTree(root);
+            if (OperatingSystem.IsWindows())
+            {
+                var fixedRoot = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "GatewayCore", "ADC");
+                if (!string.Equals(root, fixedRoot, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("Unexpected installed package path.");
+                PackageStage.VerifyInstalledWindowsTree(root);
+            }
+            else if (OperatingSystem.IsLinux())
+            {
+                if (root != PackageStage.LinuxInstallRoot) throw new InvalidDataException("Unexpected installed package path.");
+                PackageStage.VerifyInstalledLinuxTree(root);
+            }
+            else throw new PlatformNotSupportedException();
         }
         VerifyPayload(root);
         Console.WriteLine("ADC_RELEASE_PACKAGES_VERIFIED " + commit);

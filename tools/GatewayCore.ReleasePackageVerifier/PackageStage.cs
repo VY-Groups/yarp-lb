@@ -132,6 +132,102 @@ internal static class PackageStage
         }
     }
 
+    internal const string LinuxInstallRoot = "/opt/gatewaycore/adc";
+    private const UnixFileMode PublicDirectory = PrivateDirectory | UnixFileMode.GroupRead |
+        UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
+    private const UnixFileMode PublicFile = PrivateFile | UnixFileMode.GroupRead | UnixFileMode.OtherRead;
+    private static bool LinuxAppHost(string root, string file) =>
+        Path.GetRelativePath(root, file) is "gateway/GatewayCoreYarp" or "l4/L4Proxy";
+
+    [SupportedOSPlatform("linux")]
+    internal static void VerifyInstalledLinuxTree(string directory)
+    {
+        PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory(directory, "Installed ADC package");
+        var pending = new Stack<(string Path,int Depth)>();
+        pending.Push((directory,0));
+        int count=0;
+        while (pending.Count != 0)
+        {
+            var (path,depth)=pending.Pop();
+            if (depth>32) throw new InvalidDataException("Package nesting exceeds bound.");
+            PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory(path,"Installed ADC package");
+            if (File.GetUnixFileMode(path)!=PublicDirectory)
+                throw new InvalidDataException("Installed package directory mode differs.");
+            foreach (var child in Directory.EnumerateFileSystemEntries(path))
+            {
+                if (++count>MaxEntries) throw new InvalidDataException("Package inventory exceeds bound.");
+                var attr=File.GetAttributes(child);
+                if ((attr & (FileAttributes.ReparsePoint | FileAttributes.Device))!=0)
+                    throw new InvalidDataException("Linked package entry.");
+                if ((attr & FileAttributes.Directory)!=0) pending.Push((child,depth+1));
+                else PrivateKeyFileSecurity.VerifyRootOwnedLinuxPackageFile(child,LinuxAppHost(directory,child));
+            }
+        }
+    }
+
+    [SupportedOSPlatform("linux")]
+    internal static void InstallLinux(string source, Action<string> verify)
+    {
+        if (GetEffectiveUid()!=0) throw new UnauthorizedAccessException("Root package publication required.");
+        source=Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
+        RequirePrivateDirectory(source,false);
+        VerifyProtectedTree(source);
+        verify(source);
+        var parent=Path.GetDirectoryName(LinuxInstallRoot)!;
+        static bool Contains(string outer,string inner)
+        {
+            var relative=Path.GetRelativePath(outer,inner);
+            return !Path.IsPathFullyQualified(relative) && relative!=".." &&
+                !relative.StartsWith(".." + Path.DirectorySeparatorChar,StringComparison.Ordinal);
+        }
+        if (Contains(parent,source)||Contains(source,parent))
+            throw new InvalidDataException("Package extraction must be separate from installation.");
+        if (Path.Exists(LinuxInstallRoot)||new FileInfo(LinuxInstallRoot).LinkTarget is not null)
+            throw new InvalidDataException("Existing installation requires reviewed upgrade.");
+        PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory("/opt","ADC installation parent");
+        if (!Directory.Exists(parent))
+        {
+            if (new FileInfo(parent).LinkTarget is not null) throw new InvalidDataException("Linked parent.");
+            Directory.CreateDirectory(parent,PrivateDirectory);
+            File.SetUnixFileMode(parent,PublicDirectory);
+        }
+        PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory(parent,"ADC installation parent");
+        if (File.GetUnixFileMode(parent)!=PublicDirectory)
+            throw new InvalidDataException("Installation parent mode differs.");
+        var temporary=Path.Combine(parent,".adc-install-"+Guid.NewGuid().ToString("N"));
+        bool owned=false;
+        try
+        {
+            CreateDirectory(temporary);
+            owned=true;
+            int entries=0;
+            long bytes=0;
+            CopyTree(source,temporary,0,ref entries,ref bytes);
+            verify(temporary);
+            // Copied files are still private, owned by root and free of
+            // links. Only the fixed native entry points get execute bits.
+            foreach (var file in Directory.EnumerateFiles(temporary,"*",SearchOption.AllDirectories))
+                File.SetUnixFileMode(file,LinuxAppHost(temporary,file)?PublicDirectory:PublicFile);
+            foreach (var dir in Directory.EnumerateDirectories(temporary,"*",SearchOption.AllDirectories))
+                File.SetUnixFileMode(dir,PublicDirectory);
+            File.SetUnixFileMode(temporary,PublicDirectory);
+            VerifyInstalledLinuxTree(temporary);
+            verify(temporary);
+            foreach (var dir in Directory.EnumerateDirectories(temporary,"*",SearchOption.AllDirectories))
+                PackageSelection.FlushDirectory(dir);
+            PackageSelection.FlushDirectory(temporary);
+            Directory.Move(temporary,LinuxInstallRoot);
+            owned=false;
+            PackageSelection.FlushDirectory(parent);
+            VerifyInstalledLinuxTree(LinuxInstallRoot);
+            verify(LinuxInstallRoot);
+        }
+        finally { if (owned) Directory.Delete(temporary,recursive:true); }
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint="geteuid")]
+    private static extern uint GetEffectiveUid();
+
     private static void CopyTree(string source, string destination, int depth,
         ref int entries, ref long bytes)
     {
