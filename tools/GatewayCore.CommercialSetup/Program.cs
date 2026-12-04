@@ -4,7 +4,45 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 
-return Setup.Run(args);
+return SetupEntry.Run(args);
+
+internal static class SetupEntry
+{
+    [STAThread]
+    internal static int Run(string[] args)
+    {
+        if(args.Length!=0)return Setup.Run(args);
+        if(!OperatingSystem.IsWindowsVersionAtLeast(10,0,20348)||!Environment.Is64BitProcess||!Environment.UserInteractive)
+        {
+            Console.Error.WriteLine("Interactive Setup requires an elevated Windows desktop. Use explicit commissioning commands for automation.");
+            return 78;
+        }
+        try
+        {
+            using var identity=WindowsIdentity.GetCurrent();
+            if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new UnauthorizedAccessException();
+            // Top-level Main is MTA unless annotated on Main itself. Create a
+            // dedicated STA for WinForms and its native file picker.
+            var result=78;
+            var thread=new Thread(()=>
+            {
+                try
+                {
+                    System.Windows.Forms.Application.EnableVisualStyles();
+                    System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);
+                    using var wizard=new SetupWizard();
+                    System.Windows.Forms.Application.Run(wizard);
+                    result=wizard.Result;
+                }
+                catch(Exception e){Console.Error.WriteLine("Interactive Setup refused: "+e.GetType().Name);}
+            });
+            thread.SetApartmentState(ApartmentState.STA);thread.Start();thread.Join();
+            return result;
+        }
+        catch(Exception e){Console.Error.WriteLine("Interactive Setup refused: "+e.GetType().Name);return 78;}
+    }
+}
 
 internal static class Setup
 {
