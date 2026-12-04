@@ -264,6 +264,32 @@ internal static class AdcNativeDualEngineAcceptance
                     Required("GC_ADC_FINALIZER_TRUST"),Required("GC_ADC_FINALIZER_TRUST_PIN"),policyPath,policyDigest}):
                     new[]{Path.Combine(separate?(windows?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"GatewayCore","ADC"):"/opt/gatewaycore/adc"):commercial,"gateway","GatewayCoreYarp.dll"),
                         separate?"--adc-controller":"--adc-deploy",command,policyPath,policyDigest};
+                var migrating=command is "prepare-migration" or "migrate-state" or "recover-migration";
+                string? migrationSource=null;
+                if(migrating)
+                {
+                    if(windows)
+                    {
+                        var setup=Required("GC_ADC_SIGNED_SETUP");
+                        Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup)))==Required("GC_ADC_SIGNED_SETUP_SHA256"),
+                            "exact signed Setup for migration");
+                        migrationSource=Required("GC_ADC_FINALIZER_SOURCE");
+                        info.FileName=setup;
+                        arguments=["migration",command,policyPath,policyDigest];
+                    }
+                    else
+                    {
+                        var release=Path.Combine(adcRoot,"controller","installer-authority");
+                        migrationSource=File.ReadAllText(Path.Combine(commercial,"source.commit")).Trim();
+                        info.FileName="/bin/bash";
+                        arguments=["-p",Path.GetFullPath("ops/adc/complete-commercial-linux.sh"),migrationSource,
+                            Path.Combine(release,"verifier"),File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant(),
+                            Path.Combine(release,"trust.json"),File.ReadAllText(Path.Combine(commercial,"release.sha256")).Trim().ToUpperInvariant(),
+                            policyPath,policyDigest,command];
+                    }
+                    info.RedirectStandardOutput=true;
+                    info.RedirectStandardError=true;
+                }
                 foreach(var arg in arguments)info.ArgumentList.Add(arg);
                 // The licensed controller owns its own installation identity
                 // and quorum credential. Never point the operator at either
@@ -301,12 +327,22 @@ internal static class AdcNativeDualEngineAcceptance
                 var health=command=="health";
                 if(health)info.RedirectStandardOutput=true;
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
-                var output=finalizing||health?child.StandardOutput.ReadToEndAsync():null;
+                var output=finalizing||health||migrating?child.StandardOutput.ReadToEndAsync():null;
+                var migrationError=migrating?child.StandardError.ReadToEndAsync():null;
                 if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
                 if(output is not null)
                 {
                     var observed=output.GetAwaiter().GetResult();
                     if(health)healthJson=observed;
+                    else if(migrating)
+                    {
+                        _=migrationError!.GetAwaiter().GetResult();
+                        var prefix=(windows?"ADC_WINDOWS_SIGNED_MIGRATION ":"ADC_LINUX_SIGNED_MIGRATION ")+migrationSource+" ADC_CUSTOMER_MIGRATION_";
+                        var expected=command=="prepare-migration"?prefix+"PREPARED":
+                            command=="migrate-state"||operation=="commit"?prefix+"COMMITTED":prefix+"ROLLEDBACK";
+                        Must(observed.Split('\n').Any(line=>line.Trim()==expected)==(child.ExitCode==0),
+                            "signed migration outcome matches process result");
+                    }
                     else
                     {
                         Console.WriteLine(observed);
