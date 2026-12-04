@@ -24,6 +24,23 @@ if os.environ.get("GC_ADC_CONTROLLER_VERIFY_ONLY")=="true":
     print("PASS: commissioned controller refuses lost Raft majority")
     raise SystemExit(0)
 if root.exists() or root.is_symlink():raise RuntimeError("Existing commissioned root")
+# The hosted runner image can grant its runner user write access to /opt.
+# The production verifier deliberately refuses that ancestry. Establish the
+# actual root-owned installation boundary on this disposable VM only;
+# never normalize an unsafe customer installation parent in the installer.
+opt=pathlib.Path("/opt")
+if opt.is_symlink() or not opt.is_dir():
+    raise RuntimeError("Unexpected hosted installation parent")
+if app_root.exists() or app_root.is_symlink() or app_root.parent.exists() or app_root.parent.is_symlink():
+    raise RuntimeError("Existing hosted installation tree")
+before=opt.stat()
+print(f"ADC_FIXTURE_OPT_BEFORE uid={before.st_uid} gid={before.st_gid} mode={before.st_mode&0o7777:04o}",flush=True)
+os.chown(opt,0,0)
+opt.chmod(0o755)
+after=opt.stat()
+if after.st_uid!=0 or after.st_gid!=0 or after.st_mode&0o7777!=0o755:
+    raise RuntimeError("Unable to establish protected hosted installation parent")
+print("ADC_FIXTURE_OPT_PROTECTED",flush=True)
 # Independent CI release authority: copy the separately built verifier
 # and both signed packages into a root-only extraction before execution.
 # These disposable pins are fixture inputs; production pins must be
