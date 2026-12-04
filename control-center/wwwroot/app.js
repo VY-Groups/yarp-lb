@@ -851,12 +851,35 @@ function crossEnginePanel() {
     const bindings = data.crossEngineBindings || {};
     const rows = keys(bindings).map(id => {
         const row = bindings[id];
-        return `<tr><td>${esc(id)}</td><td>${esc(row.Protocol)}</td><td>${esc(row.Cluster)}</td><td>${esc(row.ServiceGroup)}</td><td>Configured binding; runtime health not verified here</td></tr>`;
+        return `<tr><td>${esc(id)}</td><td>${esc(row.Protocol)}</td><td>${esc(row.Cluster)}</td><td>${esc(row.ServiceGroup)}</td><td><span class="subtle">See controller snapshot below</span></td></tr>`;
     }).join('');
     const editor = currentRole === 'Viewer' ? '' : `<form id="cross-engine-draft"><p class="subtle">Create, update or unlink listener bindings in this unsigned draft. Import the matching L4 snapshot from the authorized host. Only loopback drafts are supported; do not import secrets.</p><label>Existing draft binding<select id="cross-engine-existing"></select></label><label>Listener ID<input id="cross-engine-id" maxlength="64"></label><label>Protocol<select id="cross-engine-protocol"><option>TCP</option><option>UDP</option></select></label><label>Linked HTTP backend group<select id="cross-engine-cluster"><option value="">Choose group</option>${keys(data.clusters).filter((key) => data.clusters[key].Metadata?.['ADC.ServiceGroupTemplate']).map((key) => `<option value="${esc(key)}">${esc(key)}</option>`).join('')}</select></label><button type="button" id="cross-engine-upsert" class="small-btn">Add / update binding</button> <button type="button" id="cross-engine-unlink" class="ghost">Unlink selected binding</button><p id="cross-engine-draft-rows" class="subtle"></p><textarea id="cross-engine-bindings" hidden></textarea><label>Import L4 snapshot<input id="cross-engine-file" type="file" accept=".json,application/json"></label><details><summary>Advanced: inspect or paste L4 snapshot</summary><label>Matching L4 configuration JSON<textarea id="cross-engine-l4" rows="10" spellcheck="false"></textarea></label></details><button type="submit" class="small-btn">Validate and export shared-object draft</button><div id="cross-engine-result" role="status"></div></form>`;
-    return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div>${editor}</div>`;
+    return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div><p><button type="button" class="small-btn" id="cross-engine-health-refresh">Refresh verified controller health</button></p><pre id="cross-engine-health-output" role="status" class="subtle">No runtime snapshot loaded.</pre>${editor}</div>`;
 }
 function wireCrossEnginePanel() {
+    const healthButton = document.getElementById('cross-engine-health-refresh');
+    const healthOutput = document.getElementById('cross-engine-health-output');
+    if (healthButton && healthOutput)
+        healthButton.onclick = async () => {
+            const generation = authGeneration;
+            healthOutput.textContent = 'Loading verified controller snapshot…';
+            try {
+                const reply = await api('/admin/api/adc-runtime-health');
+                if (generation !== authGeneration || !healthOutput.isConnected)
+                    return;
+                if (!reply.available || !reply.snapshot) {
+                    healthOutput.textContent = String(reply.reason || 'Controller health unavailable.');
+                    return;
+                }
+                const snapshot = reply.snapshot;
+                const members = Array.isArray(snapshot.members) ? snapshot.members : [];
+                healthOutput.textContent = ['Controller snapshot: ' + String(snapshot.observedUtc), 'Gateway authenticated readiness: verified at snapshot time', ...members.map((row) => [row.protocol, row.listener, row.host + ':' + row.port, row.status, row.observedUtc || 'no observation'].join(' · '))].join('\n');
+            }
+            catch {
+                if (generation === authGeneration && healthOutput.isConnected)
+                    healthOutput.textContent = 'Verified controller health unavailable.';
+            }
+        };
     const form = document.getElementById('cross-engine-draft');
     if (!form)
         return;

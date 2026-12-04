@@ -137,8 +137,9 @@ internal static class AdcShippingOperator
         var gateway=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,()=>{},timeout);
         var l=native.RunningIdentity();var g=gateway.RunningIdentity();
         AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,timeout);
-        var report=Parse<HealthReport>(Encoding.UTF8.GetBytes(AdcNativeServiceControl.Run("/usr/sbin/runuser",
-            ["-u","gateway-l4","--","/usr/bin/env","-i","PATH=/usr/bin:/bin",binary,"--adc-role-health",quorum.Scope],timeout)));
+        var report=Parse<HealthReport>(OperatingSystem.IsWindows()?AdcProvisionedActiveStorage.ReadWindowsRoleHealth():
+            Encoding.UTF8.GetBytes(AdcNativeServiceControl.Run("/usr/sbin/runuser",
+                ["-u","gateway-l4","--","/usr/bin/env","-i","PATH=/usr/bin:/bin",binary,"--adc-role-health",quorum.Scope],timeout)));
         var now=DateTimeOffset.UtcNow;
         var digest=Convert.ToHexString(SHA256.HashData(bundle.L4Bytes()));
         if(report.Schema!=1||report.ConfigSha256!=digest||report.ProcessId!=l.Pid||!report.Running||
@@ -187,9 +188,13 @@ internal static class AdcShippingOperator
             Bundle(cfg.Active,approved.ApprovedRevision,storage).Identity!=bundle.Identity)
             throw new InvalidOperationException("Engine identities or active configuration changed during health inspection.");
         Majority();
-        Console.WriteLine(JsonSerializer.Serialize(new{schema=1,configSha256=digest,
+        if(!gatewayReady)throw new InvalidOperationException("Authenticated Gateway readiness not verified.");
+        var sanitized=JsonSerializer.SerializeToUtf8Bytes(new{schema=1,configSha256=digest,
+            gatewayConfigSha256=bundle.Identity.GatewayConfigSha256,planSha256=bundle.Identity.PlanSha256,
             l4ProcessId=l.Pid,gatewayProcessId=g.Pid,gatewayAuthenticatedReady=gatewayReady,
-            observedUtc=now,members=output},Json));
+            observedUtc=now,members=output},Json);
+        storage.PublishSharedHealth(sanitized);
+        Console.WriteLine(Encoding.UTF8.GetString(sanitized));
         return 0;
     }
 
@@ -199,8 +204,8 @@ internal static class AdcShippingOperator
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
         var health=args[1]=="health";
-        if(health&&(!requireProvisioned||!OperatingSystem.IsLinux()))
-            throw new InvalidOperationException("Licensed Linux controller health inspection required.");
+        if(health&&!requireProvisioned)
+            throw new InvalidOperationException("Licensed controller health inspection required.");
         var rebootProof=args[1]=="verify-reboot";
         var boot=rebootProof||args[1] is "enable-boot" or "recover-boot";
         var activation=boot||args[1] is "activate" or "recover-activation";

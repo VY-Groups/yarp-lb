@@ -2729,6 +2729,36 @@ app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateL
     });
 }).RequireAuthorization(policy => policy.RequireRole("Administrator", "Operator"));
 
+// A sanitized controller snapshot is read-only and has a short freshness
+// bound. The Gateway never reads the private L4 state, nor launches an
+// elevated controller from an HTTP request.
+app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx) =>
+{
+    ctx.Response.Headers.CacheControl="no-store";
+    if(!adcManaged||isolatedListeners?.UnifiedPlan is not { } plan||!isolatedListeners.OnAdmin(ctx))
+        return Results.Ok(new{available=false,reason="Managed ADC runtime required."});
+    try
+    {
+        using var doc=JsonDocument.Parse(AdcProvisionedActiveStorage.ReadSharedHealth());
+        var row=doc.RootElement;
+        var observed=row.GetProperty("observedUtc").GetDateTimeOffset();
+        var now=DateTimeOffset.UtcNow;
+        var loaded=deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,File.ReadAllBytes(configPath));
+        if(row.GetProperty("schema").GetInt32()!=1||loaded is null||
+            row.GetProperty("gatewayConfigSha256").GetString()!=loaded||
+            row.GetProperty("planSha256").GetString()!=plan.Fingerprint()||
+            row.GetProperty("gatewayProcessId").GetInt32()!=Environment.ProcessId||
+            observed>now.AddSeconds(1)||observed<now.AddSeconds(-30)||
+            !row.GetProperty("gatewayAuthenticatedReady").GetBoolean())
+            return Results.Ok(new{available=false,reason="Controller health snapshot is stale or no longer matches this Gateway."});
+        return Results.Ok(new{available=true,snapshot=row.Clone()});
+    }
+    catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or
+        InvalidOperationException or JsonException or ArgumentException or KeyNotFoundException or FormatException or
+        System.Security.SecurityException)
+    {return Results.Ok(new{available=false,reason="Verified controller health snapshot unavailable."});}
+}).RequireAuthorization();
+
 // Parse and hash one immutable file snapshot. Preserve the text reader's
 // BOM handling for pre-existing operator-managed configuration files.
 static JsonObject ParseConfigSnapshot(byte[] bytes)
