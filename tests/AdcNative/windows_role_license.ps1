@@ -227,8 +227,23 @@ try{
         $envelope=Join-Path $fixture "$role.lic"
         Invoke-Dotnet @($dll,'--ci-adc-fleet-license',$keys,(Join-Path $exchange 'activation.gcr'),$envelope,'dc')
         $licenses[$role]=$envelope
-        Copy-Item -LiteralPath $envelope -Destination (Join-Path $exchange 'activation.lic')
         $pin=(Get-FileHash -LiteralPath $envelope -Algorithm SHA256).Hash
+        $destination=Join-Path $exchange 'activation.lic'
+        $null=& $setup stage "$role.lic" $envelope ('0'*64)
+        Must ($LASTEXITCODE -eq 78 -and -not (Test-Path -LiteralPath $destination)) 'Wrong role staging digest published input'
+        $stageOutput=@(& $setup stage "$role.lic" $envelope $pin)
+        Must ($LASTEXITCODE -eq 0 -and $stageOutput -ccontains 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage') 'Signed Setup role staging failed'
+        $stagedAcl=Get-Acl -LiteralPath $destination
+        $serviceName=if($role -eq 'gateway'){'GatewayCoreYarp'}else{'GatewayCoreL4'}
+        $roleSid=([Security.Principal.NTAccount]::new('NT SERVICE\'+$serviceName)).Translate([Security.Principal.SecurityIdentifier]).Value
+        Must ($stagedAcl.AreAccessRulesProtected -and $stagedAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'Role staging DACL is not protected'
+        $roleRules=@($stagedAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | Where-Object {$_.IdentityReference.Value -eq $roleSid})
+        Must ($roleRules.Count -eq 1 -and $roleRules[0].AccessControlType -eq 'Allow' -and (($roleRules[0].FileSystemRights -band [Security.AccessControl.FileSystemRights]::Write) -eq 0)) 'Role staging input must be read-only to its service'
+        foreach($rule in $stagedAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+            Must ($rule.IdentityReference.Value -in @('S-1-5-18','S-1-5-32-544',$roleSid)) 'Unexpected staging principal'
+        }
+        $null=& $setup stage "$role.lic" $envelope $pin
+        Must ($LASTEXITCODE -eq 78 -and (Get-FileHash -LiteralPath $destination).Hash -ceq $pin) 'Repeated role staging changed input'
         RoleJob $role 'import' $pin ('F'*64) $false
         RoleJob $role 'verify' $null $scope $false
         RoleJob $role 'import' ('0'*64) $scope $false
@@ -324,6 +339,16 @@ try{
     Invoke-Dotnet @($dll,'--ci-adc-fleet-license',$keys,(Join-Path $staging 'controller.gcr'),$allocation,'dc')
     $allocationPin=(Get-FileHash -LiteralPath $allocation).Hash
     $destination=Join-Path $staging 'controller.lic'
+    $unprotected=Join-Path $fixture 'exposed-fixture.lic'
+    Copy-Item -LiteralPath $allocation -Destination $unprotected
+    $exposedAcl=Get-Acl -LiteralPath $unprotected
+    $exposedAcl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-1-0'),'Read','Allow'))
+    Set-Acl -LiteralPath $unprotected -AclObject $exposedAcl
+    $null=& $setup stage controller.lic $unprotected $allocationPin
+    Must ($LASTEXITCODE -eq 78 -and -not (Test-Path -LiteralPath $destination)) 'Exposed external staging file accepted'
+    Remove-Item -LiteralPath $unprotected -Force
+    $null=& $setup stage 'unapproved.lic' $allocation $allocationPin
+    Must ($LASTEXITCODE -eq 78 -and -not (Test-Path -LiteralPath $destination)) 'Unknown staging item accepted'
     $null=& $setup stage controller.lic $allocation ('0'*64)
     Must ($LASTEXITCODE -eq 78 -and -not (Test-Path -LiteralPath $destination)) 'Wrong staging pin published license'
     $out=@(& $setup stage controller.lic $allocation $allocationPin)
