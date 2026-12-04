@@ -251,11 +251,13 @@ internal static class AdcShippingOperator
             return 0;
         }
         AdcProvisionedActiveStorage? provisioned=null;
+        var committedOnlyRecovery=false;
         if(cfg.Schema==2)
         {
-            var allowBootMode=boot||(health&&cfg.Purpose=="initial-activation");
+            var allowBootMode=boot||(health&&cfg.Purpose=="initial-activation")||args[1]=="recover-activation";
             var gatewayPin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
             var l4Pin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
+            committedOnlyRecovery=args[1]=="recover-activation"&&(gatewayPin!=cfg.GatewayService||l4Pin!=cfg.L4Service);
             var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30));
             if(requireProvisioned)
             {
@@ -334,7 +336,7 @@ internal static class AdcShippingOperator
                         });
                     return startup.Run(args[1]=="recover-boot");
                 }
-                return initial.Run(args[1]=="recover-activation");
+                return initial.Run(args[1]=="recover-activation",committedOnlyRecovery);
             }
             var policy=new AdcProtectedHostPolicy(approval,quorum,cfg.LockDirectory,Select,management,
                 GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1]=="recover");

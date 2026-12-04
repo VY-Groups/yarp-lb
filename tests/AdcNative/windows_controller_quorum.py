@@ -211,5 +211,13 @@ try:
             raise RuntimeError("Raft recovery changed member or fence")
     ctl("verify",marker="ADC_CONTROLLER_AUTHORITY_VERIFIED")
     print("ADC_WINDOWS_SIGNED_CONTROLLER_REAL_RAFT_RECOVERY_PASS",flush=True)
+    # Keep all three actual members alive for the signed native activation
+    # and rollback tests. Reuse the previously commissioned identities.
+    env=dict(os.environ,GC_ADC_WINDOWS_SIGNED_ACTIVATION="true",GC_ADC_WINDOWS_SCOPE=scope,
+             GC_ADC_COMMERCIAL_ROOT=str(workspace),GC_ADC_SEPARATE_IDENTITIES="true",
+             GC_ADC_QUORUM_CONFIG=str(quorum/"quorum.json"))
+    child=subprocess.run([sys.executable,str(Path(__file__).with_name("dual_engine.py"))],
+                         env=env,timeout=1100)
+    if child.returncode:raise RuntimeError("Signed Windows native activation acceptance failed")
 finally:
     for i in list(processes):stop(i)

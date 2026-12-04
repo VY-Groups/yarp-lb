@@ -37,8 +37,9 @@ if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
 controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
-if commercial and windows:raise RuntimeError("licensed quorum fixture is Linux-only")
-installed=pathlib.Path("/opt/gatewaycore/adc")
+licensed_windows=bool(windows and commercial and separate and os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
+if commercial and windows and not licensed_windows:raise RuntimeError("Explicit commissioned Windows activation fixture required")
+installed=(pathlib.Path(os.environ["ProgramFiles"])/"GatewayCore/ADC") if windows else pathlib.Path("/opt/gatewaycore/adc")
 gateway=(installed if separate else pathlib.Path(commercial))/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
 l4=(installed if separate else pathlib.Path(commercial))/"l4" if commercial else repo/"artifacts/adc-native/l4"
 for binary in (controller,gateway/("GatewayCoreYarp.exe" if windows else "GatewayCoreYarp.dll"),l4/("L4Proxy.exe" if windows else "L4Proxy.dll")):
@@ -53,7 +54,11 @@ def absent(name):
     if windows:
         return run(["sc.exe","query",name],False).returncode==1060
     return run(["systemctl","show",name,"--property=LoadState","--value"],False).stdout.strip()=="not-found"
-if not all(absent(n) for n in names): raise SystemExit("REFUSED: existing native service")
+if licensed_windows:
+    if any(absent(n) or "STOPPED" not in run(["sc.exe","query",n],False).stdout for n in names):
+        raise RuntimeError("Expected commissioned stopped Windows services")
+else:
+    if not all(absent(n) for n in names): raise SystemExit("REFUSED: existing native service")
 def native(operation,name):
     return run(["sc.exe",operation,name] if windows else ["systemctl",operation,name],False)
 def stopped(name):
@@ -135,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         run([dotnet,controller,"--disposable-dual-engine","init",state,"0"])
         initialized=True
         cfg=state/"config";candidate=state/"candidate";sec=state/"secrets"
-        if commercial and separate:
+        if commercial and separate and not windows:
             # Reuse the independently tested authenticated STARTTLS relay.
             # Install only this disposable CA on the hosted VM, before either
             # managed process starts. No TLS/revocation validation bypass.
@@ -225,7 +230,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         engine_secrets=sec
         if separate:
             commissioned=pathlib.Path(os.environ["ProgramData"])/"GatewayCoreADC" if windows else pathlib.Path("/var/lib/gatewaycore-adc")
-            if windows:
+            if windows and not licensed_windows:
                 app_root=pathlib.Path(os.environ["ProgramFiles"])/"GatewayCore"/"ADC"
                 if app_root.exists():raise RuntimeError("Existing engine payload root")
                 app_root.mkdir(parents=True)
@@ -241,7 +246,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run([pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe",
                      "-NoProfile","-NonInteractive","-File",repo/"ops/adc/Provision-Identities.ps1"],env=legacy_env)
                 created.extend(names)
-            else:
+            elif not windows:
                 # The licensed quorum harness commissions the controller and
                 # both role identities before dispatching this native fixture.
                 # Ordinary independent-identity acceptance commissions here.
@@ -266,7 +271,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
                 if not windows:(source/name).chmod(0o600)
             write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest().upper() for name in import_names})
-            run([dotnet,controller,"--adc-import-bootstrap",hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()])
+            import_command=[str(gateway/"GatewayCoreYarp.exe")] if licensed_windows else [dotnet,controller]
+            run(import_command+["--adc-import-bootstrap",hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()])
             active={"manifest.json":commissioned/"shared/manifest.json",
                     "appsettings.json":role/"config/appsettings.json","listeners.json":role/"config/listeners.json",
                     "l4.json":commissioned/("l4" if windows else "gateway-l4")/"config/l4.json"}
@@ -289,7 +295,14 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         if separate:gw_env["GATEWAYCORE_ADC_MANAGED_RUNTIME"]="1"
         l4_env=dict(common)
         managed_scope=None
-        if commercial:
+        if licensed_windows:
+            managed_scope=json.loads((commissioned/"controller/quorum/quorum.json").read_text())["scope"]
+            if managed_scope!=os.environ["GC_ADC_WINDOWS_SCOPE"]:raise RuntimeError("Commissioned Windows scope differs")
+            l4_store=commissioned/"l4/state/commercial-license"
+            gw_env["GATEWAYCORE_ADC_LICENSE_SCOPE"]=managed_scope
+            l4_env.update({"GATEWAYCORE_ADC_MANAGED_RUNTIME":"1","GATEWAYCORE_ADC_LICENSE_SCOPE":managed_scope,
+                           "GATEWAYCORE_ENGINE_LICENSE_DIR":str(l4_store)})
+        elif commercial:
             # Copy only the pinned client inventory and credentials into
             # the root-owned fixture directory; keep runner-owned originals
             # and private production credential validation unchanged.
@@ -454,22 +467,25 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             # these files in the existing private controller directory, not
             # the service-role directories or the signed engine package.
             release_fixture=pathlib.Path(commercial)
-            authority=commissioned/"controller/installer-authority"
-            authority.mkdir(mode=0o700)
-            for src,dest,mode in ((release_fixture/"verifier/GatewayCore.ReleasePackageVerifier",authority/"verifier",0o700),
-                                  (release_fixture/"release/release-trust.json",authority/"trust.json",0o600)):
-                shutil.copyfile(src,dest)
-                dest.chmod(mode)
-            source_pin=(release_fixture/"source.commit").read_text().strip()
-            verifier_pin=(release_fixture/"verifier.sha256").read_text().strip().upper()
-            trust_pin=(release_fixture/"release.sha256").read_text().strip().upper()
-            for file,pin in ((authority/"verifier",verifier_pin),(authority/"trust.json",trust_pin)):
-                if hashlib.sha256(file.read_bytes()).hexdigest().upper()!=pin:
-                    raise RuntimeError("Independent finalizer release pin mismatch")
-            finalizer_env=dict(os.environ,GC_ADC_FINALIZER=str(repo/"ops/adc/complete-commercial-linux.sh"),
-                GC_ADC_FINALIZER_SOURCE=source_pin,GC_ADC_FINALIZER_VERIFIER=str(authority/"verifier"),
-                GC_ADC_FINALIZER_VERIFIER_PIN=verifier_pin,GC_ADC_FINALIZER_TRUST=str(authority/"trust.json"),
-                GC_ADC_FINALIZER_TRUST_PIN=trust_pin)
+            if licensed_windows:
+                finalizer_env=dict(os.environ)
+            else:
+                authority=commissioned/"controller/installer-authority"
+                authority.mkdir(mode=0o700)
+                for src,dest,mode in ((release_fixture/"verifier/GatewayCore.ReleasePackageVerifier",authority/"verifier",0o700),
+                                      (release_fixture/"release/release-trust.json",authority/"trust.json",0o600)):
+                    shutil.copyfile(src,dest)
+                    dest.chmod(mode)
+                source_pin=(release_fixture/"source.commit").read_text().strip()
+                verifier_pin=(release_fixture/"verifier.sha256").read_text().strip().upper()
+                trust_pin=(release_fixture/"release.sha256").read_text().strip().upper()
+                for file,pin in ((authority/"verifier",verifier_pin),(authority/"trust.json",trust_pin)):
+                    if hashlib.sha256(file.read_bytes()).hexdigest().upper()!=pin:
+                        raise RuntimeError("Independent finalizer release pin mismatch")
+                finalizer_env=dict(os.environ,GC_ADC_FINALIZER=str(repo/"ops/adc/complete-commercial-linux.sh"),
+                    GC_ADC_FINALIZER_SOURCE=source_pin,GC_ADC_FINALIZER_VERIFIER=str(authority/"verifier"),
+                    GC_ADC_FINALIZER_VERIFIER_PIN=verifier_pin,GC_ADC_FINALIZER_TRUST=str(authority/"trust.json"),
+                    GC_ADC_FINALIZER_TRUST_PIN=trust_pin)
             def activate(op,seq,approved):
                 r=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine",op,str(state),str(seq)],
                                  input=json.dumps(approved),capture_output=True,text=True,timeout=420,env=finalizer_env)
@@ -606,6 +622,13 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         if len(accounts)!=1 or accounts[0]["username"]!="native_ci_admin" or accounts[0]["role"]!="Administrator":
             raise RuntimeError("Initial bootstrap/login changed administrator inventory")
         print("ADC_NATIVE_CSRF_PRIVACY_SINGLE_ADMIN_PASS",flush=True)
+        if licensed_windows:
+            # The signed finalizer must have started both independently
+            # licensed engines, initialized the approved administrator and
+            # served the actual authenticated API. The C# coordinator has
+            # already checked HTTP/HTTPS/HTTP3/TCP/UDP and fence receipts.
+            print("ADC_WINDOWS_SIGNED_NATIVE_RAFT_ACTIVATION_PASS",flush=True)
+            raise SystemExit(0)
         if licensed_initial:
             # Enable a verified real mail relay through the authenticated
             # product API, not by replacing private state or faking a challenge.
@@ -898,6 +921,13 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             print("ADC_NATIVE_BOOT_INTERRUPTION_AND_TRANSACTION_PASS",flush=True)
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
+        if licensed_windows:
+            # Outer signed-role fixture owns these registrations; leave them
+            # stopped and disabled for its exact cleanup, not deleted here.
+            for name in names:native("stop",name)
+            for name in names:
+                wait(lambda n=name:stopped(n),"licensed Windows cleanup "+name)
+                run(["sc.exe","config",name,"start=","disabled"])
         for name in created:
             native("stop",name)
         for name in created:

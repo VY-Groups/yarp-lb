@@ -88,7 +88,7 @@ internal sealed class AdcInitialActivation
         if(readActive().Identity!=a.Before)
             throw new InvalidOperationException("Committed activation configuration changed.");
     }
-    internal int Run(bool recovery)
+    internal int Run(bool recovery,bool committedOnly=false)
     {
         var a=approval.Read();
         var lockPath=Path.Combine(directory,"adc-host.lock");
@@ -98,6 +98,12 @@ internal sealed class AdcInitialActivation
         try
         {
             var r=Read(a);
+            if(committedOnly)
+            {
+                if(!recovery||r is not {Outcome:"activated",Released:true}||readActive().Identity!=a.Before)
+                    throw new InvalidOperationException("Automatic-start activation recovery requires released committed receipt.");
+                return Finish(a,r);
+            }
             if(r?.Outcome is not null)
             {
                 if(!recovery)throw new InvalidOperationException("Activation already terminal.");

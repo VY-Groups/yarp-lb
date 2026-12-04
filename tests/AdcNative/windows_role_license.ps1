@@ -304,6 +304,13 @@ try{
     Must ((Get-FileHash -LiteralPath $controllerKey).Hash -eq $controllerHash) 'Controller DPAPI identity changed'
     Controller @('verify') 78 $null # still refuses without independently imported quorum
     Write-Output 'ADC_WINDOWS_THREE_INDEPENDENT_LICENSE_IDENTITIES_AND_SCOPE_PASS'
+    Invoke-Dotnet @('build','control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj','-c','Release')
+    $env:GC_ADC_FINALIZER=(Resolve-Path -LiteralPath '.\ops\adc\Install-CommercialWindows.ps1').Path
+    $env:GC_ADC_FINALIZER_SOURCE=$env:GITHUB_SHA
+    $env:GC_ADC_FINALIZER_VERIFIER=$verifier
+    $env:GC_ADC_FINALIZER_VERIFIER_PIN=$verifierPin
+    $env:GC_ADC_FINALIZER_TRUST=$trust
+    $env:GC_ADC_FINALIZER_TRUST_PIN=$trustPin
     & python .\tests\AdcNative\windows_controller_quorum.py $fixture $scope
     Must ($LASTEXITCODE -eq 0) 'Real Windows controller quorum acceptance failed'
     Controller @('verify') 78 $null # all disposable Raft members have stopped

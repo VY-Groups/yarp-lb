@@ -134,12 +134,14 @@ internal static class AdcNativeDualEngineAcceptance
         AdcNativeServiceControl.Pin Pin(Engine engine,AdcNativeServiceControl.ProcessIdentity identity)=>
             new(AdcNativeServiceControl.Inspect(engine,timeout).DefinitionSha256,identity.ExecutablePath);
         var commercial=Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT");
-        if(activation&&(!separate||commercial is null||!OperatingSystem.IsLinux()))
-            throw new InvalidOperationException("Signed commissioned Linux activation fixture required.");
+        if(activation&&(!separate||commercial is null||
+            (OperatingSystem.IsWindows()&&Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_SIGNED_ACTIVATION")!="true")))
+            throw new InvalidOperationException("Signed commissioned activation fixture required.");
         AdcNativeServiceControl.Pin StoppedPin(Engine engine)
         {
             var observed=AdcNativeServiceControl.Inspect(engine,timeout);
-            if(observed.Pid!=0||observed.State is not ("inactive/dead" or "failed/failed"))
+            if(observed.Pid!=0||(OperatingSystem.IsWindows()?observed.State!="Stopped":
+                observed.State is not ("inactive/dead" or "failed/failed")))
                 throw new InvalidOperationException("Expected exact stopped activation baseline.");
             return new(observed.DefinitionSha256,observed.ConfiguredExecutablePath);
         }
@@ -182,14 +184,15 @@ internal static class AdcNativeDualEngineAcceptance
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300);
         if(commercial is not null)
         {
-            if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG") is null)
-                throw new InvalidOperationException("Commercial fixture requires real pinned Linux quorum.");
+            if(Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG") is null||
+                (OperatingSystem.IsWindows()&&(!separate||Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_SIGNED_ACTIVATION")!="true")))
+                throw new InvalidOperationException("Commercial fixture requires real pinned quorum.");
             var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
             void Write(string path,object value)
             {
-                using var stream=new FileStream(path,new FileStreamOptions{Mode=FileMode.CreateNew,
-                    Access=FileAccess.Write,Share=FileShare.None,
-                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite});
+                var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                using var stream=new FileStream(path,options);
                 JsonSerializer.Serialize(stream,value,json);stream.Flush(true);
             }
             var approvalPath=Path.Combine(secrets,"approval-"+sequence+".json");
@@ -225,8 +228,11 @@ internal static class AdcNativeDualEngineAcceptance
             }
             var lockPath=Path.Combine(journalDir,"adc-host.lock");
             if(!File.Exists(lockPath))
-                using(var file=new FileStream(lockPath,new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,
-                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite}))file.Flush(true);
+            {
+                var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                using var file=new FileStream(lockPath,options);file.Flush(true);
+            }
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
             Write(policyPath,new {schema=separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
@@ -240,13 +246,22 @@ internal static class AdcNativeDualEngineAcceptance
             {
                 var finalizing=activation&&command=="complete-initial-install";
                 var policyDigest=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
-                var info=new ProcessStartInfo(finalizing?"/bin/bash":"dotnet"){UseShellExecute=false};
+                var windows=OperatingSystem.IsWindows();
+                var info=new ProcessStartInfo(finalizing?(windows?Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe"):"/bin/bash"):"dotnet"){UseShellExecute=false};
+                if(finalizing&&windows)
+                    info.Environment["PSModulePath"]=string.Join(Path.PathSeparator,
+                        Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","Modules"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"WindowsPowerShell","Modules"));
                 string Required(string key)=>Environment.GetEnvironmentVariable(key)
                     ??throw new InvalidOperationException("Missing independently pinned finalizer fixture input.");
-                var arguments=finalizing?new[]{"-p",Required("GC_ADC_FINALIZER"),Required("GC_ADC_FINALIZER_SOURCE"),
+                var arguments=finalizing?(windows?new[]{"-NoProfile","-NonInteractive","-File",Required("GC_ADC_FINALIZER"),
+                    "-Finalize","-SourceCommit",Required("GC_ADC_FINALIZER_SOURCE"),"-ReleaseVerifier",Required("GC_ADC_FINALIZER_VERIFIER"),
+                    "-VerifierSha256",Required("GC_ADC_FINALIZER_VERIFIER_PIN"),"-ReleaseTrust",Required("GC_ADC_FINALIZER_TRUST"),
+                    "-ReleaseTrustSha256",Required("GC_ADC_FINALIZER_TRUST_PIN"),"-Policy",policyPath,"-PolicySha256",policyDigest}:
+                    new[]{"-p",Required("GC_ADC_FINALIZER"),Required("GC_ADC_FINALIZER_SOURCE"),
                     Required("GC_ADC_FINALIZER_VERIFIER"),Required("GC_ADC_FINALIZER_VERIFIER_PIN"),
-                    Required("GC_ADC_FINALIZER_TRUST"),Required("GC_ADC_FINALIZER_TRUST_PIN"),policyPath,policyDigest}:
-                    new[]{Path.Combine(separate&&OperatingSystem.IsLinux()?"/opt/gatewaycore/adc":commercial,"gateway","GatewayCoreYarp.dll"),
+                    Required("GC_ADC_FINALIZER_TRUST"),Required("GC_ADC_FINALIZER_TRUST_PIN"),policyPath,policyDigest}):
+                    new[]{Path.Combine(separate?(windows?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"GatewayCore","ADC"):"/opt/gatewaycore/adc"):commercial,"gateway","GatewayCoreYarp.dll"),
                         separate?"--adc-controller":"--adc-deploy",command,policyPath,policyDigest};
                 foreach(var arg in arguments)info.ArgumentList.Add(arg);
                 // The licensed controller owns its own installation identity
@@ -261,15 +276,16 @@ internal static class AdcNativeDualEngineAcceptance
                 // the very same protected policy and approved release pins.
                 if(finalizing)
                 {
-                    info.ArgumentList[4]=new string('0',64);
+                    var pinIndex=windows?Array.IndexOf(arguments,"-VerifierSha256")+1:4;
+                    info.ArgumentList[pinIndex]=new string('0',64);
                     using var rejected=Process.Start(info)??throw new InvalidOperationException("Finalizer did not start.");
                     if(!rejected.WaitForExit(30000)){rejected.Kill(true);throw new TimeoutException("Finalizer refusal deadline expired.");}
-                    Must(rejected.ExitCode==78,"finalizer refuses independently wrong verifier pin");
+                    Must(rejected.ExitCode==(windows?1:78),"finalizer refuses independently wrong verifier pin");
                     Must(Read(config).Identity==before.Identity&&StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,
                         "untrusted finalizer input preserves stopped baseline");
                     Must(!File.Exists(Path.Combine(journalDir,"adc-initial-activation-"+tx+".json")),
                         "untrusted release input never enters activation");
-                    info.ArgumentList[4]=Required("GC_ADC_FINALIZER_VERIFIER_PIN");
+                    info.ArgumentList[pinIndex]=Required("GC_ADC_FINALIZER_VERIFIER_PIN");
                     info.RedirectStandardOutput=true;
                 }
                 var health=command=="health";
@@ -284,11 +300,11 @@ internal static class AdcNativeDualEngineAcceptance
                     else
                     {
                         Console.WriteLine(observed);
-                        Must(observed.Split('\n').Any(line=>line.Trim()=="ADC_LINUX_SIGNED_INSTALL_FINALIZED "+Required("GC_ADC_FINALIZER_SOURCE"))==(child.ExitCode==0),
+                        Must(observed.Split('\n').Any(line=>line.Trim()==(windows?"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED ":"ADC_LINUX_SIGNED_INSTALL_FINALIZED ")+Required("GC_ADC_FINALIZER_SOURCE"))==(child.ExitCode==0),
                             "signed finalizer completion marker agrees with controller outcome");
                     }
                 }
-                return child.ExitCode;
+                return finalizing&&windows&&child.ExitCode==1?78:child.ExitCode;
             }
             if(activation)
             {
@@ -311,7 +327,9 @@ internal static class AdcNativeDualEngineAcceptance
                 {
                     Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"both native services restored to stopped baseline");
                 }
-                else AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
+                else AdcNativeServiceControl.VerifyIndependentRunning(
+                    AdcNativeServiceControl.BootState(Engine.Gateway,gatewayPin,timeout).Current,
+                    AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Current,timeout);
                 var activatedGateway=refused?null:Identity(Engine.Gateway);
                 var activatedL4=refused?null:Identity(Engine.L4);
                 Must(Operator("recover-activation")==expectedStatus&&File.ReadAllBytes(receiptFile).SequenceEqual(terminalBytes),
