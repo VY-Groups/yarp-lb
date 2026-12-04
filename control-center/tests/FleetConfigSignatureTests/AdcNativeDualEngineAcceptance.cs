@@ -406,6 +406,19 @@ internal static class AdcNativeDualEngineAcceptance
             var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
             Must(Operator("recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
                 "shipping terminal recovery is idempotent without service mutation");
+            if(separate)
+            {
+                var expectedProof=operation=="rollback"?"verify-runtime-before":"verify-runtime-after";
+                var wrongProof=operation=="rollback"?"verify-runtime-after":"verify-runtime-before";
+                var journalBytes=File.ReadAllBytes(receiptPath);
+                Must(Operator(expectedProof)==0,"licensed exact runtime proof confirms the terminal snapshot");
+                if(before.Identity!=after.Identity)
+                    Must(Operator(wrongProof)==78,"licensed runtime proof rejects the opposite snapshot");
+                Must(Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&Read(config).Identity==target.Identity&&
+                    File.ReadAllBytes(receiptPath).SequenceEqual(journalBytes),
+                    "runtime proof is read-only and leaves terminal fence evidence unchanged");
+                Console.WriteLine("ADC_LICENSED_EXACT_RUNTIME_PROOF_PASS");
+            }
             if(separate&&OperatingSystem.IsLinux()&&operation=="commit"&&sequence==6)
             {
                 // The shared UDP service group is live at this checkpoint.
