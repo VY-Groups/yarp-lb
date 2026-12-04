@@ -1,0 +1,200 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+internal static class AdcInitialActivationTests
+{
+    // Fault-injection doubles exercise the real durable transaction and
+    // receipt reader. They are not evidence of real SCM/systemd readiness.
+    private sealed class Fence:IAdcFenceTransport
+    {
+        internal int Acquires,Releases;
+        internal long Epoch;
+        internal bool LoseAcquire,LoseRelease,Partition;
+        internal string? Outcome;
+        public long Acquire(string tx,long minimum)
+        {
+            Acquires++;Epoch=minimum+1;
+            if(LoseAcquire){LoseAcquire=false;throw new IOException("lost acquisition reply");}
+            return Epoch;
+        }
+        public long Recover(string tx)=>Epoch>0?Epoch:throw new InvalidOperationException("no owner");
+        public void Assert(string tx,long epoch)
+        {if(Partition||epoch!=Epoch||epoch<=0)throw new InvalidOperationException("authority lost");}
+        public void Release(string tx,long epoch,string outcome)
+        {
+            Releases++;
+            if(Outcome==outcome)return;
+            Assert(tx,epoch);Outcome=outcome;Epoch=0;
+            if(LoseRelease){LoseRelease=false;throw new IOException("lost release reply");}
+        }
+    }
+    private sealed class Host: IAdcHostLifecycle
+    {
+        internal Action Require=()=>{};
+        internal bool Gateway,L4,FailStart,FailProbe,LoseDuringStart;
+        internal Fence Fence=null!;
+        internal readonly List<string> Calls=[];
+        public IDisposable AcquireAuthority()=>throw new InvalidOperationException();
+        public void RequireAuthority()=>Require();
+        public string ReadApprovedRevision()=>new string('A',64);
+        public void ValidateShippingConfigurations(AdcDeploymentBundle b)=>Require();
+        public bool GatewayStopped()=>!Gateway;
+        public bool L4Stopped()=>!L4;
+        public void StartL4(){Require();Calls.Add("start-l4");L4=true;}
+        public void StartGateway()
+        {
+            Require();Calls.Add("start-gateway");
+            if(LoseDuringStart){Fence.Partition=true;throw new InvalidOperationException("lost authority");}
+            if(FailStart)throw new InvalidOperationException("injected startup failure");
+            Gateway=true;
+        }
+        public void StopGateway(){Require();Calls.Add("stop-gateway");Gateway=false;}
+        public void StopL4(){Require();Calls.Add("stop-l4");L4=false;}
+        public (bool GatewayReady,bool L4Ready) Probe(AdcDeploymentBundle b)
+        {Require();return(Gateway&&!FailProbe,L4);}
+    }
+    private static void Must(bool ok,string text)
+    {if(!ok)throw new Exception("FAIL: "+text);Console.WriteLine("PASS: "+text);}
+    private static void Reject(Action action)
+    {try{action();}catch(Exception e) when(e is InvalidOperationException or InvalidDataException or IOException){return;}throw new Exception("FAIL: expected activation refusal");}
+    // Actual Raft transport, durable activation receipt and process interruption.
+    // Host markers are deliberately synthetic: this test does NOT establish
+    // commercial engine startup, authentication or native service acceptance.
+    private sealed class PersistentHost(string directory,Action require,bool interrupt):IAdcHostLifecycle
+    {
+        private string Marker(string name)=>Path.Combine(directory,name+".running");
+        private void Start(string name)
+        {
+            require();
+            using(var f=new FileStream(Marker(name),new FileStreamOptions{
+                Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None,
+                UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite}))
+            {f.WriteByte(1);f.Flush(true);}
+        }
+        public IDisposable AcquireAuthority()=>throw new InvalidOperationException("Coordinator owns authority.");
+        public void RequireAuthority()=>require();
+        public string ReadApprovedRevision()=>new string('A',64);
+        public void ValidateShippingConfigurations(AdcDeploymentBundle b)=>require();
+        public bool GatewayStopped()=>!File.Exists(Marker("gateway"));
+        public bool L4Stopped()=>!File.Exists(Marker("l4"));
+        public void StartL4()
+        {
+            Start("l4");
+            if(interrupt)Environment.Exit(79); // Actual abrupt process exit; no finally or rollback.
+        }
+        public void StartGateway()=>Start("gateway");
+        public void StopGateway(){require();File.Delete(Marker("gateway"));}
+        public void StopL4(){require();File.Delete(Marker("l4"));}
+        public (bool GatewayReady,bool L4Ready) Probe(AdcDeploymentBundle b)
+        {require();return(!GatewayStopped(),!L4Stopped());}
+    }
+    internal static int RunLive(string operation,string config,string directory)
+    {
+        if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+           Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
+           !Path.IsPathFullyQualified(directory))
+            throw new InvalidOperationException("Disposable hosted live activation fence fixture only.");
+        var tx=Path.GetFileName(directory) switch
+        {
+            "adc-initial-live-interrupted"=>"rollout_314159265358979323846264",
+            "adc-initial-live-success"=>"rollout_271828182845904523536028",
+            _=>throw new InvalidDataException("Unknown fixture directory.")
+        };
+        var revision=new string('A',64);
+        var rows=new AdcListenerPlan.Entry[]{
+            new("gateway-http","127.0.0.1",18080,"HTTP"),new("gateway-https","127.0.0.1",18443,"HTTPS"),
+            new("gateway-admin","127.0.0.2",19443,"ADMIN"),new("gateway-metrics","127.0.0.2",19444,"METRICS")};
+        AdcDeploymentBundle Make(int port)=>new(
+            JsonSerializer.SerializeToUtf8Bytes(new AdcListenerPlan.Document(1,[..rows,new("tcp","127.0.0.1",port,"TCP")]),new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+            Encoding.UTF8.GetBytes("{}"),
+            Encoding.UTF8.GetBytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":"+port+"}],\"Udp\":[]}"),
+            revision,Encoding.UTF8.GetBytes("{}"));
+        var before=Make(19000);var after=Make(19001);
+        var doc=new AdcHostApproval.Document(3,"adc-live-activation",tx,1,0,revision,before.Identity,after.Identity,[]);
+        var bytes=JsonSerializer.SerializeToUtf8Bytes(doc,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        var path=Path.Combine(directory,"approval.json");
+        if(operation=="init")
+        {
+            if(Directory.Exists(directory))throw new InvalidOperationException("Existing activation fixture.");
+            Directory.CreateDirectory(directory,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+            foreach(var (file,contents) in new[]{(path,bytes),(Path.Combine(directory,"adc-host.lock"),new byte[]{0})})
+            {
+                using var stream=new FileStream(file,new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,
+                    Share=FileShare.None,UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite});
+                stream.Write(contents);stream.Flush(true);
+            }
+            return 0;
+        }
+        if(operation is not ("interrupt" or "success" or "recover"))
+            throw new ArgumentException("Unknown activation fixture operation.");
+        var pin=Convert.ToHexString(SHA256.HashData(bytes));
+        var approval=new AdcHostApproval(path,pin);
+        using var quorum=FleetQuorum.Open(config,true)??throw new InvalidOperationException("No live quorum.");
+        var activation=new AdcInitialActivation(directory,pin,quorum.Scope,approval,new AdcRaftFence(quorum),
+            require=>new PersistentHost(directory,require,operation=="interrupt"),()=>before,
+            ()=>{
+                if(!File.Exists(Path.Combine(directory,"gateway.running"))||!File.Exists(Path.Combine(directory,"l4.running")))
+                    throw new InvalidOperationException("Fixture host not running.");
+            });
+        return activation.Run(operation=="recover");
+    }
+    internal static void Run()
+    {
+        foreach(var scenario in new[]{"success","startup","readiness","partition","lost-acquire","lost-release"})
+        {
+            var root=Path.Combine(Path.GetTempPath(),"adc-initial-test-"+Guid.NewGuid().ToString("N"));
+            var dir=root;
+            if(OperatingSystem.IsWindows()){dir=Path.Combine(root,"ControlPlane");WindowsStateProtection.InitializeStateDirectory(root,dir);}
+            else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+            try
+            {
+                var revision=new string('A',64);
+                var rows=new AdcListenerPlan.Entry[]{
+                    new("gateway-http","127.0.0.1",18080,"HTTP"),new("gateway-https","127.0.0.1",18443,"HTTPS"),
+                    new("gateway-admin","127.0.0.2",19443,"ADMIN"),new("gateway-metrics","127.0.0.2",19444,"METRICS")};
+                AdcDeploymentBundle Make(int port)=>new(
+                    JsonSerializer.SerializeToUtf8Bytes(new AdcListenerPlan.Document(1,[..rows,new("tcp","127.0.0.1",port,"TCP")]),new JsonSerializerOptions(JsonSerializerDefaults.Web)),
+                    Encoding.UTF8.GetBytes("{}"),
+                    Encoding.UTF8.GetBytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":"+port+"}],\"Udp\":[]}"),
+                    revision,Encoding.UTF8.GetBytes("{}"));
+                var before=Make(19000);var after=Make(19001);
+                var tx="rollout_0123456789ABCDEF01234567";
+                var approval=new AdcHostApproval.Document(3,"node",tx,1,12,revision,before.Identity,after.Identity,[]);
+                var bytes=JsonSerializer.SerializeToUtf8Bytes(approval,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                var path=Path.Combine(dir,"approval.json");File.WriteAllBytes(path,bytes);
+                var lockPath=Path.Combine(dir,"adc-host.lock");File.WriteAllBytes(lockPath,[0]);
+                if(OperatingSystem.IsLinux())foreach(var file in new[]{path,lockPath})File.SetUnixFileMode(file,UnixFileMode.UserRead|UnixFileMode.UserWrite);
+                var pin=Convert.ToHexString(SHA256.HashData(bytes));
+                var a=new AdcHostApproval(path,pin);
+                var f=new Fence{LoseAcquire=scenario=="lost-acquire",LoseRelease=scenario=="lost-release"};
+                var h=new Host{Fence=f,FailStart=scenario=="startup",FailProbe=scenario=="readiness",LoseDuringStart=scenario=="partition"};
+                AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>before,()=>{});
+                Reject(()=>Open().Run(true));
+                Must(f.Acquires==0,"activation recovery cannot acquire an absent transaction");
+                if(scenario is "success" or "startup" or "readiness")
+                {
+                    var success=scenario=="success";
+                    Must(Open().Run(false)==(success?0:78),"activation result "+scenario);
+                    Must(h.Gateway==success&&h.L4==success&&f.Outcome==(success?"activated":"rolled-back"),"exact terminal service baseline "+scenario);
+                    var count=h.Calls.Count;
+                    Must(Open().Run(true)==(success?0:78)&&h.Calls.Count==count,"terminal recovery does not repeat service mutations "+scenario);
+                }
+                else
+                {
+                    Reject(()=>Open().Run(false));
+                    if(scenario=="partition")Must(h.L4&&!h.Gateway&&f.Releases==0,"partition retains fence and refuses unfenced rollback");
+                    if(scenario=="lost-acquire")Must(h.Calls.Count==0,"ambiguous acquisition cannot start services");
+                    f.Partition=false;
+                    var calls=h.Calls.Count;
+                    var committed=scenario=="lost-release";
+                    Must(Open().Run(true)==(committed?0:78),"recover exact activation owner "+scenario);
+                    Must(f.Acquires==1&&h.Gateway==committed&&h.L4==committed,"recovery does not reacquire and restores expected baseline "+scenario);
+                    if(committed)Must(h.Calls.Count==calls,"lost completion reply retries release only");
+                }
+                Reject(()=>Open().Run(false));
+            }
+            finally{Directory.Delete(root,true);}
+        }
+    }
+}

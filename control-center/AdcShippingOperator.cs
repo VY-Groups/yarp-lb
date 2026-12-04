@@ -24,7 +24,7 @@ internal static class AdcShippingOperator
         BundleFiles Active,BundleFiles Candidate,string GrantFile,
         AdcNativeServiceControl.Pin GatewayService,AdcNativeServiceControl.Pin L4Service,
         Dictionary<string,string> SigningKeys,ManagementFiles Management,
-        ProbeFile[] BeforeProbes,ProbeFile[] AfterProbes,bool AllowPublicL4);
+        ProbeFile[] BeforeProbes,ProbeFile[] AfterProbes,bool AllowPublicL4,string? Purpose=null);
 
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
@@ -110,9 +110,12 @@ internal static class AdcShippingOperator
 
     internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false)
     {
-        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities"))
+        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
+        var activation=args[1] is "activate" or "recover-activation";
+        if(activation?(!requireProvisioned||cfg.Schema!=2||cfg.Purpose!="initial-activation"):cfg.Purpose is not null)
+            throw new InvalidDataException("Dedicated initial-activation policy required; cannot reuse deployment approval.");
         if((requireProvisioned&&cfg.Schema!=2)||cfg.Schema is not (1 or 2) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
             cfg.SigningKeys.Any(x=>x.Key!=FleetConfigSignature.KeyIdFromPublicKey(x.Value)) ||
             cfg.Active is null||cfg.Candidate is null||cfg.Management is null||cfg.Approval is null||
@@ -166,6 +169,31 @@ internal static class AdcShippingOperator
             AdcProtocolReadiness Select(AdcDeploymentBundle b)=>
                 b.Identity==approved.Before?beforeProbes:b.Identity==approved.After?afterProbes:
                     throw new InvalidDataException("Unapproved readiness snapshot.");
+            if(activation)
+            {
+                // Fresh activation consumes its own exact signed transaction;
+                // no prior live deployment journal may exist.
+                if(new AdcDeploymentJournal(cfg.JournalDirectory).Read() is not null)
+                    throw new InvalidOperationException("Existing deployment requires upgrade lifecycle, not fresh activation.");
+                AdcDeploymentBundle Active()=>Bundle(cfg.Active,approved.ApprovedRevision,provisioned);
+                if(args[1]=="activate")
+                {
+                    var before=Active();var after=Bundle(cfg.Candidate,approved.ApprovedRevision);
+                    if(before.Identity!=approved.Before||after.Identity!=approved.After)
+                        throw new InvalidDataException("Initial activation approval snapshot differs.");
+                    var grant=Parse<FleetConfigSignature.SignedV2>(Read(cfg.GrantFile,16384));
+                    if(grant.Sequence!=approved.Sequence||
+                        !AdcDeploymentAuthorization.Verify(cfg.SigningKeys,approved.Transaction,cfg.Node,before,after,grant,
+                            DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                        throw new InvalidDataException("Initial activation grant refused.");
+                    beforeProbes.RequireCoverage(before.Plan);
+                }
+                var initial=new AdcInitialActivation(cfg.LockDirectory,args[3],quorum.Scope,approval,new AdcRaftFence(quorum),
+                    require=>new AdcNativeHostLifecycle(new AdcActivationHostPolicy(approval,require,beforeProbes,management,
+                        GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4),cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
+                    Active,()=>AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)));
+                return initial.Run(args[1]=="recover-activation");
+            }
             var policy=new AdcProtectedHostPolicy(approval,quorum,cfg.LockDirectory,Select,management,
                 GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1]=="recover");
             var runtime=new AdcProtectedDeployment(approval,policy,cfg.JournalDirectory,cfg.BackupDirectory,
