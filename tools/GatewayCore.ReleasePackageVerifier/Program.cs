@@ -2,7 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using GatewayCore.Licensing;
 
-if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc" or "prepare-linux-exchange" or "prepare-windows-exchange") ||
+if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-private-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc" or "prepare-linux-exchange" or "prepare-windows-exchange") ||
       (args.Length == 6 && args[0] is "stage-adc" or "backup-installed-adc") ||
       (args.Length == 6 && args[0] is "select-adc" or "rollback-adc") ||
       (args.Length == 7 && args[0] is "exchange-linux-adc" or "exchange-windows-adc" or "verify-exchange-pair")))
@@ -168,6 +168,11 @@ try
                 PackageStage.VerifyInstalledLinuxTree(root);
             }
             else throw new PlatformNotSupportedException();
+        }
+        if(args[0]=="verify-private-adc")
+        {
+            PackageStage.RequirePrivateDirectory(root,false);
+            PackageStage.VerifyProtectedTree(root);
         }
         VerifyPayload(root);
         Console.WriteLine("ADC_RELEASE_PACKAGES_VERIFIED " + commit);
