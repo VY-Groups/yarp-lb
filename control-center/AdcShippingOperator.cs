@@ -133,10 +133,13 @@ internal static class AdcShippingOperator
         var bundle=Bundle(cfg.Active,approved.ApprovedRevision,storage);
         if(bundle.Identity!=approved.Before&&bundle.Identity!=approved.After)
             throw new InvalidDataException("Active configuration is not covered by approved health inspection.");
-        var native=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.L4,cfg.L4Service,()=>{},timeout);
-        var gateway=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,()=>{},timeout);
+        var initial=cfg.Purpose=="initial-activation";
+        var l4Pin=initial?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,timeout).Current:cfg.L4Service;
+        var gatewayPin=initial?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,timeout).Current:cfg.GatewayService;
+        var native=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.L4,l4Pin,()=>{},timeout);
+        var gateway=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.Gateway,gatewayPin,()=>{},timeout);
         var l=native.RunningIdentity();var g=gateway.RunningIdentity();
-        AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,timeout);
+        AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
         var report=Parse<HealthReport>(OperatingSystem.IsWindows()?AdcProvisionedActiveStorage.ReadWindowsRoleHealth():
             Encoding.UTF8.GetBytes(AdcNativeServiceControl.Run("/usr/sbin/runuser",
                 ["-u","gateway-l4","--","/usr/bin/env","-i","PATH=/usr/bin:/bin",binary,"--adc-role-health",quorum.Scope],timeout)));
@@ -250,8 +253,9 @@ internal static class AdcShippingOperator
         AdcProvisionedActiveStorage? provisioned=null;
         if(cfg.Schema==2)
         {
-            var gatewayPin=boot?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
-            var l4Pin=boot?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
+            var allowBootMode=boot||(health&&cfg.Purpose=="initial-activation");
+            var gatewayPin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
+            var l4Pin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
             var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30));
             if(requireProvisioned)
             {

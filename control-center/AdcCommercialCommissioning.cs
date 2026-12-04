@@ -195,6 +195,35 @@ internal static class AdcCommercialCommissioning
                     _=Scope(license);
                     return AdcShippingOperator.Run(["--adc-deploy","enable-boot",installPolicy,installDigest],quorum,requireProvisioned:true);
                 }
+            // Foreground periodic collector under the permanent controller
+            // identity. Each sample reopens the licensed authority and pinned
+            // policy. No cached entitlement or automatic login on expiry.
+            case ["--adc-controller","health-watch",var watchPolicy,var watchDigest]:
+                using(var stop=new CancellationTokenSource())
+                {
+                    ConsoleCancelEventHandler cancel=(_,e)=>{e.Cancel=true;stop.Cancel();};
+                    Console.CancelKeyPress+=cancel;
+                    try
+                    {
+                        while(!stop.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                using var license=OpenLicense();
+                                using var quorum=OpenQuorum(Scope(license),false);
+                                if(AdcShippingOperator.Run(["--adc-deploy","health",watchPolicy,watchDigest],quorum,requireProvisioned:true)!=0)
+                                    Console.Error.WriteLine("ADC_HEALTH_SAMPLE_REFUSED");
+                            }
+                            catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or
+                                InvalidOperationException or JsonException or CryptographicException or ArgumentException or
+                                System.ComponentModel.Win32Exception or TimeoutException)
+                            {Console.Error.WriteLine("ADC_HEALTH_SAMPLE_REFUSED "+e.GetType().Name);}
+                            if(stop.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)))break;
+                        }
+                    }
+                    finally{Console.CancelKeyPress-=cancel;}
+                }
+                break;
             case ["--adc-controller","health",var healthPolicy,var healthDigest]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),false))

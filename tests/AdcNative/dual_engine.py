@@ -838,6 +838,17 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             except urllib.error.HTTPError as exc:
                 if exc.code not in (401,403):raise RuntimeError("Unexpected health authorization refusal") from None
                 exc.close()
+            linked=[x for x in view["sharedMembers"] if x["listener"]=="udp" and x["protocol"]=="UDP"]
+            if (len(linked)!=1 or linked[0]["clusterId"]!="backend" or linked[0]["serviceGroup"]!="shared" or
+                linked[0]["port"]!=backend.server_port or linked[0]["l4Status"]!="healthy" or
+                not linked[0]["destinationId"] or linked[0]["l7ActiveHealth"] not in ("Healthy","Unhealthy","Unknown") or
+                linked[0]["l7PassiveHealth"] not in ("Healthy","Unhealthy","Unknown")):
+                raise RuntimeError("Cross-engine health join failed to bind shared endpoint and actual YARP health")
+            runtime=admin_call("GET","/admin/api/runtime/destinations")
+            live=next(d for c in runtime["clusters"] if c["clusterId"]==linked[0]["clusterId"]
+                      for d in c["destinations"] if d["destinationId"]==linked[0]["destinationId"])
+            if linked[0]["l7ActiveHealth"]!=live["activeHealth"] or linked[0]["l7PassiveHealth"]!=live["passiveHealth"]:
+                raise RuntimeError("Joined L7 evidence differs from actual local YARP state")
             print("ADC_AUTHENTICATED_CONTROLLER_HEALTH_DASHBOARD_PASS",flush=True)
         print("ADC_NATIVE_SHARED_OBJECT_CREATE_PASS",flush=True)
         shared_candidate(3,backend.server_port)

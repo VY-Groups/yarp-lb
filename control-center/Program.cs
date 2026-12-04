@@ -2732,7 +2732,7 @@ app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateL
 // A sanitized controller snapshot is read-only and has a short freshness
 // bound. The Gateway never reads the private L4 state, nor launches an
 // elevated controller from an HTTP request.
-app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx) =>
+app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx,IProxyStateLookup lookup) =>
 {
     ctx.Response.Headers.CacheControl="no-store";
     if(!adcManaged||isolatedListeners?.UnifiedPlan is not { } plan||!isolatedListeners.OnAdmin(ctx))
@@ -2743,7 +2743,8 @@ app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx) =>
         var row=doc.RootElement;
         var observed=row.GetProperty("observedUtc").GetDateTimeOffset();
         var now=DateTimeOffset.UtcNow;
-        var loaded=deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,File.ReadAllBytes(configPath));
+        var configBytes=File.ReadAllBytes(configPath);
+        var loaded=deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,configBytes);
         if(row.GetProperty("schema").GetInt32()!=1||loaded is null||
             row.GetProperty("gatewayConfigSha256").GetString()!=loaded||
             row.GetProperty("planSha256").GetString()!=plan.Fingerprint()||
@@ -2751,7 +2752,43 @@ app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx) =>
             observed>now.AddSeconds(1)||observed<now.AddSeconds(-30)||
             !row.GetProperty("gatewayAuthenticatedReady").GetBoolean())
             return Results.Ok(new{available=false,reason="Controller health snapshot is stale or no longer matches this Gateway."});
-        return Results.Ok(new{available=true,snapshot=row.Clone()});
+
+        // Join the actual in-memory L7 states to the approved shared group
+        // endpoints. Never infer HTTP health from a successful UDP/TCP probe.
+        var proxy=ParseConfigSnapshot(configBytes)["ReverseProxy"] as JsonObject
+            ??throw new InvalidDataException("Missing active reverse proxy.");
+        var bindings=proxy[FleetAdcContract.CrossEngineStorageKey] as JsonObject??new JsonObject();
+        var clusters=lookup.GetClusters().ToDictionary(c=>c.ClusterId,StringComparer.Ordinal);
+        var shared=new List<object>();
+        foreach(var member in row.GetProperty("members").EnumerateArray())
+        {
+            var listener=member.GetProperty("listener").GetString();
+            var protocol=member.GetProperty("protocol").GetString();
+            if(listener is null||bindings[listener] is not JsonObject binding||
+                binding["Protocol"]?.GetValue<string>()!=protocol)continue;
+            var clusterId=binding["Cluster"]!.GetValue<string>();
+            var group=binding["ServiceGroup"]!.GetValue<string>();
+            var host=member.GetProperty("host").GetString();
+            var port=member.GetProperty("port").GetInt32();
+            var configured=proxy["Clusters"]?[clusterId]?["Destinations"] as JsonObject;
+            var matches=configured?.Where(d=>Uri.TryCreate(d.Value?["Address"]?.GetValue<string>(),
+                UriKind.Absolute,out var endpoint)&&endpoint.Host==host&&endpoint.Port==port).ToArray();
+            var destinationId=matches is {Length:1}?matches[0].Key:null;
+            var active="Unknown";var passive="Unknown";
+            if(destinationId is not null&&clusters.TryGetValue(clusterId,out var cluster)&&
+                cluster.Destinations.TryGetValue(destinationId,out var destination))
+            {
+                active=destination.Health.Active.ToString();
+                passive=destination.Health.Passive.ToString();
+            }
+            shared.Add(new{listener,protocol,clusterId,serviceGroup=group,destinationId,host,port,
+                l4Status=member.GetProperty("status").GetString(),l4ObservedUtc=member.GetProperty("observedUtc").Clone(),
+                l7ActiveHealth=active,l7PassiveHealth=passive});
+        }
+        if(!File.ReadAllBytes(configPath).AsSpan().SequenceEqual(configBytes)||
+            deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,configBytes)!=loaded)
+            return Results.Ok(new{available=false,reason="Gateway configuration changed during health inspection."});
+        return Results.Ok(new{available=true,snapshot=row.Clone(),sharedMembers=shared,l7ObservedUtc=DateTimeOffset.UtcNow});
     }
     catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or
         InvalidOperationException or JsonException or ArgumentException or KeyNotFoundException or FormatException or

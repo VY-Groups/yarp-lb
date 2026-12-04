@@ -859,10 +859,13 @@ function crossEnginePanel() {
 function wireCrossEnginePanel() {
     const healthButton = document.getElementById('cross-engine-health-refresh');
     const healthOutput = document.getElementById('cross-engine-health-output');
-    if (healthButton && healthOutput)
-        healthButton.onclick = async () => {
-            const generation = authGeneration;
-            healthOutput.textContent = 'Loading verified controller snapshot…';
+    if (healthButton && healthOutput) {
+        const generation = authGeneration;
+        let busy = false;
+        const refresh = async () => {
+            if (busy || generation !== authGeneration || !healthOutput.isConnected)
+                return;
+            busy = true;
             try {
                 const reply = await api('/admin/api/adc-runtime-health');
                 if (generation !== authGeneration || !healthOutput.isConnected)
@@ -872,14 +875,28 @@ function wireCrossEnginePanel() {
                     return;
                 }
                 const snapshot = reply.snapshot;
-                const members = Array.isArray(snapshot.members) ? snapshot.members : [];
-                healthOutput.textContent = ['Controller snapshot: ' + String(snapshot.observedUtc), 'Gateway authenticated readiness: verified at snapshot time', ...members.map((row) => [row.protocol, row.listener, row.host + ':' + row.port, row.status, row.observedUtc || 'no observation'].join(' · '))].join('\n');
+                const members = Array.isArray(reply.sharedMembers) ? reply.sharedMembers : [];
+                healthOutput.textContent = ['L4 controller snapshot: ' + String(snapshot.observedUtc), 'L7 runtime snapshot: ' + String(reply.l7ObservedUtc || 'unknown'), 'Shared member states (independent probes):', ...members.map((row) => [row.protocol, row.listener, row.host + ':' + row.port, 'L4: ' + row.l4Status, 'L7 active: ' + row.l7ActiveHealth, 'L7 passive: ' + row.l7PassiveHealth, row.l4ObservedUtc || 'no L4 observation'].join(' · ')), ...(members.length ? [] : ['No linked member evidence.'])].join('\n');
             }
             catch {
                 if (generation === authGeneration && healthOutput.isConnected)
                     healthOutput.textContent = 'Verified controller health unavailable.';
             }
+            finally {
+                busy = false;
+            }
         };
+        healthButton.onclick = () => { void refresh(); };
+        const poll = () => {
+            if (generation !== authGeneration || !healthOutput.isConnected)
+                return;
+            void refresh().finally(() => {
+                if (generation === authGeneration && healthOutput.isConnected)
+                    setTimeout(poll, 5000);
+            });
+        };
+        poll();
+    }
     const form = document.getElementById('cross-engine-draft');
     if (!form)
         return;
