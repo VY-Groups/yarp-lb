@@ -203,17 +203,20 @@ internal static class AdcShippingOperator
 
     internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false)
     {
-        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after"))
+        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
         var health=args[1]=="health";
-        var runtimeProof=args[1] is "verify-runtime-before" or "verify-runtime-after";
-        if((health||runtimeProof)&&!requireProvisioned)
+        var migration=args[1] is "prepare-migration" or "migrate-state" or "recover-migration";
+        var preparing=args[1]=="prepare-migration";
+        var runtimeProof=preparing||args[1] is "verify-runtime-before" or "verify-runtime-after";
+        if((health||runtimeProof||migration)&&!requireProvisioned)
             throw new InvalidOperationException("Licensed controller health inspection required.");
         var rebootProof=args[1]=="verify-reboot";
         var boot=rebootProof||args[1] is "enable-boot" or "recover-boot";
         var activation=boot||args[1] is "activate" or "recover-activation";
-        if(health||runtimeProof ? (cfg.Schema!=2||cfg.Purpose is not (null or "initial-activation")) :
+        if(migration ? (cfg.Schema!=2||cfg.Purpose!="customer-state-migration") :
+            health||runtimeProof ? (cfg.Schema!=2||cfg.Purpose is not (null or "initial-activation" or "customer-state-migration")) :
             activation?(!requireProvisioned||cfg.Schema!=2||cfg.Purpose!="initial-activation"):cfg.Purpose is not null)
             throw new InvalidDataException("Dedicated initial-activation policy required; cannot reuse deployment approval.");
         if((requireProvisioned&&cfg.Schema!=2)||cfg.Schema is not (1 or 2) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
@@ -245,6 +248,8 @@ internal static class AdcShippingOperator
         var approved=approval.Read();
         if(approved.Schema!=3||approved.Node!=cfg.Node)
             throw new InvalidDataException("Node-bound four-file approval required.");
+        var migrationPreparation=migration?new AdcCustomerMigrationPreparation(cfg.BackupDirectory,args[3],quorum.Scope,approval):null;
+        if(migration&&!preparing)migrationPreparation!.RequirePrepared();
         if(args[1]=="verify-identities")
         {
             AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
@@ -302,7 +307,8 @@ internal static class AdcShippingOperator
                 using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC runtime proof lock",requireSingleLink:true)){}
                 using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
                 Majority();
-                var expected=args[1]=="verify-runtime-before"?approved.Before:approved.After;
+                var beforeProof=preparing||args[1]=="verify-runtime-before";
+                var expected=beforeProof?approved.Before:approved.After;
                 var observed=Bundle(cfg.Active,approved.ApprovedRevision,provisioned);
                 if(observed.Identity!=expected)throw new InvalidDataException("Active snapshot differs from the requested runtime proof.");
                 var gPin=cfg.Purpose=="initial-activation"?AdcNativeServiceControl.BootState(
@@ -315,7 +321,7 @@ internal static class AdcShippingOperator
                 var gateway=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.Gateway,gPin,Majority,timeout);
                 var l4=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.L4,lPin,Majority,timeout);
                 var g=gateway.RunningIdentity();var l=l4.RunningIdentity();
-                var probes=args[1]=="verify-runtime-before"?beforeProbes:afterProbes;
+                var probes=beforeProof?beforeProbes:afterProbes;
                 probes.RequireCoverage(observed.Plan);
                 var runtimePolicy=new AdcActivationHostPolicy(approval,Majority,probes,management,
                     GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4);
@@ -329,7 +335,30 @@ internal static class AdcShippingOperator
                 _=approval.Read(); // independently pinned approval must remain readable
                 AdcNativeServiceControl.VerifyIndependentRunning(gPin,lPin,timeout);
                 Majority();
-                Console.WriteLine("ADC_LICENSED_RUNTIME_VERIFIED "+(args[1]=="verify-runtime-before"?"before":"after"));
+                if(preparing)
+                {
+                    var candidate=Bundle(cfg.Candidate,approved.ApprovedRevision);
+                    var grant=Parse<FleetConfigSignature.SignedV2>(Read(cfg.GrantFile,16384));
+                    void RequireUnchanged()
+                    {
+                        Majority();
+                        if(Bundle(cfg.Active,approved.ApprovedRevision,provisioned).Identity!=approved.Before||
+                           Bundle(cfg.Candidate,approved.ApprovedRevision).Identity!=approved.After||
+                           gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l||grant.Sequence!=approved.Sequence||
+                           !AdcDeploymentAuthorization.Verify(cfg.SigningKeys,approved.Transaction,cfg.Node,observed,candidate,grant,
+                               DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                            throw new InvalidOperationException("Migration approval, baseline or live identity changed.");
+                        _=approval.Read();
+                    }
+                    RequireUnchanged();
+                    approval.RequireGatewayTransition(observed,candidate);
+                    var candidatePolicy=new AdcActivationHostPolicy(approval,Majority,afterProbes,management,
+                        GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4);
+                    new AdcNativeHostLifecycle(candidatePolicy,gPin,lPin,timeout).ValidateShippingConfigurations(candidate);
+                    migrationPreparation!.Prepare(observed,RequireUnchanged);
+                    Console.WriteLine("ADC_CUSTOMER_MIGRATION_PREPARED");
+                }
+                else Console.WriteLine("ADC_LICENSED_RUNTIME_VERIFIED "+(beforeProof?"before":"after"));
                 return 0;
             }
             if(activation)
@@ -387,12 +416,12 @@ internal static class AdcShippingOperator
                 return initial.Run(args[1]=="recover-activation",committedOnlyRecovery);
             }
             var policy=new AdcProtectedHostPolicy(approval,quorum,cfg.LockDirectory,Select,management,
-                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1]=="recover");
+                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1] is "recover" or "recover-migration");
             var runtime=new AdcProtectedDeployment(approval,policy,cfg.JournalDirectory,cfg.BackupDirectory,
                 cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,cfg.Node,
                 cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30),provisioned);
             AdcDeploymentJournal.State state;
-            if(args[1]=="deploy")
+            if(args[1] is "deploy" or "migrate-state")
             {
                 var before=Bundle(cfg.Active,approved.ApprovedRevision,provisioned);
                 var after=Bundle(cfg.Candidate,approved.ApprovedRevision);
@@ -418,7 +447,7 @@ internal static class AdcShippingOperator
             }
             else state=runtime.Recover(approved.Transaction,approved.Sequence,
                 ()=> (Bundle(cfg.Active,approved.ApprovedRevision,provisioned),Bundle(cfg.Candidate,approved.ApprovedRevision)));
-            Console.WriteLine("ADC_DEPLOYMENT_"+state.Phase.ToString().ToUpperInvariant());
+            Console.WriteLine((migration?"ADC_CUSTOMER_MIGRATION_":"ADC_DEPLOYMENT_")+state.Phase.ToString().ToUpperInvariant());
             return state.Phase is AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack?0:78;
         }
         finally{foreach(var cert in owned)cert.Dispose();}
