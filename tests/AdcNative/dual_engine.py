@@ -703,6 +703,64 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 raise RuntimeError("Disposable relay state not restored")
             print("ADC_LICENSED_SIGNED_INSTALL_INTERACTIVE_OTP_ROLLBACK_PASS",flush=True)
         if licensed_windows:
+            # A real enterprise policy requiring interactive federation
+            # must reject this existing non-recovery administrator before
+            # issuing any session. No token is minted or IdP contacted for
+            # the local-login refusal; shared revocation Redis is optional
+            # for this test and is not replaced by a fake authority.
+            import winreg
+            oidc=engine_secrets/"disposable-oidc.json"
+            client_secret=engine_secrets/"disposable-oidc-client.secret"
+            if oidc.exists() or client_secret.exists():
+                raise RuntimeError("Unexpected existing SSO fixture inputs")
+            audit_file=engine_state/"admin-audit.jsonl"
+            def denied_count():
+                return sum(1 for line in audit_file.read_text(encoding="utf-8").splitlines()
+                           if json.loads(line).get("action")=="ENTERPRISE_LOCAL_LOGIN_DENIED")
+            before_denied=denied_count()
+            approved_bytes={name:f.read_bytes() for name,f in active.items()}
+            before_users=users_file.read_bytes()
+            for name in names:
+                if native("stop",name).returncode:raise RuntimeError("SSO stopped baseline unavailable")
+            for name in names:wait(lambda n=name:stopped(n),"SSO stopped baseline "+name)
+            service_key=r"SYSTEM\CurrentControlSet\Services\GatewayCoreYarp"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,service_key,0,winreg.KEY_QUERY_VALUE|winreg.KEY_SET_VALUE) as key:
+                previous,kind=winreg.QueryValueEx(key,"Environment")
+                if kind!=winreg.REG_MULTI_SZ or any(v.startswith("GATEWAY_OIDC_") for v in previous):
+                    raise RuntimeError("Unexpected existing SSO service configuration")
+                try:
+                    with client_secret.open("x",encoding="utf-8") as output:output.write(secrets.token_hex(32))
+                    with oidc.open("x",encoding="utf-8") as output:
+                        json.dump({"Issuer":"https://idp.example.invalid","ClientId":"adc-disposable",
+                                   "ClientSecretFile":str(client_secret),"ManagementOrigin":admin_base,
+                                   "RequiredAcr":"urn:fixture:mfa","RequiredAmr":"fido2",
+                                   "BreakGlassUsername":"recovery_admin",
+                                   "Accounts":[{"Subject":"native-ci-subject","Username":approved_input["username"],
+                                                "Group":"adc-admins","Role":"Administrator"}]},output)
+                    for path in (oidc,client_secret):
+                        run([pathlib.Path(os.environ["SystemRoot"])/"System32/icacls.exe",path,"/setowner","*S-1-5-32-544"])
+                    desired=previous+["GATEWAY_OIDC_CONFIG_FILE="+str(oidc)]
+                    winreg.SetValueEx(key,"Environment",0,winreg.REG_MULTI_SZ,desired)
+                    if winreg.QueryValueEx(key,"Environment")[0]!=desired:
+                        raise RuntimeError("SSO service definition readback differs")
+                    # The signed transaction pins the new exact native
+                    # definition and must reach actual authenticated readiness,
+                    # then record rollback when the local login is refused.
+                    activate("activation-rollback",104,approved_input)
+                    if denied_count()<=before_denied:
+                        raise RuntimeError("Installer refusal did not reach actual enterprise local-login denial")
+                    if not all(stopped(name) for name in names):
+                        raise RuntimeError("SSO refusal left a service running")
+                    if any(active[n].read_bytes()!=v for n,v in approved_bytes.items()) or users_file.read_bytes()!=before_users:
+                        raise RuntimeError("SSO refusal changed approved files or administrator inventory")
+                    print("ADC_WINDOWS_SIGNED_INSTALL_ENTERPRISE_SSO_ROLLBACK_PASS",flush=True)
+                finally:
+                    if not all(stopped(name) for name in names):
+                        raise RuntimeError("SSO fixture stopped state unconfirmed; preserve protected inputs")
+                    winreg.SetValueEx(key,"Environment",0,winreg.REG_MULTI_SZ,previous)
+                    if winreg.QueryValueEx(key,"Environment")[0]!=previous:
+                        raise RuntimeError("SSO fixture definition restoration failed")
+                    oidc.unlink(missing_ok=True);client_secret.unlink(missing_ok=True)
             print("ADC_WINDOWS_SIGNED_NATIVE_RAFT_ACTIVATION_PASS",flush=True)
             raise SystemExit(0)
         del approved_input
