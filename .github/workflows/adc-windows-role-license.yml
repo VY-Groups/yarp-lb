@@ -24,12 +24,15 @@ permissions:
 jobs:
   signed-scm-dpapi:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - name: Build and exercise independently signed commercial SCM payloads
         shell: powershell
         run: .\tests\AdcNative\windows_role_license.ps1

@@ -256,8 +256,8 @@ try{
     # elevated controller account and prove the exact signed site scope.
     $controller=Join-Path $root 'controller'
     $gatewayExe=Join-Path $install 'gateway\GatewayCoreYarp.exe'
-    function Controller([string[]]$Args,[int]$Code,[string]$Marker){
-        $observed=@(& $gatewayExe --adc-controller @Args)
+    function Controller([string[]]$Arguments,[int]$Code,[string]$Marker){
+        $observed=@(& $gatewayExe --adc-controller @Arguments)
         Must ($LASTEXITCODE -eq $Code) 'Unexpected Windows controller result'
         if($Marker){Must ($observed -ccontains $Marker) 'Missing Windows controller evidence'}
     }
@@ -304,6 +304,9 @@ try{
     Must ((Get-FileHash -LiteralPath $controllerKey).Hash -eq $controllerHash) 'Controller DPAPI identity changed'
     Controller @('verify') 78 $null # still refuses without independently imported quorum
     Write-Output 'ADC_WINDOWS_THREE_INDEPENDENT_LICENSE_IDENTITIES_AND_SCOPE_PASS'
+    & python .\tests\AdcNative\windows_controller_quorum.py $fixture $scope
+    Must ($LASTEXITCODE -eq 0) 'Real Windows controller quorum acceptance failed'
+    Controller @('verify') 78 $null # all disposable Raft members have stopped
     Write-Output 'ADC_SIGNED_WINDOWS_SCM_DPAPI_ACCEPTANCE_PASS'
 }finally{
     foreach($name in $names){
