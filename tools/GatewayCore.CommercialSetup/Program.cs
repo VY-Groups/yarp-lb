@@ -96,6 +96,8 @@ internal static class Setup
                     ["-AuthorityAction","role-import","-AuthorityRole",roleName,"-AuthorityPin",digest,"-AuthorityScope",scope],
                 ["stage",var item,var source,var digest] when Hex(digest,64)&&digest==digest.ToUpperInvariant()=>
                     ["-AuthorityAction","stage","-StageItem",item,"-StageInput",Local(source,false),"-AuthorityPin",digest],
+                ["migration",var action,var policy,var pin] when (action is "prepare-migration" or "migrate-state" or "recover-migration")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
+                    ["-Finalize","-MigrationAction",action,"-Policy",Local(policy,false),"-PolicySha256",pin],
                 ["verify-runtime",var side,var policy,var pin] when (side is "before" or "after")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
                     ["-Finalize","-RuntimeProof",side,"-Policy",Local(policy,false),"-PolicySha256",pin],
                 ["finalize",var policy,var pin] when Hex(pin,64)&&pin==pin.ToUpperInvariant()=>["-Finalize","-Policy",Local(policy,false),"-PolicySha256",pin],
@@ -162,8 +164,14 @@ internal static class Setup
                 "authority"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[1],
                 "stage"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage",
                 "role"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE role-"+args[2]+" "+args[1],
+                "migration"=>"ADC_WINDOWS_SIGNED_MIGRATION "+commit+" "+(args[1]=="prepare-migration"?"ADC_CUSTOMER_MIGRATION_PREPARED":"ADC_CUSTOMER_MIGRATION_COMMITTED"),
                 "verify-runtime"=>"ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED "+commit+" "+args[1],
                 _=>"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED "+commit};
+            if(args is ["migration","recover-migration",_,_])
+            {
+                var rollback="ADC_WINDOWS_SIGNED_MIGRATION "+commit+" ADC_CUSTOMER_MIGRATION_ROLLEDBACK";
+                if(result.Split('\n').Any(line=>line.Trim()==rollback))expected=rollback;
+            }
             if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))
                 throw new InvalidOperationException("Signed setup operation refused or incomplete.");
             if(args is ["authority","license-scope"])
