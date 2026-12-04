@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'control-center/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
       - 'engines/L4/**'
       - 'src/**'
       - 'ops/adc/**'
@@ -13,6 +14,7 @@ on:
     branches: [main]
     paths:
       - 'control-center/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
       - 'engines/L4/**'
       - 'src/**'
       - 'ops/adc/**'

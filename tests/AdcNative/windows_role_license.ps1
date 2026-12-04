@@ -112,7 +112,31 @@ try{
         Commission $verifierPin $trustPin $provisionPin 'Independent package verification failed'
         MustUncommissioned
     }finally{[IO.File]::WriteAllBytes($manifest,$saved)}
-    Commission $verifierPin $trustPin $provisionPin $null
+    # Build and sign the actual executable with independently supplied
+    # authority. This certificate is disposable CI-only, not customer trust.
+    $setupDir=Join-Path $fixture 'setup'
+    $sourceFile=Join-Path $fixture 'source.commit'
+    [IO.File]::WriteAllText($sourceFile,$env:GITHUB_SHA,[Text.UTF8Encoding]::new($false))
+    Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$sourceFile",'-o',$setupDir)
+    $setup=Join-Path $setupDir 'GatewayCore-Commercial-Setup.exe'
+    $signer=New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Disposable GatewayCore Setup '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
+    $signerFile=Join-Path $fixture 'setup-signer.cer'
+    try{
+        Export-Certificate -Cert $signer -FilePath $signerFile | Out-Null
+        Import-Certificate -FilePath $signerFile -CertStoreLocation 'Cert:\CurrentUser\Root' | Out-Null
+        $sig=Set-AuthenticodeSignature -FilePath $setup -Certificate $signer -HashAlgorithm SHA256
+        Must ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Setup signing failed'
+        $verified=Get-AuthenticodeSignature -LiteralPath $setup
+        Must ($verified.Status -eq 'Valid' -and $verified.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Setup signature verification failed'
+        $env:GC_ADC_SIGNED_SETUP=$setup
+        $env:GC_ADC_SIGNED_SETUP_SHA256=(Get-FileHash -LiteralPath $setup).Hash
+        $output=@(& $setup commission $payload)
+        Must ($LASTEXITCODE -eq 0 -and $output -ccontains ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$env:GITHUB_SHA)) 'Signed Setup EXE commissioning failed'
+        Write-Output 'ADC_AUTHENTICODE_SETUP_COMMISSION_PASS'
+    }finally{
+        Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$signer.Thumbprint) -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$signer.Thumbprint) -DeleteKey -ErrorAction SilentlyContinue
+    }
     & $verifier verify-installed-adc $install $env:GITHUB_SHA $trust $trustPin
     Must ($LASTEXITCODE -eq 0) 'Independent installed payload verification refused'
     $installedManifest=Join-Path $install 'l4\gatewaycore.integrity'

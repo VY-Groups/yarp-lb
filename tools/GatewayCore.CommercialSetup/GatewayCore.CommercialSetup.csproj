@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <AssemblyName>GatewayCore-Commercial-Setup</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="../../ops/adc/Install-CommercialWindows.ps1" LogicalName="installer.ps1"/>
+    <EmbeddedResource Include="../../ops/adc/Provision-Identities.ps1" LogicalName="provision.ps1"/>
+    <EmbeddedResource Include="../../ops/adc/Invoke-RoleLicense.ps1" LogicalName="role.ps1"/>
+    <EmbeddedResource Include="$(IndependentVerifier)" LogicalName="verifier.exe"/>
+    <EmbeddedResource Include="$(IndependentTrust)" LogicalName="trust.json"/>
+    <EmbeddedResource Include="$(ReleaseSourceFile)" LogicalName="source.commit"/>
+  </ItemGroup>
+  <Target Name="RequireReleaseAuthority" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(IndependentVerifier)') Or !Exists('$(IndependentTrust)') Or !Exists('$(ReleaseSourceFile)')" Text="Independently approved verifier, trust and source files are mandatory."/>
+  </Target>
+</Project>

@@ -286,6 +286,15 @@ internal static class AdcNativeDualEngineAcceptance
                     Must(!File.Exists(Path.Combine(journalDir,"adc-initial-activation-"+tx+".json")),
                         "untrusted release input never enters activation");
                     info.ArgumentList[pinIndex]=Required("GC_ADC_FINALIZER_VERIFIER_PIN");
+                    if(windows)
+                    {
+                        var setup=Required("GC_ADC_SIGNED_SETUP");
+                        Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup)))==Required("GC_ADC_SIGNED_SETUP_SHA256"),
+                            "exact previously Authenticode-verified Setup executable");
+                        info.FileName=setup;
+                        info.ArgumentList.Clear();
+                        foreach(var arg in new[]{"finalize",policyPath,policyDigest})info.ArgumentList.Add(arg);
+                    }
                     info.RedirectStandardOutput=true;
                 }
                 var health=command=="health";
