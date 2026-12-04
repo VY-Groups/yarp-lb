@@ -21,7 +21,7 @@ internal static class WindowsPackageExchange
         if(File.Exists(path))throw new InvalidDataException("Unexpected exchange file.");
         return Directory.Exists(path);
     }
-    private static void Locked(Action operation)
+    private static void Locked(Action operation,bool offline=true)
     {
         using var identity=WindowsIdentity.GetCurrent();
         if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
@@ -33,9 +33,9 @@ internal static class WindowsPackageExchange
             try{held=mutex.WaitOne(0);}catch(AbandonedMutexException){held=true;}
             if(!held)throw new IOException("Installer lock held.");
             PackageStage.RequirePrivateDirectory(Parent,true,installedWindows:true);
-            RequireOffline();
+            if(offline)RequireOffline();
             operation();
-            RequireOffline();
+            if(offline)RequireOffline();
         }
         finally{if(held)mutex.ReleaseMutex();}
     }
@@ -71,7 +71,7 @@ internal static class WindowsPackageExchange
             PackageStage.VerifyInstalledWindowsTree(Root);
             if(Exists(Holding(target)))throw new InvalidDataException("Interrupted exchange requires recovery.");
             PackageStage.InstallWindows(source,verify,slot);
-        });
+        },offline:false);
     }
     internal static void Exchange(string root,string target,string expected,string slotCommit,Action<string,string> verify)
     {
@@ -94,12 +94,33 @@ internal static class WindowsPackageExchange
             if(!Exists(Root))
             {
                 if(!Exists(slot)||!Exists(holding))throw new InvalidDataException("Incomplete exchange recovery pair.");
-                Inspect(holding);Inspect(slot);verify(holding,expected);verify(slot,target);
-                RequireOffline();Move(slot,Root);
+                Inspect(holding);Inspect(slot);
+                // Recovery may request either side, irrespective of the
+                // direction of the interrupted exchange.
+                if(Matches(holding,target))
+                {
+                    verify(slot,expected);RequireOffline();Move(holding,Root);
+                }
+                else
+                {
+                    verify(holding,expected);verify(slot,target);RequireOffline();Move(slot,Root);
+                }
             }
-            if(Exists(slot)||!Exists(holding))throw new InvalidDataException("Unexpected exchange recovery state.");
-            Inspect(Root);Inspect(holding);verify(Root,target);verify(holding,expected);
-            RequireOffline();Move(holding,slot);
+            if(Exists(holding))
+            {
+                if(Exists(slot))throw new InvalidDataException("Unexpected exchange recovery state.");
+                Inspect(Root);Inspect(holding);
+                if(Matches(Root,target))
+                {
+                    verify(holding,expected);RequireOffline();Move(holding,slot);
+                }
+                else
+                {
+                    verify(Root,expected);verify(holding,target);
+                    RequireOffline();Move(Root,slot);
+                    RequireOffline();Move(holding,Root);
+                }
+            }
             Inspect(Root);Inspect(slot);verify(Root,target);verify(slot,expected);
         });
         void Inspect(string path)=>PackageStage.VerifyInstalledWindowsTree(path);
