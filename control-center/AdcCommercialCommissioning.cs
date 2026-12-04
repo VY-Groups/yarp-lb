@@ -232,6 +232,15 @@ internal static class AdcCommercialCommissioning
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),false))
                     return AdcShippingOperator.Run(["--adc-deploy","health",healthPolicy,healthDigest],quorum,requireProvisioned:true);
+            case ["--adc-controller","prepare-upgrade" or "upgrade" or "recover-upgrade",var upgradePolicy,var upgradePin]:
+                using(var license=OpenLicense())
+                using(var quorum=OpenQuorum(Scope(license),true))
+                    return AdcShippingOperator.Run(["--adc-deploy",args[1],upgradePolicy,upgradePin],quorum,
+                        requireProvisioned:true,requireLicense:()=>
+                        {
+                            if(Scope(license)!=quorum.Scope)
+                                throw new InvalidOperationException("Original upgrade licensed scope changed.");
+                        });
             case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration",var policy,var digest]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
