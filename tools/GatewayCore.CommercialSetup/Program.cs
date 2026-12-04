@@ -68,7 +68,7 @@ internal static class Setup
         using var file=File.OpenRead(destination);
         return Convert.ToHexString(SHA256.HashData(file));
     }
-    internal static int Run(string[] args)
+    internal static int Run(string[] args,Action<string>? completed=null)
     {
         string? scratch=null;
         int status=78;
@@ -232,7 +232,11 @@ internal static class Setup
                 }
             }
         }
-        if(status==0)Console.WriteLine(successMarker);
+        if(status==0)
+        {
+            Console.WriteLine(successMarker);
+            completed?.Invoke(successMarker!);
+        }
         return status;
     }
 }
