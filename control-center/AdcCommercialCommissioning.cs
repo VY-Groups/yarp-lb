@@ -232,7 +232,7 @@ internal static class AdcCommercialCommissioning
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),false))
                     return AdcShippingOperator.Run(["--adc-deploy","health",healthPolicy,healthDigest],quorum,requireProvisioned:true);
-            case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot",var policy,var digest]:
+            case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "verify-runtime-before" or "verify-runtime-after",var policy,var digest]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                     return AdcShippingOperator.Run(["--adc-deploy",args[1],policy,digest],quorum,requireProvisioned:true);
