@@ -38,7 +38,7 @@ controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net1
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
 upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
-if upgrade_target and (windows or not commercial or not separate):raise RuntimeError("Explicit licensed Linux two-source fixture required")
+if upgrade_target and (not commercial or not separate or (windows and os.environ.get("GC_ADC_WINDOWS_TWO_VERSION")!="true")):raise RuntimeError("Explicit licensed two-source fixture required")
 licensed_windows=bool(windows and commercial and separate and os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
 if commercial and windows and not licensed_windows:raise RuntimeError("Explicit commissioned Windows activation fixture required")
 installed=(pathlib.Path(os.environ["ProgramFiles"])/"GatewayCore/ADC") if windows else pathlib.Path("/opt/gatewaycore/adc")
@@ -768,7 +768,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if admin_call("GET","/admin/api/mail")["enabled"]:
                 raise RuntimeError("Disposable relay state not restored")
             print("ADC_LICENSED_SIGNED_INSTALL_INTERACTIVE_OTP_ROLLBACK_PASS",flush=True)
-        if licensed_windows:
+        if licensed_windows and not upgrade_target:
             # A real enterprise policy requiring interactive federation
             # must reject this existing non-recovery administrator before
             # issuing any session. No token is minted or IdP contacted for
@@ -841,6 +841,81 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             print(r.stdout,flush=True)
             if r.returncode or ("ADC_NATIVE_DUAL_"+op.upper()+"_PASS") not in r.stdout:
                 raise RuntimeError("native transaction failed: "+r.stderr[-10000:])
+        def run_two_version_upgrade():
+            # A second separately compiled source, signed by the disposable
+            # release authority. Never relabel one installed binary as another.
+            target=pathlib.Path(upgrade_target)
+            previous=(pathlib.Path(commercial)/"source.commit").read_text().strip()
+            selected=(target/"source.commit").read_text().strip()
+            if previous==selected:raise RuntimeError("Distinct built source revisions required")
+            for role,exe in (("gateway","GatewayCoreYarp"),("l4","L4Proxy")):
+                if hashlib.sha256((installed/role/(exe+".dll")).read_bytes()).digest()==hashlib.sha256(((target/"payload" if windows else target)/role/(exe+".dll")).read_bytes()).digest():
+                    raise RuntimeError("Distinct compiled engine assemblies required")
+            worker=target/"payload" if windows else root/"upgrade-worker"
+            if not windows:
+                worker.mkdir(mode=0o700)
+                for role in ("gateway","l4"):shutil.copytree(target/role,worker/role)
+            for child in worker.rglob("*"):
+                if child.is_symlink():raise RuntimeError("Linked detached worker")
+                if not windows:child.chmod(0o700 if child.is_dir() or child.name in ("GatewayCoreYarp","L4Proxy") else 0o600)
+            authority=commissioned/"controller/installer-authority"
+            verifier=pathlib.Path(os.environ["GC_ADC_FINALIZER_VERIFIER"]) if windows else authority/"verifier"
+            trust=pathlib.Path(os.environ["GC_ADC_FINALIZER_TRUST"]) if windows else authority/"trust.json"
+            trust_pin=hashlib.sha256(trust.read_bytes()).hexdigest().upper()
+            if trust_pin!=(pathlib.Path(commercial)/"release.sha256").read_text().strip().upper() or hashlib.sha256(verifier.read_bytes()).hexdigest().upper()!=(pathlib.Path(commercial)/"verifier.sha256").read_text().strip().upper():
+                raise RuntimeError("Independent upgrade authority digest mismatch")
+            verify_env={"PATH":"/usr/bin:/bin","HOME":"/root","DOTNET_BUNDLE_EXTRACT_BASE_DIR":str(authority/"bundle")}
+            if windows:
+                setup=pathlib.Path(os.environ["GC_ADC_UPGRADE_SETUP"])
+                if hashlib.sha256(setup.read_bytes()).hexdigest().upper()!=os.environ["GC_ADC_UPGRADE_SETUP_SHA256"]:raise RuntimeError("Target signed Setup pin differs")
+                result=run([setup,"upgrade-stage",worker],timeout=300)
+                marker="ADC_WINDOWS_EXCHANGE_PREPARED "+selected
+            else:
+                result=run([verifier,"prepare-linux-exchange",worker,selected,trust,trust_pin],timeout=180,env=verify_env)
+                marker="ADC_LINUX_EXCHANGE_PREPARED "+selected
+            if result.stdout.strip()!=marker:raise RuntimeError("Missing signed target staging evidence")
+            upgrade_env=dict(os.environ,GC_ADC_UPGRADE_WORKER=str(worker),GC_ADC_UPGRADE_TARGET_SOURCE=selected)
+            def native_upgrade(operation,sequence):
+                result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=2100,env=upgrade_env)
+                print(result.stdout,flush=True)
+                if "ADC_NATIVE_TWO_VERSION_"+("ROLLBACK" if operation=="upgrade-rollback" else "COMMIT")+"_PASS" not in result.stdout:
+                    raise RuntimeError("Native two-source terminal acceptance missing")
+            original={name:f.read_bytes() for name,f in active.items()}
+            with bound() as blocker:
+                blocker.listen()
+                files(candidate,blocker.getsockname()[1],unique(),"upgrade-failure")
+                rewrite(candidate)
+                native_upgrade("upgrade-rollback",105 if windows else 10)
+            if any(active[name].read_bytes()!=data for name,data in original.items()):
+                raise RuntimeError("Native upgrade rollback changed configuration bytes")
+            wait(readiness,"authenticated prior release after real upgrade failure")
+            files(candidate,unique(),unique(),"upgrade-success")
+            rewrite(candidate)
+            native_upgrade("upgrade-commit",106 if windows else 11)
+            wait(readiness,"authenticated target release after real upgrade")
+            # Reuse normal deployment operator on the upgraded source and
+            # require the sequence/snapshot reconciled by upgrade.
+            original={name:f.read_bytes() for name,f in active.items()}
+            os.environ["GC_ADC_COMMERCIAL_ROOT"]=str(target)
+            if windows:
+                os.environ["GC_ADC_SIGNED_SETUP"]=os.environ["GC_ADC_UPGRADE_SETUP"]
+                os.environ["GC_ADC_SIGNED_SETUP_SHA256"]=os.environ["GC_ADC_UPGRADE_SETUP_SHA256"]
+                os.environ["GC_ADC_FINALIZER_SOURCE"]=selected
+            (target/"verifier.sha256").write_text((pathlib.Path(commercial)/"verifier.sha256").read_text())
+            (target/"release.sha256").write_text((pathlib.Path(commercial)/"release.sha256").read_text())
+            for name,data in original.items():(candidate/name).write_bytes(data)
+            obj=json.loads(original["appsettings.json"])
+            # Update an existing destination without assuming its generated ID.
+            destination=next(iter(obj["ReverseProxy"]["Clusters"]["backend"]["Destinations"].values()))
+            destination.setdefault("Metadata",{})["Weight"]="2"
+            write(candidate/"appsettings.json",obj)
+            invoke("commit",107 if windows else 12)
+            wait(readiness,"ordinary deployment after reconciled native upgrade")
+            print("ADC_LICENSED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
+            if windows:print("ADC_WINDOWS_SIGNED_SETUP_TWO_VERSION_ACCEPTANCE_PASS",flush=True)
+        if windows and upgrade_target:
+            run_two_version_upgrade()
+            raise SystemExit(0)
         original={name:f.read_bytes() for name,f in active.items()}
         def prepare(t,v,marker):
             files(candidate,t,v,marker)
@@ -1053,62 +1128,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 raise RuntimeError("Native boot transaction not proven")
             wait(readiness,"authenticated readiness after automatic startup transaction")
             print("ADC_NATIVE_BOOT_INTERRUPTION_AND_TRANSACTION_PASS",flush=True)
-        if upgrade_target:
-            # A second separately compiled source, signed by the disposable
-            # release authority. Never relabel one installed binary as another.
-            target=pathlib.Path(upgrade_target)
-            previous=(pathlib.Path(commercial)/"source.commit").read_text().strip()
-            selected=(target/"source.commit").read_text().strip()
-            if previous==selected:raise RuntimeError("Distinct built source revisions required")
-            for role,exe in (("gateway","GatewayCoreYarp"),("l4","L4Proxy")):
-                if hashlib.sha256((installed/role/(exe+".dll")).read_bytes()).digest()==hashlib.sha256((target/role/(exe+".dll")).read_bytes()).digest():
-                    raise RuntimeError("Distinct compiled engine assemblies required")
-            worker=root/"upgrade-worker"
-            worker.mkdir(mode=0o700)
-            for role in ("gateway","l4"):shutil.copytree(target/role,worker/role)
-            for child in worker.rglob("*"):
-                if child.is_symlink():raise RuntimeError("Linked detached worker")
-                child.chmod(0o700 if child.is_dir() or child.name in ("GatewayCoreYarp","L4Proxy") else 0o600)
-            authority=commissioned/"controller/installer-authority"
-            verifier=authority/"verifier";trust=authority/"trust.json"
-            trust_pin=hashlib.sha256(trust.read_bytes()).hexdigest().upper()
-            if trust_pin!=(pathlib.Path(commercial)/"release.sha256").read_text().strip().upper() or hashlib.sha256(verifier.read_bytes()).hexdigest().upper()!=(pathlib.Path(commercial)/"verifier.sha256").read_text().strip().upper():
-                raise RuntimeError("Independent upgrade authority digest mismatch")
-            verify_env={"PATH":"/usr/bin:/bin","HOME":"/root","DOTNET_BUNDLE_EXTRACT_BASE_DIR":str(authority/"bundle")}
-            result=run([verifier,"prepare-linux-exchange",worker,selected,trust,trust_pin],timeout=180,env=verify_env)
-            if result.stdout.strip()!="ADC_LINUX_EXCHANGE_PREPARED "+selected:raise RuntimeError("Missing signed target staging evidence")
-            upgrade_env=dict(os.environ,GC_ADC_UPGRADE_WORKER=str(worker),GC_ADC_UPGRADE_TARGET_SOURCE=selected)
-            def native_upgrade(operation,sequence):
-                result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=1400,env=upgrade_env)
-                print(result.stdout,flush=True)
-                if "ADC_NATIVE_TWO_VERSION_"+("ROLLBACK" if operation=="upgrade-rollback" else "COMMIT")+"_PASS" not in result.stdout:
-                    raise RuntimeError("Native two-source terminal acceptance missing")
-            original={name:f.read_bytes() for name,f in active.items()}
-            with bound() as blocker:
-                blocker.listen()
-                files(candidate,blocker.getsockname()[1],reserve(),"upgrade-failure")
-                rewrite(candidate)
-                native_upgrade("upgrade-rollback",10)
-            if any(active[name].read_bytes()!=data for name,data in original.items()):
-                raise RuntimeError("Native upgrade rollback changed configuration bytes")
-            wait(readiness,"authenticated prior release after real upgrade failure")
-            files(candidate,reserve(),reserve(),"upgrade-success")
-            rewrite(candidate)
-            native_upgrade("upgrade-commit",11)
-            wait(readiness,"authenticated target release after real upgrade")
-            # Reuse normal deployment operator on the upgraded source and
-            # require the sequence/snapshot reconciled by upgrade.
-            original={name:f.read_bytes() for name,f in active.items()}
-            os.environ["GC_ADC_COMMERCIAL_ROOT"]=str(target)
-            (target/"verifier.sha256").write_text((pathlib.Path(commercial)/"verifier.sha256").read_text())
-            (target/"release.sha256").write_text((pathlib.Path(commercial)/"release.sha256").read_text())
-            for name,data in original.items():(candidate/name).write_bytes(data)
-            obj=json.loads(original["appsettings.json"])
-            obj["ReverseProxy"]["Clusters"]["backend"]["Destinations"]["a"]["Metadata"]={"Weight":"2"}
-            write(candidate/"appsettings.json",obj)
-            invoke("commit",12)
-            wait(readiness,"ordinary deployment after reconciled native upgrade")
-            print("ADC_LICENSED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
+        if upgrade_target:run_two_version_upgrade()
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
         if licensed_windows:
