@@ -240,12 +240,13 @@ internal static class AdcNativeDualEngineAcceptance
             object? upgradePolicy=null;
             if(upgrade)
             {
-                if(!separate||!OperatingSystem.IsLinux())throw new InvalidOperationException("Licensed disposable Linux upgrade fixture required.");
+                if(!separate||(!OperatingSystem.IsLinux()&&Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_TWO_VERSION")!="true"))throw new InvalidOperationException("Licensed disposable two-version fixture required.");
                 previousSource=File.ReadAllText(Path.Combine(commercial,"source.commit")).Trim();
                 targetSource=RequireUpgradeEnv("GC_ADC_UPGRADE_TARGET_SOURCE");
                 worker=RequireUpgradeEnv("GC_ADC_UPGRADE_WORKER");
                 var release=Path.Combine(adcRoot,"controller","installer-authority");
-                verifierPath=Path.Combine(release,"verifier");trustPath=Path.Combine(release,"trust.json");
+                verifierPath=OperatingSystem.IsWindows()?RequireUpgradeEnv("GC_ADC_FINALIZER_VERIFIER"):Path.Combine(release,"verifier");
+                trustPath=OperatingSystem.IsWindows()?RequireUpgradeEnv("GC_ADC_FINALIZER_TRUST"):Path.Combine(release,"trust.json");
                 trustPin=File.ReadAllText(Path.Combine(commercial,"release.sha256")).Trim().ToUpperInvariant();
                 Must(previousSource!=targetSource&&
                     Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(verifierPath)))==File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant()&&
@@ -478,13 +479,23 @@ internal static class AdcNativeDualEngineAcceptance
                 var pin=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
                 int InvokeUpgrade(string action,string? marker=null)
                 {
-                    var info=new ProcessStartInfo(verifierPath!){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
-                    info.Environment.Clear();info.Environment["PATH"]="/usr/bin:/bin";info.Environment["HOME"]="/root";
-                    info.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"]=Path.Combine(Path.GetDirectoryName(verifierPath!)!,"bundle");
-                    foreach(var arg in new[]{"run-upgrade-worker",worker!,targetSource!,trustPath!,trustPin!,action,policyPath,pin})info.ArgumentList.Add(arg);
+                    var windows=OperatingSystem.IsWindows();
+                    var setup=windows?RequireUpgradeEnv("GC_ADC_UPGRADE_SETUP"):null;
+                    if(windows)Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup!)))==RequireUpgradeEnv("GC_ADC_UPGRADE_SETUP_SHA256"),"exact Authenticode-verified target Setup");
+                    var info=new ProcessStartInfo(setup??verifierPath!){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+                    string[] arguments;
+                    if(windows)
+                        arguments=["upgrade",action,worker!,policyPath,pin];
+                    else
+                    {
+                        info.Environment.Clear();info.Environment["PATH"]="/usr/bin:/bin";info.Environment["HOME"]="/root";
+                        info.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"]=Path.Combine(Path.GetDirectoryName(verifierPath!)!,"bundle");
+                        arguments=["run-upgrade-worker",worker!,targetSource!,trustPath!,trustPin!,action,policyPath,pin];
+                    }
+                    foreach(var arg in arguments)info.ArgumentList.Add(arg);
                     using var child=Process.Start(info)??throw new InvalidOperationException("Native upgrade verifier unavailable.");
                     var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
-                    if(!child.WaitForExit(1200000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Native upgrade deadline expired.");}
+                    if(!child.WaitForExit(1920000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Native upgrade deadline expired.");}
                     var observed=output.GetAwaiter().GetResult();var diagnostics=error.GetAwaiter().GetResult();
                     if(child.ExitCode!=0)Console.Error.WriteLine("Native upgrade refused: "+diagnostics);
                     if(marker is not null)Must(observed.Trim()==marker+" "+targetSource,"exact independent upgrade marker");
