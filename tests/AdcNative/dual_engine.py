@@ -68,13 +68,27 @@ def wait(predicate,label,seconds=40):
         except (OSError,TimeoutError): pass
         time.sleep(.25)
     raise RuntimeError(label+" timed out")
-def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
+def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1",port=0):
     s=socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET,kind)
-    if windows: s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
-    s.bind((ip,0))
-    return s
-def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
-    with bound(kind,ip) as s:return s.getsockname()[1]
+    try:
+        if windows:s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        s.bind((ip,port))
+        return s
+    except BaseException:
+        s.close()
+        raise
+def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
+    # Avoid the normal ephemeral ranges used by client connections, and
+    # verify both native transports for the mandatory HTTP/3 listener.
+    for _ in range(128):
+        port=20000+secrets.randbelow(10000)
+        try:
+            with bound(kind,ip,port):
+                if dual:
+                    with bound(socket.SOCK_DGRAM,ip,port):pass
+                return port
+        except OSError:continue
+    raise RuntimeError("Unable to reserve requested native listener transports")
 def write(path,value):
     path.write_bytes(json.dumps(value,separators=(",",":")).encode())
     if not windows:path.chmod(0o600)
@@ -168,11 +182,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             for f in sec.iterdir():f.chmod(0o600)
         thumb=hashlib.sha256(ssl.PEM_cert_to_DER_cert((sec/"client.crt").read_text())).hexdigest().upper()
         ports=[]
-        def unique(kind=socket.SOCK_STREAM,ip="127.0.0.1"):
-            while True:
-                port=reserve(kind,ip)
+        def unique(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
+            for _ in range(128):
+                port=reserve(kind,ip,dual)
                 if port not in ports:ports.append(port);return port
-        http_port,https_port,admin,metrics=unique(),unique(),unique(ip="::1"),unique(ip="::1")
+            raise RuntimeError("Unable to reserve a distinct listener")
+        http_port,https_port,admin,metrics=unique(),unique(dual=True),unique(ip="::1"),unique(ip="::1")
         tcp,udp,vip=unique(),unique(socket.SOCK_DGRAM),unique()
         print(f"Native listener ports: HTTP={http_port} HTTPS3={https_port} ADMIN={admin} METRICS={metrics} TCP={tcp} UDP={udp} VIP={vip}",flush=True)
         def files(directory,t,v,marker):
@@ -484,12 +499,10 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         try:
             wait(http_ready,"actual gateway health")
         except RuntimeError:
-            if not windows:
-                # Emit only non-secret state fields, not the environment or
-                # raw journal, so a failed startup is diagnosable safely.
-                for name in names:
-                    observed=run(["systemctl","show",name,"--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,NRestarts"],False)
-                    print(name+" startup state: "+observed.stdout,flush=True)
+            # Report native state only, not credentials or unit environment.
+            for name in names:
+                args=["sc.exe","queryex",name] if windows else ["systemctl","show",name,"--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,NRestarts"]
+                print(name+" startup state: "+run(args,False).stdout,flush=True)
             raise
         if licensed_initial:
             evidence=commissioned/("l4" if windows else "gateway-l4")/"state/l4-health.json"
@@ -604,6 +617,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 raise RuntimeError("Actual SMTP delivery test did not pass")
             if len(mailbox.messages)!=1 or mailbox.auth_calls<1:
                 raise RuntimeError("Actual authenticated relay evidence missing")
+            # The delivery proof binds the already encrypted saved password.
+            # Resending plaintext encrypts it again and invalidates that proof.
+            mail["password"]=""
             mail["enabled"]=True
             admin_call("POST","/admin/api/mail",mail,accepted["csrf"])
             if not admin_call("GET","/admin/api/mail")["enabled"]:
@@ -813,10 +829,21 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         # A syntactically valid, synchronized but unavailable shared origin
         # must reach deployment and then restore the prior linked catalog.
         # Hold both transports to ensure no other process can respond.
-        with bound() as unavailable, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as no_echo:
-            if windows:no_echo.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
-            no_echo.bind(("127.0.0.1",unavailable.getsockname()[1]))
-            shared_candidate(4,unavailable.getsockname()[1])
+        @contextlib.contextmanager
+        def unavailable_shared_origin():
+            # Bind both transports before running the actual failure case.
+            # A TCP-only ephemeral port can be excluded or occupied for UDP
+            # on Windows. Retry allocation, never the deployment assertion.
+            for _ in range(32):
+                with bound() as unavailable:
+                    try:no_echo=bound(socket.SOCK_DGRAM,port=unavailable.getsockname()[1])
+                    except OSError:continue
+                    with no_echo:
+                        yield unavailable.getsockname()[1]
+                        return
+            raise RuntimeError("Unable to reserve an unavailable dual-transport origin")
+        with unavailable_shared_origin() as unavailable_port:
+            shared_candidate(4,unavailable_port)
             invoke("rollback",8);verify_restored()
         print("ADC_NATIVE_SHARED_OBJECT_ROLLBACK_PASS",flush=True)
         for name,data in unlinked.items():(candidate/name).write_bytes(data)
