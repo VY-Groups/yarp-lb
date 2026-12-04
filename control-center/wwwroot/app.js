@@ -763,10 +763,10 @@ function wireCrossEnginePanel() {
     const form = document.getElementById('cross-engine-draft');
     if (!form)
         return;
-    ($('cross-engine-bindings')).value = JSON.stringify(data.crossEngineBindings || {}, null, 2);
+    $('cross-engine-bindings').value = JSON.stringify(data.crossEngineBindings || {}, null, 2);
     const generation = authGeneration;
     const result = $('cross-engine-result');
-    form.onsubmit = async event => {
+    form.onsubmit = async (event) => {
         event.preventDefault();
         const submit = form.querySelector('button[type="submit"]');
         if (submit.disabled)
@@ -774,8 +774,8 @@ function wireCrossEnginePanel() {
         submit.disabled = true;
         result.textContent = 'Validating both object snapshots…';
         try {
-            const bindings = JSON.parse(($('cross-engine-bindings')).value);
-            const l4 = JSON.parse(($('cross-engine-l4')).value);
+            const bindings = JSON.parse($('cross-engine-bindings').value);
+            const l4 = JSON.parse($('cross-engine-l4').value);
             const reply = await api('/admin/api/specialist/cross-engine-draft', 'POST', { revision: data.revision,
                 payload: { routes: data.routes, clusters: data.clusters, disabled: data.disabled, monitorProfiles: data.monitorProfiles || {},
                     realServers: data.realServers || {}, serviceGroups: data.serviceGroups || {}, crossEngineBindings: bindings }, l4 });
