@@ -97,6 +97,29 @@ internal static class AdcUpgradeCoordinatorTests
             intent=NewIntent();runtime=new Runtime(intent){Source=intent.TargetSource};
             coordinator=new(dir,intent,runtime);Refused(()=>coordinator.RecoverUndispatched());
             Must(coordinator.Read() is null&&runtime.Mutations==0,"changed pre-dispatch baseline refuses recovery");
+            // Simulated identity changes test the gate only. Positive native
+            // reboot acceptance must use real OS identities on a disposable VM.
+            string boot=D('A');
+            intent=NewIntent();runtime=new Runtime(intent);
+            coordinator=new(dir,intent,runtime,()=>boot);
+            var committed=coordinator.Run();
+            Must(committed.DispatchBootIdentity==boot,"dispatch pins boot identity");
+            Refused(()=>coordinator.VerifyAfterReboot());
+            mutations=runtime.Mutations;
+            boot=D('B');
+            coordinator=new(dir,intent,runtime,()=>boot);
+            Must(coordinator.VerifyAfterReboot()==(D('A'),D('B'))&&runtime.Mutations==mutations&&coordinator.Read()==committed,
+                "changed boot proof is read-only and preserves dispatch evidence");
+            runtime.Source=intent.PreviousSource;
+            Refused(()=>coordinator.VerifyAfterReboot());
+            intent=NewIntent();runtime=new Runtime(intent){Fail="configuration",LoseAuthority=true};
+            boot=D('A');coordinator=new(dir,intent,runtime,()=>boot);Refused(()=>coordinator.Run());
+            runtime.Authority=true;Refused(()=>coordinator.RequireChangedBoot());
+            boot=D('B');coordinator=new(dir,intent,runtime,()=>boot);
+            Must(coordinator.RequireChangedBoot().Receipt.Phase==AdcUpgradeCoordinator.Phase.Applying,
+                "original unresolved dispatch survives simulated reboot");
+            Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.RolledBack&&coordinator.Read()?.DispatchBootIdentity==D('A'),
+                "original dispatch boot identity survives rollback recovery");
             Console.WriteLine("ADC_TWO_VERSION_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");
         }
         finally{Directory.Delete(root,true);}
