@@ -133,6 +133,18 @@ try{
         Must ($verified.Status -eq 'Valid' -and $verified.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Setup signature verification failed'
         $env:GC_ADC_SIGNED_SETUP=$setup
         $env:GC_ADC_SIGNED_SETUP_SHA256=(Get-FileHash -LiteralPath $setup).Hash
+        $sha=[Security.Cryptography.SHA256]::Create()
+        try{$publisherPin=([BitConverter]::ToString($sha.ComputeHash($signer.RawData))).Replace('-','')}finally{$sha.Dispose()}
+        function RefuseProductionSignature($digest,$publisher,$reason){
+            $refused=$false
+            try{& .\ops\adc\Verify-CommercialSetup.ps1 -Setup $setup -ApprovedSha256 $digest -PublisherCertificateSha256 $publisher | Out-Null}
+            catch{if($_.Exception.Message -ne $reason){throw};$refused=$true}
+            Must $refused 'Production signature gate incorrectly accepted disposable Setup'
+        }
+        RefuseProductionSignature ('0'*64) $publisherPin 'Independent Setup digest mismatch'
+        RefuseProductionSignature $env:GC_ADC_SIGNED_SETUP_SHA256 ('0'*64) 'Independent publisher certificate mismatch'
+        RefuseProductionSignature $env:GC_ADC_SIGNED_SETUP_SHA256 $publisherPin 'Production Setup requires trusted Authenticode timestamp'
+        Write-Output 'ADC_PRODUCTION_SETUP_SIGNATURE_REFUSALS_PASS'
         # Move the original extraction aside: a single-file offline setup
         # must install using only its signed embedded payload inventory.
         $hidden=$payload+'-unavailable'
