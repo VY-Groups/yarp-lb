@@ -89,7 +89,7 @@ internal static class PackageStage
     // No existing installation is replaced, no candidate is executed, and
     // license/customer state is deliberately outside this operation.
     [SupportedOSPlatform("windows")]
-    internal static void InstallWindows(string source, Action<string> verify)
+    internal static void InstallWindows(string source, Action<string> verify, string? exchangeSlot = null)
     {
         using var identity = WindowsIdentity.GetCurrent();
         if (!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
@@ -102,7 +102,10 @@ internal static class PackageStage
         if (string.IsNullOrWhiteSpace(programFiles) || !Path.IsPathFullyQualified(programFiles))
             throw new InvalidDataException("Fixed Program Files location required.");
         var parent = Path.Combine(programFiles, "GatewayCore");
-        var destination = Path.Combine(parent, "ADC");
+        var destination = exchangeSlot ?? Path.Combine(parent, "ADC");
+        if (exchangeSlot is not null && (Path.GetDirectoryName(exchangeSlot) != parent ||
+            !Path.GetFileName(exchangeSlot).StartsWith(".adc-exchange-", StringComparison.Ordinal)))
+            throw new InvalidDataException("Invalid fixed Windows exchange slot.");
         static bool Contains(string outer, string inner)
         {
             var relative = Path.GetRelativePath(outer, inner);
