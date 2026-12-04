@@ -12,6 +12,10 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ReleaseTrustSha256,
     [Parameter(Mandatory,ParameterSetName='Commission')][string]$ProvisionScript,
     [Parameter(Mandatory,ParameterSetName='Commission')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ProvisionSha256,
+    [Parameter(Mandatory,ParameterSetName='BindScope')][switch]$BindScope,
+    [Parameter(Mandatory,ParameterSetName='BindScope')][string]$RoleLicenseScript,
+    [Parameter(Mandatory,ParameterSetName='BindScope')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$RoleLicenseSha256,
+    [Parameter(Mandatory,ParameterSetName='BindScope')][ValidatePattern('^[A-F0-9]{64}$')][string]$ExpectedScope,
     [Parameter(Mandatory,ParameterSetName='Finalize')][switch]$Finalize,
     [Parameter(Mandatory,ParameterSetName='Finalize')][string]$Policy,
     [Parameter(Mandatory,ParameterSetName='Finalize')][ValidatePattern('^[A-F0-9]{64}$')][string]$PolicySha256
@@ -95,6 +99,7 @@ function Invoke-Verified([string]$Action,[string]$Path,[string]$Marker){
     }finally{$process.Dispose()}
 }
 $finalizing=$PSCmdlet.ParameterSetName -eq 'Finalize'
+$binding=$PSCmdlet.ParameterSetName -eq 'BindScope'
 $ReleaseVerifier=Resolve-Local $ReleaseVerifier $false
 $ReleaseTrust=Resolve-Local $ReleaseTrust $false
 $inputs=@($ReleaseVerifier,$ReleaseTrust)
@@ -102,16 +107,20 @@ if($finalizing){
     if(-not $Finalize){throw 'Explicit finalization required'}
     $Policy=Resolve-Local $Policy $false
     $inputs+=@($Policy)
+}elseif($binding){
+    if(-not $BindScope){throw 'Explicit license binding required'}
+    $RoleLicenseScript=Resolve-Local $RoleLicenseScript $false
+    $inputs+=@($RoleLicenseScript)
 }else{
     $Payload=Resolve-Local $Payload $true
     $ProvisionScript=Resolve-Local $ProvisionScript $false
     $inputs+=@($ProvisionScript)
 }
 foreach($path in $inputs){
-    if(((-not $finalizing) -and $path.StartsWith($Payload+'\',[StringComparison]::OrdinalIgnoreCase)) -or
+    if(((-not $finalizing -and -not $binding) -and $path.StartsWith($Payload+'\',[StringComparison]::OrdinalIgnoreCase)) -or
        $path.StartsWith($installed+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Release authority must be outside engine payloads'}
 }
-function Invoke-LicensedFinalization {
+function Invoke-Controller([string]$Arguments) {
     $controller=Join-Path $state 'controller'
     Assert-NoLinks $controller
     $controllerAcl=Get-Acl -LiteralPath $controller
@@ -119,10 +128,9 @@ function Invoke-LicensedFinalization {
     foreach($rule in $controllerAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
         if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted){throw 'Unexpected controller principal'}
     }
-    if((Get-FileHash -LiteralPath $Policy -Algorithm SHA256).Hash -cne $PolicySha256){throw 'Independent activation policy digest mismatch'}
     $info=[Diagnostics.ProcessStartInfo]::new()
     $info.FileName=Join-Path $installed 'gateway\GatewayCoreYarp.exe'
-    $info.Arguments='--adc-controller complete-initial-install "{0}" {1}' -f $Policy,$PolicySha256
+    $info.Arguments=$Arguments
     $info.WorkingDirectory=Join-Path $installed 'gateway'
     $info.UseShellExecute=$false
     $info.CreateNoWindow=$true
@@ -148,10 +156,75 @@ function Invoke-LicensedFinalization {
             throw 'Licensed finalization interrupted: reviewed controller recovery required'
         }
         $process.WaitForExit()
-        $null=$stdout.GetAwaiter().GetResult()
+        $observed=$stdout.GetAwaiter().GetResult().Trim()
         $null=$stderr.GetAwaiter().GetResult()
-        if($process.ExitCode -ne 0){throw 'Licensed finalization refused or incomplete'}
+        if($process.ExitCode -ne 0){throw 'Licensed controller operation refused or incomplete'}
+        return $observed
     }finally{$process.Dispose()}
+}
+function Invoke-LicensedFinalization {
+    if((Get-FileHash -LiteralPath $Policy -Algorithm SHA256).Hash -cne $PolicySha256){throw 'Independent activation policy digest mismatch'}
+    try{$null=Invoke-Controller ('--adc-controller complete-initial-install "{0}" {1}' -f $Policy,$PolicySha256)}
+    catch{if($_.Exception.Message -eq 'Licensed controller operation refused or incomplete'){throw 'Licensed finalization refused or incomplete'};throw}
+}
+function Invoke-LicenseBinding {
+    $scopeOutput=Invoke-Controller '--adc-controller license-scope'
+    if($scopeOutput -cne ('ADC_CONTROLLER_LICENSE_SCOPE '+$ExpectedScope)){throw 'Independent controller license scope mismatch'}
+    $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
+    Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
+    # All three permanent identities must prove the same allocation before
+    # changing a service definition. Role jobs never start traffic listeners.
+    foreach($role in @('gateway','l4')){
+        & $pinnedRole -Role $role -Command verify -Scope $ExpectedScope -ReleaseVerifier $pinnedVerifier -VerifierSha256 $VerifierSha256 -ReleaseTrust $pinnedTrust -ReleaseTrustSha256 $ReleaseTrustSha256 -SourceCommit $SourceCommit | Out-Null
+    }
+    $common=@("GATEWAYCORE_ADC_LISTENER_PLAN_FILE=$(Join-Path $state 'shared\manifest.json')")
+    $expected=@{
+        GatewayCoreYarp=$common+@('ASPNETCORE_ENVIRONMENT=Production','GATEWAYCORE_ADC_MANAGED_RUNTIME=1',
+            "YARP_CONTROL_PLANE_DIR=$(Join-Path $state 'gateway\state\ControlPlane')",
+            "YARP_RUNTIME_CONFIG_PATH=$(Join-Path $state 'gateway\config\appsettings.json')",
+            "YARP_LISTENERS_CONFIG_FILE=$(Join-Path $state 'gateway\config\listeners.json')")
+        GatewayCoreL4=$common+@('GATEWAYCORE_ADC_MANAGED_RUNTIME=1',
+            "GATEWAYCORE_ENGINE_LICENSE_DIR=$(Join-Path $state 'l4\state\commercial-license')")
+    }
+    $previous=@{};$desired=@{}
+    function Read-DisabledEnvironment([string]$Name){
+        $service=Get-CimInstance Win32_Service -Filter "Name='$Name'"
+        $image=if($Name -eq 'GatewayCoreYarp'){ '"{0}"' -f (Join-Path $installed 'gateway\GatewayCoreYarp.exe') }
+            else{ '"{0}" "{1}"' -f (Join-Path $installed 'l4\L4Proxy.exe'),(Join-Path $state 'l4\config\l4.json') }
+        if(-not $service -or $service.StartName -ne ('NT SERVICE\'+$Name) -or $service.PathName -cne $image -or
+            $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Expected exact disabled commissioned service'}
+        $key="HKLM:\SYSTEM\CurrentControlSet\Services\$Name"
+        return @((Get-ItemProperty -LiteralPath $key -Name Environment).Environment)
+    }
+    function Equal-Environment($a,$b){return (($a.Count -eq $b.Count) -and (@(Compare-Object -ReferenceObject $a -DifferenceObject $b -CaseSensitive -SyncWindow 0).Count -eq 0))}
+    foreach($name in $names){
+        $previous[$name]=@(Read-DisabledEnvironment $name)
+        $desired[$name]=@($expected[$name])+@("GATEWAYCORE_ADC_LICENSE_SCOPE=$ExpectedScope")
+        if(-not (Equal-Environment $previous[$name] $expected[$name]) -and -not (Equal-Environment $previous[$name] $desired[$name])){
+            throw 'Unexpected commissioned service environment'
+        }
+    }
+    if((Equal-Environment $previous[$names[0]] $desired[$names[0]]) -ne (Equal-Environment $previous[$names[1]] $desired[$names[1]])){
+        throw 'Interrupted scope binding: reviewed reconciliation required'
+    }
+    $changed=@()
+    try{
+        foreach($name in $names){
+            if(-not (Equal-Environment @(Read-DisabledEnvironment $name) $previous[$name])){throw 'Service definition changed during binding'}
+            if(-not (Equal-Environment $previous[$name] $desired[$name])){
+                $changed+=@($name)
+                Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Environment -Value ([string[]]$desired[$name])
+            }
+            if(-not (Equal-Environment @(Read-DisabledEnvironment $name) $desired[$name])){throw 'License scope readback differs'}
+        }
+        if((Invoke-Controller '--adc-controller license-scope') -cne ('ADC_CONTROLLER_LICENSE_SCOPE '+$ExpectedScope)){throw 'Controller license changed during binding'}
+    }catch{
+        foreach($name in $changed){
+            Set-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Environment -Value ([string[]]$previous[$name])
+            if(-not (Equal-Environment @(Read-DisabledEnvironment $name) $previous[$name])){throw 'Scope rollback unconfirmed; keep services disabled'}
+        }
+        throw
+    }
 }
 Assert-NoLinks $programFiles
 # Serialize cooperating fresh installers. An abandoned mutex is not an
@@ -162,7 +235,7 @@ $scratch=$null
 try{
     try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true;throw 'Interrupted installation: reviewed recovery required'}
     if(-not $locked){throw 'Installation lock held'}
-    if(-not $finalizing){Assert-Fresh}
+    if(-not $finalizing -and -not $binding){Assert-Fresh}
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -187,6 +260,10 @@ try{
     if($finalizing){
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
         Invoke-LicensedFinalization
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+    }elseif($binding){
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        Invoke-LicenseBinding
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
     }else{
         $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
@@ -220,4 +297,5 @@ try{
     }finally{if($locked){$mutex.ReleaseMutex()};$mutex.Dispose()}
 }
 if($finalizing){Write-Output ('ADC_WINDOWS_SIGNED_INSTALL_FINALIZED '+$SourceCommit)}
+elseif($binding){Write-Output ('ADC_WINDOWS_LICENSE_SCOPE_BOUND '+$ExpectedScope)}
 else{Write-Output ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$SourceCommit)}

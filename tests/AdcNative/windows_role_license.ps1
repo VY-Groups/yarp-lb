@@ -252,6 +252,58 @@ try{
         Must ((Get-FileHash -LiteralPath (Join-Path $base 'commercial-license\installation.key')).Hash -eq $keyHashes[$role]) 'Finalization refusal changed DPAPI identity'
     }
     Write-Output 'ADC_WINDOWS_SIGNED_FINALIZATION_REFUSALS_PASS'
+    # Commission a third independent DPAPI identity under the permanent
+    # elevated controller account and prove the exact signed site scope.
+    $controller=Join-Path $root 'controller'
+    $gatewayExe=Join-Path $install 'gateway\GatewayCoreYarp.exe'
+    function Controller([string[]]$Args,[int]$Code,[string]$Marker){
+        $observed=@(& $gatewayExe --adc-controller @Args)
+        Must ($LASTEXITCODE -eq $Code) 'Unexpected Windows controller result'
+        if($Marker){Must ($observed -ccontains $Marker) 'Missing Windows controller evidence'}
+    }
+    Controller @('prepare') 0 'ADC_CONTROLLER_AUTHORITY_STAGING_READY'
+    Controller @('license-init') 0 'ADC_CONTROLLER_LICENSE_IDENTITY_READY'
+    Controller @('license-init') 78 $null
+    Controller @('license-request') 0 'ADC_CONTROLLER_LICENSE_REQUEST_READY'
+    $controllerKey=Join-Path $controller 'commercial-license\installation.key'
+    $controllerHash=(Get-FileHash -LiteralPath $controllerKey).Hash
+    Must ($controllerHash -ne $keyHashes.gateway -and $controllerHash -ne $keyHashes.l4) 'Controller reused role identity'
+    $staging=Join-Path $controller 'authority-import'
+    $allocation=Join-Path $staging 'controller.lic'
+    Invoke-Dotnet @($dll,'--ci-adc-fleet-license',$keys,(Join-Path $staging 'controller.gcr'),$allocation,'dc')
+    $allocationPin=(Get-FileHash -LiteralPath $allocation).Hash
+    Controller @('license-import',('0'*64)) 78 $null
+    Controller @('license-scope') 78 $null
+    Controller @('license-import',$allocationPin) 0 'ADC_CONTROLLER_LICENSE_ACTIVE'
+    Controller @('license-scope') 0 ('ADC_CONTROLLER_LICENSE_SCOPE '+$scope)
+    $roleScript=(Resolve-Path -LiteralPath '.\ops\adc\Invoke-RoleLicense.ps1').Path
+    $roleScriptPin=(Get-FileHash -LiteralPath $roleScript).Hash
+    function BindScope($approved,$scriptPin,$message){
+        $params=@{BindScope=$true;SourceCommit=$env:GITHUB_SHA;ReleaseVerifier=$verifier;VerifierSha256=$verifierPin;
+            ReleaseTrust=$trust;ReleaseTrustSha256=$trustPin;ExpectedScope=$approved;RoleLicenseScript=$roleScript;RoleLicenseSha256=$scriptPin}
+        $ok=$false
+        try{
+            $output=@(& .\ops\adc\Install-CommercialWindows.ps1 @params)
+            Must ($output -ccontains ('ADC_WINDOWS_LICENSE_SCOPE_BOUND '+$scope)) 'Missing scope binding evidence'
+            $ok=$true
+        }catch{if(-not $message -or $_.Exception.Message -ne $message){throw}}
+        Must ($ok -eq (-not $message)) 'Unexpected scope binding result'
+        foreach($name in $names){
+            $s=Get-CimInstance Win32_Service -Filter "Name='$name'"
+            Must ($s.State -eq 'Stopped' -and $s.StartMode -eq 'Disabled' -and $s.ProcessId -eq 0) 'Scope binding activated traffic'
+            $values=@((Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name" -Name Environment).Environment)
+            $matches=@($values|Where-Object {$_ -like 'GATEWAYCORE_ADC_LICENSE_SCOPE=*'})
+            if($ok){Must ($matches.Count -eq 1 -and $matches[0] -ceq "GATEWAYCORE_ADC_LICENSE_SCOPE=$scope") 'Exact scope binding absent'}
+            else{Must ($matches.Count -eq 0) 'Refused scope binding changed service'}
+        }
+    }
+    BindScope ('F'*64) $roleScriptPin 'Independent controller license scope mismatch'
+    BindScope $scope ('0'*64) 'Independent release authority digest mismatch'
+    BindScope $scope $roleScriptPin $null
+    BindScope $scope $roleScriptPin $null
+    Must ((Get-FileHash -LiteralPath $controllerKey).Hash -eq $controllerHash) 'Controller DPAPI identity changed'
+    Controller @('verify') 78 $null # still refuses without independently imported quorum
+    Write-Output 'ADC_WINDOWS_THREE_INDEPENDENT_LICENSE_IDENTITIES_AND_SCOPE_PASS'
     Write-Output 'ADC_SIGNED_WINDOWS_SCM_DPAPI_ACCEPTANCE_PASS'
 }finally{
     foreach($name in $names){

@@ -177,6 +177,10 @@ internal static class AdcCommercialCommissioning
             case ["--adc-controller","quorum-import",var pin]:
                 ImportQuorum(pin);
                 break;
+            case ["--adc-controller","license-scope"]:
+                using(var license=OpenLicense())
+                    Console.WriteLine("ADC_CONTROLLER_LICENSE_SCOPE "+Scope(license));
+                break;
             case ["--adc-controller","verify"]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),false))
