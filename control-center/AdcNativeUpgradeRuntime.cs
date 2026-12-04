@@ -100,8 +100,26 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
         using var child=Process.Start(info)??throw new InvalidOperationException("Independent verifier unavailable.");
         var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(3));
-        try{child.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult();Task.WhenAll(output,error).WaitAsync(deadline.Token).GetAwaiter().GetResult();}
-        catch(OperationCanceledException){if(!child.HasExited){child.Kill(true);child.WaitForExit();}throw new InvalidOperationException("Release operation interrupted; recover the original intent.");}
+        try
+        {
+            // The durable Raft owner cannot expire or transfer during an
+            // in-flight native rename. Recheck live licensed authority while
+            // the independent verifier runs, not only at its boundaries.
+            // On loss, interrupt the child and leave its exact-pair journal
+            // recoverable; do not infer that the last rename completed.
+            while(!child.WaitForExit(2000))
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                RequireAuthority();
+            }
+            Task.WhenAll(output,error).WaitAsync(deadline.Token).GetAwaiter().GetResult();
+            RequireAuthority();
+        }
+        catch
+        {
+            if(!child.HasExited){child.Kill(true);child.WaitForExit();}
+            throw new InvalidOperationException("Release operation interrupted; recover the original intent.");
+        }
         RequireAuthority();
         if(output.Result.Length>8192||error.Result.Length>8192)throw new InvalidDataException("Unexpected release verifier output.");
         return(child.ExitCode,output.Result.Trim());
