@@ -53,6 +53,7 @@ if(args.Length==2&&args[0]=="--adc-import-bootstrap")
 AdcListenerPlanTests.Run();
 AdcDeploymentJournalTests.Run();
 AdcDeploymentCoordinatorTests.Run();
+AdcUpgradeCoordinatorTests.Run();
 AdcDeploymentBackupStoreTests.Run();
 AdcFileDeploymentRuntimeTests.Run();
 AdcProtocolReadinessTests.Run();
