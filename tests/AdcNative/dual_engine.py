@@ -626,7 +626,47 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     raise RuntimeError(label+" changed listener identity")
             wait(readiness,label+" authenticated readiness")
         shared_candidate(2,backend.server_port)
+        if separate:
+            before_export={name:f.read_bytes() for name,f in active.items()}
+            state_view=admin_call("GET","/admin/api/state")
+            if state_view.get("crossEngineBindings")!={}:
+                raise RuntimeError("Unexpected baseline shared binding catalog")
+            draft_proxy=json.loads((candidate/"appsettings.json").read_bytes())["ReverseProxy"]
+            draft_l4=json.loads((candidate/"l4.json").read_bytes())
+            payload={"routes":draft_proxy["Routes"],"clusters":draft_proxy["Clusters"],
+                "disabled":draft_proxy.get("AdminDisabledDestinations",{}),
+                "monitorProfiles":draft_proxy["AdminMonitorProfiles"],"realServers":draft_proxy["AdminRealServers"],
+                "serviceGroups":draft_proxy["AdminServiceGroups"],"crossEngineBindings":draft_proxy["AdminCrossEngineBindings"]}
+            request={"revision":state_view["revision"],"payload":payload,"l4":draft_l4}
+            csrf=admin_call("GET","/admin/api/session")["csrf"]
+            def export_refusal(body,token,status):
+                try:admin_call("POST","/admin/api/specialist/cross-engine-draft",body,token)
+                except urllib.error.HTTPError as exc:
+                    if exc.code!=status:raise RuntimeError("Unexpected shared draft refusal status: "+str(exc.code)) from None
+                    exc.close()
+                else:raise RuntimeError("Unapproved shared draft accepted")
+                for name,data in before_export.items():
+                    if active[name].read_bytes()!=data:raise RuntimeError("Refused draft changed live bytes")
+            export_refusal(request,None,403)
+            export_refusal(dict(request,revision="0"*64),csrf,409)
+            divergent=json.loads(json.dumps(request))
+            divergent["l4"]["Udp"][0]["Backends"][0]["Weight"]=99
+            export_refusal(divergent,csrf,400)
+            exported=admin_call("POST","/admin/api/specialist/cross-engine-draft",request,csrf)
+            encoded=exported["json"].encode()
+            parsed=json.loads(encoded)
+            if (exported["status"]!="unsigned-draft-only" or exported["deploymentReady"] is not False or
+                exported["byteLength"]!=len(encoded) or exported["sha256"]!=hashlib.sha256(encoded).hexdigest().upper() or
+                parsed["baselineGatewaySha256"]!=state_view["revision"] or parsed["l4"]!=draft_l4 or
+                parsed["reverseProxy"]["AdminCrossEngineBindings"]!=payload["crossEngineBindings"] or
+                parsed["reverseProxy"]["AdminMonitorProfiles"]!=payload["monitorProfiles"]):
+                raise RuntimeError("Shared draft export differs from reviewed configuration")
+            for name,data in before_export.items():
+                if active[name].read_bytes()!=data:raise RuntimeError("Draft export changed live bytes")
+            print("ADC_AUTHENTICATED_SHARED_DRAFT_EXPORT_PASS",flush=True)
         invoke("commit",6);verify_object_commit("shared object creation")
+        if separate and admin_call("GET","/admin/api/state")["crossEngineBindings"]!={"udp":{"Cluster":"backend","ServiceGroup":"shared","Protocol":"UDP"}}:
+            raise RuntimeError("Active shared binding inventory differs")
         print("ADC_NATIVE_SHARED_OBJECT_CREATE_PASS",flush=True)
         shared_candidate(3,backend.server_port)
         invoke("commit",7);verify_object_commit("shared object update")

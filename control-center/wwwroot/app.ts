@@ -1,5 +1,5 @@
 type Obj = Record<string, any>;
-type State = {name:string;gateway:string;time:string;routes:Obj;clusters:Obj;disabled:Obj;monitorProfiles?:Obj;realServers?:Obj;serviceGroups?:Obj;mode:string;telemetry:string;revision:string};
+type State = {name:string;gateway:string;time:string;routes:Obj;clusters:Obj;disabled:Obj;monitorProfiles?:Obj;realServers?:Obj;serviceGroups?:Obj;crossEngineBindings?:Obj;mode:string;telemetry:string;revision:string};
 let data:State = {name:'GatewayCore',gateway:'unknown',time:'',routes:{},clusters:{},disabled:{},mode:'Local testing',telemetry:'',revision:''};
 let viewHistory:string[]=[];let lastRenderedView='setup';let restoringNavigation=false;
 function navigateBack(){if(viewHistory.length){restoringNavigation=true;view=viewHistory.pop()!;render()}else if(view!=='setup'){restoringNavigation=true;view='setup';render()}}
@@ -654,6 +654,65 @@ function unlinkServiceGroup(id: string) {
     delete group.Metadata['ADC.ServiceGroupTemplate'];
     edit();
 }
+function crossEnginePanel() {
+    const bindings = data.crossEngineBindings || {};
+    const rows = keys(bindings).map(id => {
+        const row = bindings[id];
+        return `<tr><td>${esc(id)}</td><td>${esc(row.Protocol)}</td><td>${esc(row.Cluster)}</td><td>${esc(row.ServiceGroup)}</td><td>Configured binding; runtime health not verified here</td></tr>`;
+    }).join('');
+    const editor = currentRole === 'Viewer' ? '' : `<form id="cross-engine-draft"><p class="subtle">Edit the complete binding map and paste the matching L4 JSON snapshot from the authorized host. Use {} to explicitly unlink all bindings. Export includes your current unsaved Gateway object edits. Only loopback L4 drafts are supported here. Never paste credentials or private keys.</p><label>Binding map JSON<textarea id="cross-engine-bindings" rows="8" required spellcheck="false"></textarea></label><label>Matching L4 configuration JSON<textarea id="cross-engine-l4" rows="10" required spellcheck="false"></textarea></label><button type="submit" class="small-btn">Validate and export shared-object draft</button><div id="cross-engine-result" role="status"></div></form>`;
+    return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div>${editor}</div>`;
+}
+function wireCrossEnginePanel() {
+    const form = document.getElementById('cross-engine-draft') as HTMLFormElement | null;
+    if (!form)
+        return;
+    ($('cross-engine-bindings') as HTMLTextAreaElement).value = JSON.stringify(data.crossEngineBindings || {}, null, 2);
+    const generation = authGeneration;
+    const result = $('cross-engine-result');
+    form.onsubmit = async event => {
+        event.preventDefault();
+        const submit = form.querySelector('button[type="submit"]') as HTMLButtonElement;
+        if (submit.disabled)
+            return;
+        submit.disabled = true;
+        result.textContent = 'Validating both object snapshots…';
+        try {
+            const bindings = JSON.parse(($('cross-engine-bindings') as HTMLTextAreaElement).value);
+            const l4 = JSON.parse(($('cross-engine-l4') as HTMLTextAreaElement).value);
+            const reply = await api('/admin/api/specialist/cross-engine-draft', 'POST', { revision: data.revision,
+                payload: { routes: data.routes, clusters: data.clusters, disabled: data.disabled, monitorProfiles: data.monitorProfiles || {},
+                    realServers: data.realServers || {}, serviceGroups: data.serviceGroups || {}, crossEngineBindings: bindings }, l4 });
+            if (generation !== authGeneration || !form.isConnected)
+                return;
+            if (reply.status !== 'unsigned-draft-only' || reply.deploymentReady !== false || typeof reply.json !== 'string' || !/^[A-F0-9]{64}$/.test(reply.sha256) || reply.byteLength !== new TextEncoder().encode(reply.json).length)
+                throw Error('Candidate response could not be verified');
+            result.textContent = 'Validated unsigned review draft. SHA-256: ' + reply.sha256 + '. Not signed or deployed.';
+            const download = document.createElement('button');
+            download.type = 'button';
+            download.className = 'ghost';
+            download.textContent = 'Download cross-engine review JSON';
+            download.onclick = () => {
+                const url = URL.createObjectURL(new Blob([reply.json], { type: 'application/json' }));
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = 'adc-cross-engine-unsigned.json';
+                document.body.append(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            };
+            result.append(download);
+        }
+        catch (e) {
+            if (generation === authGeneration && form.isConnected)
+                result.textContent = String(e);
+        }
+        finally {
+            submit.disabled = false;
+        }
+    };
+}
 function serviceGroupPanel() {
     const templates = data.serviceGroups || {};
     const rows = keys(templates).map(id => {
@@ -695,7 +754,7 @@ function editSecurePersistence(id: string) {
         edit();
     });
 }
-function clusters(){const rows=keys(data.clusters).map(id=>{const c=data.clusters[id];const active=!!c.HealthCheck?.Active?.Enabled,passive=!!c.HealthCheck?.Passive?.Enabled;const health=active&&passive?'<span class="chip good">Active + passive</span>':active?'<span class="chip good">Active</span>':passive?'<span class="chip warn">Passive only</span>':'<span class="chip">Disabled</span>';return `<tr><td><b>${esc(id)}</b></td><td>${esc(c.LoadBalancingPolicy||'Default')}</td><td>${keys(c.Destinations||{}).length}</td><td>${health}${c.Metadata?.[monitorSourceKey]?`<div class="subtle">Linked to ${esc(c.Metadata[monitorSourceKey])}</div>`:""}</td><td>${actionBtn('Edit','cluster-edit',id)} ${currentRole==='Viewer'?'':actionBtn('Health monitor','monitor-edit',id)+' '+actionBtn('Reuse monitor','monitor-copy',id)+' '+actionBtn('Assign profile','profile-assign',id)+' '+actionBtn('Persistence','persistence-edit',id)+(c.Metadata?.[monitorSourceKey]?' '+actionBtn('Unlink monitor','monitor-unlink',id):'')} ${c.Metadata?.['ADC.ServiceGroupTemplate']?`<div class="subtle">Linked template: ${esc(c.Metadata['ADC.ServiceGroupTemplate'])}</div>${currentRole==='Viewer'?'':actionBtn('Synchronize linked group','group-sync',id)+' '+actionBtn('Unlink group','group-unlink',id)}`:''} ${actionBtn('Advanced','cluster-advanced',id)} ${actionBtn('Delete','cluster-delete',id,'danger-btn mini')}</td></tr>`}).join('');return `<div class="toolbar"><div><h2>Backend groups (clusters)</h2><p class="subtle">A group contains the servers for one application and defines traffic distribution. Use the policy guide below.</p></div>${actionBtn('+ Add cluster','cluster-add','')}</div><div class="tablewrap"><table><thead><tr><th>Cluster</th><th>Policy</th><th>Active backends</th><th>Health checks</th><th>Actions</th></tr></thead><tbody>${rows||'<tr><td colspan="5" class="empty">No clusters configured</td></tr>'}</tbody></table></div>${policyReference()}${monitorRegistryPanel()}${serviceGroupPanel()}`}
+function clusters(){const rows=keys(data.clusters).map(id=>{const c=data.clusters[id];const active=!!c.HealthCheck?.Active?.Enabled,passive=!!c.HealthCheck?.Passive?.Enabled;const health=active&&passive?'<span class="chip good">Active + passive</span>':active?'<span class="chip good">Active</span>':passive?'<span class="chip warn">Passive only</span>':'<span class="chip">Disabled</span>';return `<tr><td><b>${esc(id)}</b></td><td>${esc(c.LoadBalancingPolicy||'Default')}</td><td>${keys(c.Destinations||{}).length}</td><td>${health}${c.Metadata?.[monitorSourceKey]?`<div class="subtle">Linked to ${esc(c.Metadata[monitorSourceKey])}</div>`:""}</td><td>${actionBtn('Edit','cluster-edit',id)} ${currentRole==='Viewer'?'':actionBtn('Health monitor','monitor-edit',id)+' '+actionBtn('Reuse monitor','monitor-copy',id)+' '+actionBtn('Assign profile','profile-assign',id)+' '+actionBtn('Persistence','persistence-edit',id)+(c.Metadata?.[monitorSourceKey]?' '+actionBtn('Unlink monitor','monitor-unlink',id):'')} ${c.Metadata?.['ADC.ServiceGroupTemplate']?`<div class="subtle">Linked template: ${esc(c.Metadata['ADC.ServiceGroupTemplate'])}</div>${currentRole==='Viewer'?'':actionBtn('Synchronize linked group','group-sync',id)+' '+actionBtn('Unlink group','group-unlink',id)}`:''} ${actionBtn('Advanced','cluster-advanced',id)} ${actionBtn('Delete','cluster-delete',id,'danger-btn mini')}</td></tr>`}).join('');return `<div class="toolbar"><div><h2>Backend groups (clusters)</h2><p class="subtle">A group contains the servers for one application and defines traffic distribution. Use the policy guide below.</p></div>${actionBtn('+ Add cluster','cluster-add','')}</div><div class="tablewrap"><table><thead><tr><th>Cluster</th><th>Policy</th><th>Active backends</th><th>Health checks</th><th>Actions</th></tr></thead><tbody>${rows||'<tr><td colspan="5" class="empty">No clusters configured</td></tr>'}</tbody></table></div>${policyReference()}${monitorRegistryPanel()}${serviceGroupPanel()}${crossEnginePanel()}`}
 function validCatalogOrigin(value: string) {
     try {
         const uri = new URL(value);
@@ -1355,7 +1414,7 @@ function render(){
  restoringNavigation=false;
  $('page-back').hidden=view==='setup'&&viewHistory.length===0;
  const names:Obj={guide:'User guide',organization:'Organization profile',setup:'Setup Center · 0.1',onboarding:'Architecture & setup',overview:'Overview',adcmap:'ADC service map',routes:'Routing rules',clusters:'Backend clusters',backends:'Backend management',health:'Health and diagnostics',backups:'Backups and audit',inventory:'Infrastructure inventory',users:'Administrators and roles',mail:'Mail & OTP',directory:'Active Directory (LDAPS)',approvals:'Change approvals',metrics:'Gateway metrics',fleet:'Gateway fleet',capabilities:'YARP capabilities',featurematrix:'Traffic Engine & platform modules',peers:'Peer synchronization',tls:'Certificates & TLS',waf:'WAF policy workflow',gslb:'DNS & GSLB workflow'};$('page-title').textContent=names[view];contextualHelp();$('page-subtitle').textContent=dirty?'Unsaved configuration changes — submit for approval':'Choose a task or open the user guide';$('gateway-pill').textContent=gatewayReadyLabel;$('gateway-pill').className=gatewayReadyWarn?'pill warn':'pill';$('save').textContent=dirty?'Submit for approval':'Submit for approval';document.querySelectorAll<HTMLButtonElement>('.nav').forEach(n=>{const selected=n.dataset.view===view;n.classList.toggle('active',selected);if(selected)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current')});const pages:Obj={overview,adcmap:adcServiceMap,routes,clusters,backends,health,capabilities,guide};updateTopologyNavigation();if(view==='organization')void organizationPage();else if(view==='featurematrix')void featureMatrix();else if(view==='tls')void certificatePage();else if(view==='waf'||view==='gslb'){$('content').innerHTML=modulePage(view);wireSpecialistDraft(view)}else if(view==='setup')void setupPage();else if(view==='onboarding')$('content').innerHTML=topologyPage();else if(view==='approvals')void approvals();else if(view==='metrics')void metrics();
-    else if (view === 'peers') void peerSyncPage();else if(view==='backups')void backups();else if(view==='inventory')void inventory();else if(view==='fleet')void fleet();else if(view==='users')void users();else if(view==='mail')void mailPage();else if(view==='directory')void directoryPage();else {$('content').innerHTML=pages[view]();if(view==='guide')wireGuide();if(view==='adcmap'||view==='overview')wireAdcMap();}}
+    else if (view === 'peers') void peerSyncPage();else if(view==='backups')void backups();else if(view==='inventory')void inventory();else if(view==='fleet')void fleet();else if(view==='users')void users();else if(view==='mail')void mailPage();else if(view==='directory')void directoryPage();else {$('content').innerHTML=pages[view]();if(view==='guide')wireGuide();if(view==='clusters')wireCrossEnginePanel();if(view==='adcmap'||view==='overview')wireAdcMap();}}
 type Field={name:string;label:string;value:string;kind?:string;options?:string[];optional?:boolean;minLength?:number};
 function modal(title:string,help:string,fields:Field[],cb:(vals:Obj)=>void,confirmLabel='Apply to draft'){$('confirm').textContent=confirmLabel;$('modal-title').textContent=title;$('modal-help').textContent=help;$('modal-fields').innerHTML=fields.map(f=>`<div class="field"><label for="f-${esc(f.name)}">${esc(f.label)}</label>${f.options?`<select id="f-${esc(f.name)}">${f.options.map(o=>`<option value="${esc(o)}" ${o===f.value?'selected':''}>${esc(o)}</option>`).join('')}</select>`:`<input id="f-${esc(f.name)}" value="${esc(f.value)}" type="${f.kind||'text'}" autocomplete="off" ${f.optional?'':'required'} ${f.minLength?`minlength="${f.minLength}"`:''}>`}</div>`).join('');const dlg=$('modal') as HTMLDialogElement;const form=$('editor') as HTMLFormElement;form.onsubmit=e=>{if((e as SubmitEvent).submitter?.getAttribute('value')==='cancel')return; e.preventDefault();const vals:Obj={};for(const f of fields)vals[f.name]=($('f-'+f.name) as HTMLInputElement).value;try{cb(vals);dlg.close()}catch(err){show(String(err),true)}};dlg.showModal()}
 function validId(s:string){return /^[A-Za-z0-9_-]{1,80}$/.test(s)}
