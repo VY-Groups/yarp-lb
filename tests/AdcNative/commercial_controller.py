@@ -82,22 +82,42 @@ with tempfile.TemporaryDirectory(prefix="adc-linux-install-",dir="/root") as wor
         publish(trust_pin,78)
         assert not app_root.exists() and not root.exists()
     finally:manifest.write_bytes(saved)
-    def commission(verifier_digest,trust_digest,status):
+    provision=private/"provision-identities.sh"
+    shutil.copyfile(repo/"ops/adc/provision-identities.sh",provision)
+    provision.chmod(0o600)
+    provision_pin=digest(provision)
+    def commission(verifier_digest,trust_digest,status,provision_digest=provision_pin):
         result=subprocess.run(["/bin/bash","-p",str(repo/"ops/adc/install-commercial-linux.sh"),
-            str(payload),source,str(verifier),verifier_digest,str(trust),trust_digest],
+            str(payload),source,str(verifier),verifier_digest,str(trust),trust_digest,str(provision),provision_digest],
             env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin"},capture_output=True,text=True,timeout=150)
         if result.returncode!=status:
             raise RuntimeError("Unexpected installer exit: "+result.stdout+result.stderr)
         if status==0 and "ADC_LINUX_SIGNED_COMMISSIONING_READY "+source not in result.stdout:
             raise RuntimeError("Missing signed commissioning evidence")
+    def must_uncommissioned():
+        assert not app_root.exists() and not root.exists()
+        for database,name in (("passwd","gateway-gateway"),("passwd","gateway-l4"),
+                              ("group","gateway-gateway"),("group","gateway-l4"),("group","gateway-adc-read")):
+            if subprocess.run(["getent",database,name],capture_output=True).returncode!=2:
+                raise RuntimeError("Refused installer changed or could not inspect identities")
     commission("0"*64,trust_pin,78)
-    assert not app_root.exists() and not root.exists()
+    must_uncommissioned()
     commission(digest(verifier),"0"*64,78)
-    assert not app_root.exists() and not root.exists()
+    must_uncommissioned()
+    commission(digest(verifier),trust_pin,78,"0"*64)
+    must_uncommissioned()
+    original_provision=provision.read_bytes()
+    marker=private/"untrusted-provision-executed"
+    try:
+        provision.write_text("#!/bin/bash\ntouch '"+str(marker)+"'\n")
+        commission(digest(verifier),trust_pin,78)
+        must_uncommissioned()
+        assert not marker.exists()
+    finally:provision.write_bytes(original_provision)
     manifest.write_bytes(b"invalid")
     try:
         commission(digest(verifier),trust_pin,78)
-        assert not app_root.exists() and not root.exists()
+        must_uncommissioned()
     finally:manifest.write_bytes(saved)
     commission(digest(verifier),trust_pin,0)
     publish(trust_pin,0,"verify-installed-adc",app_root)
