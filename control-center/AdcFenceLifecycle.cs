@@ -123,6 +123,18 @@ internal sealed class AdcFenceLifecycle
         if(r.Epoch<=0||r.Outcome is not null)throw new InvalidOperationException("No active persisted fence.");
         transport.Assert(a.Transaction,r.Epoch);
     }
+    // Read-only: post-reboot verification may not acquire, release, or
+    // repair distributed ownership; it requires prior completed evidence.
+    internal void RequireReleasedUpgrade(AdcUpgradeCoordinator.Receipt terminal)
+    {
+        var a=approval.Read();
+        var r=Read(a)??throw new InvalidOperationException("Missing original fence receipt.");
+        var expected=AdcDeploymentJournal.UpgradeBaseline(terminal);
+        if(expected.Transaction!=a.Transaction||expected.Sequence!=a.Sequence||
+            expected.Before!=a.Before||expected.After!=a.After||
+            !r.Released||r.Outcome!=(expected.Phase==Phase.Committed?"activated":"rolled-back"))
+            throw new InvalidOperationException("Original upgrade fence completion not verified.");
+    }
     internal void CompleteUpgrade(AdcUpgradeCoordinator.Receipt terminal)
     {
         var a=approval.Read();
