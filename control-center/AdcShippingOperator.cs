@@ -203,16 +203,17 @@ internal static class AdcShippingOperator
 
     internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false)
     {
-        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health"))
+        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
         var health=args[1]=="health";
-        if(health&&!requireProvisioned)
+        var runtimeProof=args[1] is "verify-runtime-before" or "verify-runtime-after";
+        if((health||runtimeProof)&&!requireProvisioned)
             throw new InvalidOperationException("Licensed controller health inspection required.");
         var rebootProof=args[1]=="verify-reboot";
         var boot=rebootProof||args[1] is "enable-boot" or "recover-boot";
         var activation=boot||args[1] is "activate" or "recover-activation";
-        if(health ? (cfg.Schema!=2||cfg.Purpose is not (null or "initial-activation")) :
+        if(health||runtimeProof ? (cfg.Schema!=2||cfg.Purpose is not (null or "initial-activation")) :
             activation?(!requireProvisioned||cfg.Schema!=2||cfg.Purpose!="initial-activation"):cfg.Purpose is not null)
             throw new InvalidDataException("Dedicated initial-activation policy required; cannot reuse deployment approval.");
         if((requireProvisioned&&cfg.Schema!=2)||cfg.Schema is not (1 or 2) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
@@ -227,7 +228,7 @@ internal static class AdcShippingOperator
         if(cfg.Management.ClientCertificate is null||cfg.Management.ClientKey is null||
             cfg.Management.Root is null||cfg.BeforeProbes is null||cfg.AfterProbes is null)
             throw new InvalidDataException("Incomplete protected operator inputs.");
-        if(cfg.Management.InitialCredentials is not null&&!activation&&!health)
+        if(cfg.Management.InitialCredentials is not null&&!activation&&!health&&!runtimeProof)
             throw new InvalidDataException("Initial credentials forbidden for ordinary deployment.");
         var inputs=new List<string>{args[2],cfg.Approval.Path,cfg.GrantFile,
             cfg.Management.ClientCertificate.Path,cfg.Management.ClientKey.Path,
@@ -254,7 +255,7 @@ internal static class AdcShippingOperator
         var committedOnlyRecovery=false;
         if(cfg.Schema==2)
         {
-            var allowBootMode=boot||(health&&cfg.Purpose=="initial-activation")||args[1]=="recover-activation";
+            var allowBootMode=boot||((health||runtimeProof)&&cfg.Purpose=="initial-activation")||args[1]=="recover-activation";
             var gatewayPin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
             var l4Pin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
             committedOnlyRecovery=args[1]=="recover-activation"&&(gatewayPin!=cfg.GatewayService||l4Pin!=cfg.L4Service);
@@ -275,7 +276,7 @@ internal static class AdcShippingOperator
                 {
                     var session=Parse<Session>(Read(cfg.Management.SessionFile,32768));
                     return(session.SessionToken,session.PrivacyToken);
-                },!health&&!rebootProof&&cfg.Management.InitialCredentials is { } first?
+                },!health&&!runtimeProof&&!rebootProof&&cfg.Management.InitialCredentials is { } first?
                     new AdcInitialManagementSession(()=>Parse<AdcInitialManagementSession.ApprovedInput>(ReadPinned(first,16384))):null);
             if(health)
                 return ReportHealth(cfg,approved,quorum,provisioned!,management);
@@ -284,6 +285,53 @@ internal static class AdcShippingOperator
             AdcProtocolReadiness Select(AdcDeploymentBundle b)=>
                 b.Identity==approved.Before?beforeProbes:b.Identity==approved.After?afterProbes:
                     throw new InvalidDataException("Unapproved readiness snapshot.");
+            if(runtimeProof)
+            {
+                // A read-only post-upgrade/rollback gate. The caller must
+                // separately authenticate the installed release inventories.
+                // This operation never creates an administrator session,
+                // acquires a rollout fence or mutates services/configuration.
+                var timeout=TimeSpan.FromSeconds(30);
+                void Majority()
+                {
+                    using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    quorum.VerifyAvailability(deadline.Token).GetAwaiter().GetResult();
+                }
+                AdcHostApproval.PrivateDirectory(cfg.LockDirectory);
+                var lockPath=Path.Combine(cfg.LockDirectory,"adc-host.lock");
+                using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC runtime proof lock",requireSingleLink:true)){}
+                using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+                Majority();
+                var expected=args[1]=="verify-runtime-before"?approved.Before:approved.After;
+                var observed=Bundle(cfg.Active,approved.ApprovedRevision,provisioned);
+                if(observed.Identity!=expected)throw new InvalidDataException("Active snapshot differs from the requested runtime proof.");
+                var gPin=cfg.Purpose=="initial-activation"?AdcNativeServiceControl.BootState(
+                    AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,timeout).Current:cfg.GatewayService;
+                var lPin=cfg.Purpose=="initial-activation"?AdcNativeServiceControl.BootState(
+                    AdcNativeServiceControl.Engine.L4,cfg.L4Service,timeout).Current:cfg.L4Service;
+                AdcNativeServiceControl.RequireManagedScope(AdcNativeServiceControl.Engine.Gateway,gPin,quorum.Scope,timeout);
+                AdcNativeServiceControl.RequireManagedScope(AdcNativeServiceControl.Engine.L4,lPin,quorum.Scope,timeout);
+                AdcNativeServiceControl.VerifyIndependentRunning(gPin,lPin,timeout);
+                var gateway=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.Gateway,gPin,Majority,timeout);
+                var l4=new AdcNativeServiceControl(AdcNativeServiceControl.Engine.L4,lPin,Majority,timeout);
+                var g=gateway.RunningIdentity();var l=l4.RunningIdentity();
+                var probes=args[1]=="verify-runtime-before"?beforeProbes:afterProbes;
+                probes.RequireCoverage(observed.Plan);
+                var runtimePolicy=new AdcActivationHostPolicy(approval,Majority,probes,management,
+                    GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4);
+                var verifier=new AdcNativeHostLifecycle(runtimePolicy,gPin,lPin,timeout);
+                verifier.ValidateShippingConfigurations(observed);
+                var result=verifier.Probe(observed);
+                if(!result.GatewayReady||!result.L4Ready||
+                    Bundle(cfg.Active,approved.ApprovedRevision,provisioned).Identity!=expected||
+                    gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l)
+                    throw new InvalidOperationException("Exact authenticated runtime proof failed or changed.");
+                _=approval.Read(); // independently pinned approval must remain readable
+                AdcNativeServiceControl.VerifyIndependentRunning(gPin,lPin,timeout);
+                Majority();
+                Console.WriteLine("ADC_LICENSED_RUNTIME_VERIFIED "+(args[1]=="verify-runtime-before"?"before":"after"));
+                return 0;
+            }
             if(activation)
             {
                 // Fresh activation consumes its own exact signed transaction;
