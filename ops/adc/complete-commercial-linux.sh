@@ -74,8 +74,16 @@ verify
 command=complete-initial-install
 if [[ -n $proof ]]; then command=verify-runtime-$proof; fi
 cd -- "$installed/gateway"
-env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR="$work" \
-    YARP_CONTROL_PLANE_DIR="$controller" \
-    "$installed/gateway/GatewayCoreYarp" --adc-controller "$command" "$policy" "$policy_pin"
+invoke_controller() {
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR="$work" \
+        YARP_CONTROL_PLANE_DIR="$controller" \
+        "$installed/gateway/GatewayCoreYarp" --adc-controller "$command" "$policy" "$policy_pin"
+}
+if [[ -n $proof ]]; then
+    observed=$(invoke_controller)
+    [[ $observed == "ADC_LICENSED_RUNTIME_VERIFIED $proof" ]] || exit 78
+else
+    invoke_controller
+fi
 verify
 if [[ -n $proof ]]; then echo "ADC_LINUX_SIGNED_RUNTIME_VERIFIED $source $proof"; else echo "ADC_LINUX_SIGNED_INSTALL_FINALIZED $source"; fi
