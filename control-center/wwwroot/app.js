@@ -750,13 +750,110 @@ function unlinkServiceGroup(id) {
     delete group.Metadata['ADC.ServiceGroupTemplate'];
     edit();
 }
+function changeCrossEngineBinding(bindings, id, clusterId, protocol, remove) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id))
+        throw Error('Listener ID must contain 1–64 letters, digits, underscores or hyphens.');
+    const next = { ...bindings };
+    if (remove) {
+        if (!Object.prototype.hasOwnProperty.call(next, id))
+            throw Error('Select an existing binding to unlink.');
+        delete next[id];
+        return next;
+    }
+    if (protocol !== 'TCP' && protocol !== 'UDP')
+        throw Error('Select TCP or UDP.');
+    const groupId = Object.prototype.hasOwnProperty.call(data.clusters, clusterId) ? data.clusters[clusterId].Metadata?.['ADC.ServiceGroupTemplate'] : undefined;
+    const group = groupId && Object.prototype.hasOwnProperty.call(data.serviceGroups || {}, groupId) ? data.serviceGroups?.[groupId] : undefined;
+    if (!group || !['RoundRobin', 'WeightedRoundRobin'].includes(group.Policy) || keys(group.Members).length < 1 || keys(group.Members).length > 16 || keys(group.Members).some((key) => group.Members[key].TrafficRole !== 'primary'))
+        throw Error('Select a linked backend group with a compatible primary-member template.');
+    if (keys(data.disabled).some((key) => key.startsWith(clusterId + '::')))
+        throw Error('Shared groups cannot have disabled HTTP members.');
+    if (keys(next).some((key) => key !== id && key.toLowerCase() === id.toLowerCase()) || (!Object.prototype.hasOwnProperty.call(next, id) && keys(next).length >= 20))
+        throw Error('Use a unique listener ID; at most 20 bindings are supported.');
+    Object.defineProperty(next, id, { value: { Cluster: clusterId, ServiceGroup: groupId, Protocol: protocol }, enumerable: true, writable: true, configurable: true });
+    return next;
+}
+function wireCrossEngineEditor(form) {
+    const storage = $('cross-engine-bindings');
+    const select = $('cross-engine-existing');
+    const id = $('cross-engine-id');
+    const cluster = $('cross-engine-cluster');
+    const protocol = $('cross-engine-protocol');
+    const l4 = $('cross-engine-l4');
+    const file = $('cross-engine-file');
+    const result = $('cross-engine-result');
+    const generation = authGeneration;
+    const invalidate = () => {
+        result.textContent = 'Draft changed. Validate again before exporting.';
+    };
+    const refresh = () => {
+        const bindings = JSON.parse(storage.value);
+        select.innerHTML = '<option value="">New binding</option>' + keys(bindings).map((key) => '<option value="' + esc(key) + '">' + esc(key) + '</option>').join('');
+        $('cross-engine-draft-rows').textContent = keys(bindings).map((key) => key + ' · ' + bindings[key].Protocol + ' · ' + bindings[key].Cluster).join('; ') || 'No bindings in draft';
+    };
+    select.onchange = () => {
+        const bindings = JSON.parse(storage.value);
+        const row = Object.prototype.hasOwnProperty.call(bindings, select.value) ? bindings[select.value] : null;
+        id.value = row ? select.value : '';
+        cluster.value = row ? row.Cluster : '';
+        protocol.value = row ? row.Protocol : 'TCP';
+    };
+    $('cross-engine-upsert').onclick = () => {
+        try {
+            const bindings = JSON.parse(storage.value);
+            if (select.value && select.value !== id.value)
+                throw Error('Unlink the old listener before renaming a binding.');
+            storage.value = JSON.stringify(changeCrossEngineBinding(bindings, id.value, cluster.value, protocol.value, false));
+            refresh();
+            select.value = id.value;
+            invalidate();
+        }
+        catch (error) {
+            result.textContent = String(error);
+        }
+    };
+    $('cross-engine-unlink').onclick = () => {
+        try {
+            storage.value = JSON.stringify(changeCrossEngineBinding(JSON.parse(storage.value), select.value, '', '', true));
+            refresh();
+            id.value = '';
+            invalidate();
+        }
+        catch (error) {
+            result.textContent = String(error);
+        }
+    };
+    l4.oninput = invalidate;
+    file.onchange = async () => {
+        const chosen = file.files?.[0];
+        if (!chosen)
+            return;
+        try {
+            if (chosen.size > 524288)
+                throw Error('L4 snapshot exceeds the 512 KiB limit.');
+            const content = await chosen.text();
+            if (generation !== authGeneration || !form.isConnected || file.files?.[0] !== chosen)
+                return;
+            const snapshot = JSON.parse(content);
+            if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot))
+                throw Error('Expected an L4 configuration object.');
+            l4.value = JSON.stringify(snapshot);
+            invalidate();
+        }
+        catch (error) {
+            if (generation === authGeneration && form.isConnected)
+                result.textContent = String(error);
+        }
+    };
+    refresh();
+}
 function crossEnginePanel() {
     const bindings = data.crossEngineBindings || {};
     const rows = keys(bindings).map(id => {
         const row = bindings[id];
         return `<tr><td>${esc(id)}</td><td>${esc(row.Protocol)}</td><td>${esc(row.Cluster)}</td><td>${esc(row.ServiceGroup)}</td><td>Configured binding; runtime health not verified here</td></tr>`;
     }).join('');
-    const editor = currentRole === 'Viewer' ? '' : `<form id="cross-engine-draft"><p class="subtle">Edit the complete binding map and paste the matching L4 JSON snapshot from the authorized host. Use {} to explicitly unlink all bindings. Export includes your current unsaved Gateway object edits. Only loopback L4 drafts are supported here. Never paste credentials or private keys.</p><label>Binding map JSON<textarea id="cross-engine-bindings" rows="8" required spellcheck="false"></textarea></label><label>Matching L4 configuration JSON<textarea id="cross-engine-l4" rows="10" required spellcheck="false"></textarea></label><button type="submit" class="small-btn">Validate and export shared-object draft</button><div id="cross-engine-result" role="status"></div></form>`;
+    const editor = currentRole === 'Viewer' ? '' : `<form id="cross-engine-draft"><p class="subtle">Create, update or unlink listener bindings in this unsigned draft. Import the matching L4 snapshot from the authorized host. Only loopback drafts are supported; do not import secrets.</p><label>Existing draft binding<select id="cross-engine-existing"></select></label><label>Listener ID<input id="cross-engine-id" maxlength="64"></label><label>Protocol<select id="cross-engine-protocol"><option>TCP</option><option>UDP</option></select></label><label>Linked HTTP backend group<select id="cross-engine-cluster"><option value="">Choose group</option>${keys(data.clusters).filter((key) => data.clusters[key].Metadata?.['ADC.ServiceGroupTemplate']).map((key) => `<option value="${esc(key)}">${esc(key)}</option>`).join('')}</select></label><button type="button" id="cross-engine-upsert" class="small-btn">Add / update binding</button> <button type="button" id="cross-engine-unlink" class="ghost">Unlink selected binding</button><p id="cross-engine-draft-rows" class="subtle"></p><textarea id="cross-engine-bindings" hidden></textarea><label>Import L4 snapshot<input id="cross-engine-file" type="file" accept=".json,application/json"></label><details><summary>Advanced: inspect or paste L4 snapshot</summary><label>Matching L4 configuration JSON<textarea id="cross-engine-l4" rows="10" spellcheck="false"></textarea></label></details><button type="submit" class="small-btn">Validate and export shared-object draft</button><div id="cross-engine-result" role="status"></div></form>`;
     return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div>${editor}</div>`;
 }
 function wireCrossEnginePanel() {
@@ -764,6 +861,7 @@ function wireCrossEnginePanel() {
     if (!form)
         return;
     $('cross-engine-bindings').value = JSON.stringify(data.crossEngineBindings || {}, null, 2);
+    wireCrossEngineEditor(form);
     const generation = authGeneration;
     const result = $('cross-engine-result');
     form.onsubmit = async (event) => {
@@ -776,10 +874,11 @@ function wireCrossEnginePanel() {
         try {
             const bindings = JSON.parse($('cross-engine-bindings').value);
             const l4 = JSON.parse($('cross-engine-l4').value);
+            const draftFingerprint = JSON.stringify([$('cross-engine-bindings').value, $('cross-engine-l4').value]);
             const reply = await api('/admin/api/specialist/cross-engine-draft', 'POST', { revision: data.revision,
                 payload: { routes: data.routes, clusters: data.clusters, disabled: data.disabled, monitorProfiles: data.monitorProfiles || {},
                     realServers: data.realServers || {}, serviceGroups: data.serviceGroups || {}, crossEngineBindings: bindings }, l4 });
-            if (generation !== authGeneration || !form.isConnected)
+            if (generation !== authGeneration || !form.isConnected || draftFingerprint !== JSON.stringify([$('cross-engine-bindings').value, $('cross-engine-l4').value]))
                 return;
             if (reply.status !== 'unsigned-draft-only' || reply.deploymentReady !== false || typeof reply.json !== 'string' || !/^[A-F0-9]{64}$/.test(reply.sha256) || reply.byteLength !== new TextEncoder().encode(reply.json).length)
                 throw Error('Candidate response could not be verified');

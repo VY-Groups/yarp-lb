@@ -90,6 +90,18 @@ const policy=vm.runInContext('policyReference()',ctx);
 for(const name of ['RoundRobin','WeightedRandom','SourceIpHash','PrimaryBackup']) assert.ok(policy.includes(name));
 assert.match(vm.runInContext("modulePage('waf')",ctx),/No direct activation/);
 assert.match(vm.runInContext("modulePage('gslb')",ctx),/Manual deployment evidence required/);
+vm.runInContext("currentRole='Administrator'; data.clusters={pool:{Metadata:{'ADC.ServiceGroupTemplate':'template'}}}; data.serviceGroups={template:{Policy:'RoundRobin',Members:{origin:{TrafficRole:'primary'}}}}; data.disabled={}; data.crossEngineBindings={};",ctx);
+assert.match(vm.runInContext('crossEnginePanel()',ctx),/Add \/ update binding/);
+assert.match(vm.runInContext('crossEnginePanel()',ctx),/Import L4 snapshot/);
+assert.equal(vm.runInContext("JSON.stringify(changeCrossEngineBinding({},'tcp-listener','pool','TCP',false))",ctx),'{"tcp-listener":{"Cluster":"pool","ServiceGroup":"template","Protocol":"TCP"}}');
+assert.equal(vm.runInContext("JSON.stringify(changeCrossEngineBinding({'tcp-listener':{}},'tcp-listener','','',true))",ctx),'{}');
+assert.throws(()=>vm.runInContext("changeCrossEngineBinding({},'bad id','pool','TCP',false)",ctx),/Listener ID/);
+assert.throws(()=>vm.runInContext("changeCrossEngineBinding({},'ok','missing','TCP',false)",ctx),/compatible/);
+assert.throws(()=>vm.runInContext("changeCrossEngineBinding({'TCP':{}},'tcp','pool','TCP',false)",ctx),/unique/);
+assert.equal(vm.runInContext('JSON.stringify(data.crossEngineBindings)',ctx),'{}');
+vm.runInContext("currentRole='Viewer'",ctx);
+assert.doesNotMatch(vm.runInContext('crossEnginePanel()',ctx),/cross-engine-upsert/);
+
 vm.runInContext("topologyDraft={mode:'ha-pair',publicVip:'vip.example.invalid',gateways:[{id:'node-dc',hostname:'<img src=x>',site:'dc'},{id:'node-dr',hostname:'dr.example.invalid',site:'dr'}],workloads:[]}",ctx);
 const design=vm.runInContext('architecturePreview()',ctx);
 assert.match(design,/Primary data center/);
