@@ -123,6 +123,22 @@ internal sealed class AdcFenceLifecycle
         if(r.Epoch<=0||r.Outcome is not null)throw new InvalidOperationException("No active persisted fence.");
         transport.Assert(a.Transaction,r.Epoch);
     }
+    internal void CompleteUpgrade(AdcUpgradeCoordinator.Receipt terminal)
+    {
+        var a=approval.Read();
+        var intent=terminal.Intent;
+        var committed=terminal.Phase==AdcUpgradeCoordinator.Phase.Committed;
+        if(terminal.Phase is not (AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack)||
+            intent.Transaction!=a.Transaction||intent.Sequence!=a.Sequence||intent.Before!=a.Before||intent.After!=a.After||
+            terminal.Evidence is not {GatewayReady:true,L4Ready:true} evidence||
+            evidence.Source!=(committed?intent.TargetSource:intent.PreviousSource)||
+            evidence.Configuration!=(committed?a.After:a.Before))
+            throw new InvalidOperationException("Exact release-bound terminal upgrade evidence required.");
+        // Reuse the durable CAS release protocol. No ordinary deployment
+        // journal is fabricated or rewritten by the binary upgrade.
+        Complete(new(3,a.Transaction,a.Sequence,committed?Phase.Committed:Phase.RolledBack,
+            a.Before,a.After,new(evidence.Configuration,true,true)));
+    }
     internal void Complete(AdcDeploymentJournal.State terminal)
     {
         var a=approval.Read();
