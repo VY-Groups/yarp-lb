@@ -13,8 +13,14 @@ param(
     [Parameter(Mandatory,ParameterSetName='Commission')][string]$ProvisionScript,
     [Parameter(Mandatory,ParameterSetName='Commission')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$ProvisionSha256,
     [Parameter(Mandatory,ParameterSetName='BindScope')][switch]$BindScope,
-    [Parameter(Mandatory,ParameterSetName='BindScope')][string]$RoleLicenseScript,
-    [Parameter(Mandatory,ParameterSetName='BindScope')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$RoleLicenseSha256,
+    [Parameter(Mandatory,ParameterSetName='BindScope')]
+    [Parameter(Mandatory,ParameterSetName='Authority')][string]$RoleLicenseScript,
+    [Parameter(Mandatory,ParameterSetName='BindScope')]
+    [Parameter(Mandatory,ParameterSetName='Authority')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$RoleLicenseSha256,
+    [Parameter(Mandatory,ParameterSetName='Authority')][ValidateSet('prepare','license-init','license-request','license-import','license-scope','quorum-import','verify','bootstrap-import','role-init','role-request','role-import','role-verify')][string]$AuthorityAction,
+    [Parameter(ParameterSetName='Authority')][ValidatePattern('^[A-F0-9]{64}$')][string]$AuthorityPin,
+    [Parameter(ParameterSetName='Authority')][ValidatePattern('^[A-F0-9]{64}$')][string]$AuthorityScope,
+    [Parameter(ParameterSetName='Authority')][ValidateSet('gateway','l4')][string]$AuthorityRole,
     [Parameter(Mandatory,ParameterSetName='BindScope')][ValidatePattern('^[A-F0-9]{64}$')][string]$ExpectedScope,
     [Parameter(Mandatory,ParameterSetName='Finalize')][switch]$Finalize,
     [Parameter(Mandatory,ParameterSetName='Finalize')][string]$Policy,
@@ -100,6 +106,7 @@ function Invoke-Verified([string]$Action,[string]$Path,[string]$Marker){
 }
 $finalizing=$PSCmdlet.ParameterSetName -eq 'Finalize'
 $binding=$PSCmdlet.ParameterSetName -eq 'BindScope'
+$authority=$PSCmdlet.ParameterSetName -eq 'Authority'
 $ReleaseVerifier=Resolve-Local $ReleaseVerifier $false
 $ReleaseTrust=Resolve-Local $ReleaseTrust $false
 $inputs=@($ReleaseVerifier,$ReleaseTrust)
@@ -111,13 +118,20 @@ if($finalizing){
     if(-not $BindScope){throw 'Explicit license binding required'}
     $RoleLicenseScript=Resolve-Local $RoleLicenseScript $false
     $inputs+=@($RoleLicenseScript)
+}elseif($authority){
+    $roleAction=$AuthorityAction.StartsWith('role-',[StringComparison]::Ordinal)
+    $needsPin=$AuthorityAction -in @('license-import','quorum-import','bootstrap-import','role-import')
+    $needsScope=$AuthorityAction -in @('role-import','role-verify')
+    if($roleAction -ne [bool]$AuthorityRole -or $needsPin -ne [bool]$AuthorityPin -or $needsScope -ne [bool]$AuthorityScope){throw 'Unexpected commissioning authority arguments'}
+    $RoleLicenseScript=Resolve-Local $RoleLicenseScript $false
+    $inputs+=@($RoleLicenseScript)
 }else{
     $Payload=Resolve-Local $Payload $true
     $ProvisionScript=Resolve-Local $ProvisionScript $false
     $inputs+=@($ProvisionScript)
 }
 foreach($path in $inputs){
-    if(((-not $finalizing -and -not $binding) -and $path.StartsWith($Payload+'\',[StringComparison]::OrdinalIgnoreCase)) -or
+    if(((-not $finalizing -and -not $binding -and -not $authority) -and $path.StartsWith($Payload+'\',[StringComparison]::OrdinalIgnoreCase)) -or
        $path.StartsWith($installed+'\',[StringComparison]::OrdinalIgnoreCase)){throw 'Release authority must be outside engine payloads'}
 }
 function Invoke-Controller([string]$Arguments) {
@@ -235,7 +249,7 @@ $scratch=$null
 try{
     try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true;throw 'Interrupted installation: reviewed recovery required'}
     if(-not $locked){throw 'Installation lock held'}
-    if(-not $finalizing -and -not $binding){Assert-Fresh}
+    if(-not $finalizing -and -not $binding -and -not $authority){Assert-Fresh}
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -265,6 +279,47 @@ try{
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
         Invoke-LicenseBinding
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+    }elseif($authority){
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        function Assert-DisabledRoles {
+            foreach($name in $names){
+                $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+                if(-not $service -or $service.StartName -ne ('NT SERVICE\'+$name) -or
+                    $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Expected disabled stopped commissioned services'}
+            }
+        }
+        Assert-DisabledRoles
+        if($roleAction){
+            $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
+            Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
+            $command=$AuthorityAction.Substring(5)
+            $params=@{Role=$AuthorityRole;Command=$command;ReleaseVerifier=$pinnedVerifier;
+                VerifierSha256=$VerifierSha256;ReleaseTrust=$pinnedTrust;ReleaseTrustSha256=$ReleaseTrustSha256;SourceCommit=$SourceCommit}
+            if($AuthorityPin){$params.Pin=$AuthorityPin}
+            if($AuthorityScope){$params.Scope=$AuthorityScope}
+            $observed=@(& $pinnedRole @params)
+            if($observed -cnotcontains ('ADC_WINDOWS_ROLE_JOB_COMPLETE '+$AuthorityRole+' '+$command)){throw 'Role licensing evidence absent'}
+        }else{
+            $command=if($AuthorityAction -eq 'bootstrap-import'){'--adc-import-bootstrap '+$AuthorityPin}
+                else{'--adc-controller '+$AuthorityAction+$(if($AuthorityPin){' '+$AuthorityPin}else{''})}
+            $observed=Invoke-Controller $command
+            $expected=switch($AuthorityAction){
+                'prepare' {'ADC_CONTROLLER_AUTHORITY_STAGING_READY'}
+                'license-init' {'ADC_CONTROLLER_LICENSE_IDENTITY_READY'}
+                'license-request' {'ADC_CONTROLLER_LICENSE_REQUEST_READY'}
+                'license-import' {'ADC_CONTROLLER_LICENSE_ACTIVE'}
+                'quorum-import' {'ADC_CONTROLLER_QUORUM_IMPORTED'}
+                'verify' {'ADC_CONTROLLER_AUTHORITY_VERIFIED'}
+                default {$null}
+            }
+            if($expected -and $observed -cne $expected){throw 'Controller authority evidence absent'}
+            if($AuthorityAction -eq 'license-scope'){
+                if($observed -cnotmatch '^ADC_CONTROLLER_LICENSE_SCOPE [A-F0-9]{64}$'){throw 'Controller scope evidence absent'}
+                $publicScope=$observed
+            }
+        }
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        Assert-DisabledRoles
     }else{
         $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
         Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576
@@ -298,4 +353,8 @@ try{
 }
 if($finalizing){Write-Output ('ADC_WINDOWS_SIGNED_INSTALL_FINALIZED '+$SourceCommit)}
 elseif($binding){Write-Output ('ADC_WINDOWS_LICENSE_SCOPE_BOUND '+$ExpectedScope)}
+elseif($authority){
+    if($AuthorityAction -eq 'license-scope'){Write-Output $publicScope}
+    Write-Output ('ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE '+$AuthorityAction+$(if($AuthorityRole){' '+$AuthorityRole}else{''}))
+}
 else{Write-Output ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$SourceCommit)}

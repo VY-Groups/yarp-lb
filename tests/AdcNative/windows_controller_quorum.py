@@ -196,7 +196,16 @@ try:
     pin=stage(settings)
     ctl("quorum-import","0"*64,code=78)
     if quorum.exists():raise RuntimeError("Wrong digest published quorum")
-    ctl("quorum-import",pin,marker="ADC_CONTROLLER_QUORUM_IMPORTED")
+    setup=Path(os.environ["GC_ADC_SIGNED_SETUP"])
+    if digest(setup)!=os.environ["GC_ADC_SIGNED_SETUP_SHA256"]:
+        raise RuntimeError("Signed setup digest differs")
+    def setup_authority(*args,code=0):
+        result=subprocess.run([str(setup),"authority",*args],capture_output=True,text=True,timeout=300)
+        if result.returncode!=code or code==0 and result.stdout.strip()!="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[0]:
+            raise RuntimeError("Unexpected signed Setup authority result: "+str(result.returncode))
+    setup_authority("quorum-import","0"*64,code=78)
+    if quorum.exists():raise RuntimeError("Setup wrong pin published quorum")
+    setup_authority("quorum-import",pin)
     ctl("verify",marker="ADC_CONTROLLER_AUTHORITY_VERIFIED")
     ctl("quorum-import",pin,code=78)
     before={n:digest(quorum/n) for n in ("quorum.json","ca.pem","client.pem","client.key")}

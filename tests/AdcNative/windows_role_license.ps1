@@ -294,10 +294,16 @@ try{
         Must ($LASTEXITCODE -eq $Code) 'Unexpected Windows controller result'
         if($Marker){Must ($observed -ccontains $Marker) 'Missing Windows controller evidence'}
     }
-    Controller @('prepare') 0 'ADC_CONTROLLER_AUTHORITY_STAGING_READY'
-    Controller @('license-init') 0 'ADC_CONTROLLER_LICENSE_IDENTITY_READY'
-    Controller @('license-init') 78 $null
-    Controller @('license-request') 0 'ADC_CONTROLLER_LICENSE_REQUEST_READY'
+    function SetupAuthority([string[]]$Arguments,[int]$Code,[string]$Marker){
+        Must ((Get-FileHash -LiteralPath $setup).Hash -ceq $env:GC_ADC_SIGNED_SETUP_SHA256) 'Signed setup digest changed'
+        $observed=@(& $setup authority @Arguments)
+        Must ($LASTEXITCODE -eq $Code) 'Unexpected signed Setup authority result'
+        if($Marker){Must ($observed -ccontains $Marker) 'Missing signed Setup authority evidence'}
+    }
+    SetupAuthority @('prepare') 0 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE prepare'
+    SetupAuthority @('license-init') 0 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE license-init'
+    SetupAuthority @('license-init') 78 $null
+    SetupAuthority @('license-request') 0 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE license-request'
     $controllerKey=Join-Path $controller 'commercial-license\installation.key'
     $controllerHash=(Get-FileHash -LiteralPath $controllerKey).Hash
     Must ($controllerHash -ne $keyHashes.gateway -and $controllerHash -ne $keyHashes.l4) 'Controller reused role identity'
@@ -305,10 +311,10 @@ try{
     $allocation=Join-Path $staging 'controller.lic'
     Invoke-Dotnet @($dll,'--ci-adc-fleet-license',$keys,(Join-Path $staging 'controller.gcr'),$allocation,'dc')
     $allocationPin=(Get-FileHash -LiteralPath $allocation).Hash
-    Controller @('license-import',('0'*64)) 78 $null
-    Controller @('license-scope') 78 $null
-    Controller @('license-import',$allocationPin) 0 'ADC_CONTROLLER_LICENSE_ACTIVE'
-    Controller @('license-scope') 0 ('ADC_CONTROLLER_LICENSE_SCOPE '+$scope)
+    SetupAuthority @('license-import',('0'*64)) 78 $null
+    SetupAuthority @('license-scope') 78 $null
+    SetupAuthority @('license-import',$allocationPin) 0 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE license-import'
+    SetupAuthority @('license-scope') 0 ('ADC_CONTROLLER_LICENSE_SCOPE '+$scope)
     $roleScript=(Resolve-Path -LiteralPath '.\ops\adc\Invoke-RoleLicense.ps1').Path
     $roleScriptPin=(Get-FileHash -LiteralPath $roleScript).Hash
     function BindScope($approved,$scriptPin,$message){

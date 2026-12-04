@@ -285,8 +285,19 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
                 if not windows:(source/name).chmod(0o600)
             write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest().upper() for name in import_names})
-            import_command=[str(gateway/"GatewayCoreYarp.exe")] if licensed_windows else [dotnet,controller]
-            run(import_command+["--adc-import-bootstrap",hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()])
+            import_pin=hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()
+            if licensed_windows:
+                setup=pathlib.Path(os.environ["GC_ADC_SIGNED_SETUP"])
+                if hashlib.sha256(setup.read_bytes()).hexdigest().upper()!=os.environ["GC_ADC_SIGNED_SETUP_SHA256"]:
+                    raise RuntimeError("Signed setup digest changed")
+                rejected=run([setup,"authority","bootstrap-import","0"*64],False,timeout=300)
+                if rejected.returncode!=78 or (commissioned/"shared/manifest.json").exists():
+                    raise RuntimeError("Wrong bootstrap pin changed active configuration")
+                result=run([setup,"authority","bootstrap-import",import_pin],timeout=300)
+                if "ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE bootstrap-import" not in result.stdout:
+                    raise RuntimeError("Signed setup bootstrap import evidence absent")
+            else:
+                run([dotnet,controller,"--adc-import-bootstrap",import_pin])
             active={"manifest.json":commissioned/"shared/manifest.json",
                     "appsettings.json":role/"config/appsettings.json","listeners.json":role/"config/listeners.json",
                     "l4.json":commissioned/("l4" if windows else "gateway-l4")/"config/l4.json"}

@@ -84,6 +84,16 @@ internal static class Setup
                 ["commission"]=>[],
                 ["commission",var payload]=>["-Payload",Local(payload,true)],
                 ["bind-scope",var scope] when Hex(scope,64)&&scope==scope.ToUpperInvariant()=>["-BindScope","-ExpectedScope",scope],
+                ["authority",var action] when action is "prepare" or "license-init" or "license-request" or "license-scope" or "verify"=>
+                    ["-AuthorityAction",action],
+                ["authority",var action,var digest] when (action is "license-import" or "quorum-import" or "bootstrap-import")&&Hex(digest,64)&&digest==digest.ToUpperInvariant()=>
+                    ["-AuthorityAction",action,"-AuthorityPin",digest],
+                ["role",var roleName,var action] when (roleName is "gateway" or "l4")&&(action is "init" or "request")=>
+                    ["-AuthorityAction","role-"+action,"-AuthorityRole",roleName],
+                ["role",var roleName,"verify",var scope] when (roleName is "gateway" or "l4")&&Hex(scope,64)&&scope==scope.ToUpperInvariant()=>
+                    ["-AuthorityAction","role-verify","-AuthorityRole",roleName,"-AuthorityScope",scope],
+                ["role",var roleName,"import",var digest,var scope] when (roleName is "gateway" or "l4")&&Hex(digest,64)&&digest==digest.ToUpperInvariant()&&Hex(scope,64)&&scope==scope.ToUpperInvariant()=>
+                    ["-AuthorityAction","role-import","-AuthorityRole",roleName,"-AuthorityPin",digest,"-AuthorityScope",scope],
                 ["finalize",var policy,var pin] when Hex(pin,64)&&pin==pin.ToUpperInvariant()=>["-Finalize","-Policy",Local(policy,false),"-PolicySha256",pin],
                 _=>throw new ArgumentException("Usage: commission [PAYLOAD] | bind-scope SCOPE | finalize POLICY SHA256")
             };
@@ -135,7 +145,7 @@ internal static class Setup
                 info.ArgumentList.Add(arg);
             if(args[0]=="commission")
                 foreach(var arg in new[]{"-ProvisionScript",PathFor("provision.ps1"),"-ProvisionSha256",provision})info.ArgumentList.Add(arg);
-            if(args[0]=="bind-scope")
+            if(args[0] is "bind-scope" or "authority" or "role")
                 foreach(var arg in new[]{"-RoleLicenseScript",PathFor("role.ps1"),"-RoleLicenseSha256",role})info.ArgumentList.Add(arg);
             using var child=Process.Start(info)??throw new InvalidOperationException("Setup worker unavailable.");
             var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
@@ -145,9 +155,18 @@ internal static class Setup
             var expected=args[0] switch{
                 "commission"=>"ADC_WINDOWS_SIGNED_COMMISSIONING_READY "+commit,
                 "bind-scope"=>"ADC_WINDOWS_LICENSE_SCOPE_BOUND "+args[1],
+                "authority"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[1],
+                "role"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE role-"+args[2]+" "+args[1],
                 _=>"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED "+commit};
             if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))
                 throw new InvalidOperationException("Signed setup operation refused or incomplete.");
+            if(args is ["authority","license-scope"])
+            {
+                var rows=result.Split('\n').Select(line=>line.Trim()).Where(line=>line.StartsWith("ADC_CONTROLLER_LICENSE_SCOPE ",StringComparison.Ordinal)).ToArray();
+                if(rows.Length!=1||!Hex(rows[0]["ADC_CONTROLLER_LICENSE_SCOPE ".Length..],64))
+                    throw new InvalidDataException("Public scope evidence invalid.");
+                expected=rows[0]+Environment.NewLine+expected;
+            }
             successMarker=expected;status=0;
         }
         catch(Exception e){Console.Error.WriteLine("Commercial Setup refused: "+e.GetType().Name);}
