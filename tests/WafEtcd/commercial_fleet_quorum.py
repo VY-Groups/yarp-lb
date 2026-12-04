@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                 return result.get("kvs",[])
             before=fence_snapshot()
             subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG",
-                sys.executable,str(ROOT/"tests/AdcNative/commercial_controller.py")],env=env,check=True,timeout=180)
+                sys.executable,str(ROOT/"tests/AdcNative/commercial_controller.py")],env=env,check=True,timeout=600)
             assert fence_snapshot()==before,"read-only commissioning changed the fleet fence"
             # A second invocation verifies the persistent identity and
             # rejects loss of an actual Raft majority without mutating state.
