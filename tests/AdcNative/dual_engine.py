@@ -414,9 +414,29 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
             files(candidate,tcp,vip,"signed-initial-activation")
             rewrite(candidate)
+            # CI-only copy of independently built release authority. Keep
+            # these files in the existing private controller directory, not
+            # the service-role directories or the signed engine package.
+            release_fixture=pathlib.Path(commercial)
+            authority=commissioned/"controller/installer-authority"
+            authority.mkdir(mode=0o700)
+            for src,dest,mode in ((release_fixture/"verifier/GatewayCore.ReleasePackageVerifier",authority/"verifier",0o700),
+                                  (release_fixture/"release/release-trust.json",authority/"trust.json",0o600)):
+                shutil.copyfile(src,dest)
+                dest.chmod(mode)
+            source_pin=(release_fixture/"source.commit").read_text().strip()
+            verifier_pin=(release_fixture/"verifier.sha256").read_text().strip().upper()
+            trust_pin=(release_fixture/"release.sha256").read_text().strip().upper()
+            for file,pin in ((authority/"verifier",verifier_pin),(authority/"trust.json",trust_pin)):
+                if hashlib.sha256(file.read_bytes()).hexdigest().upper()!=pin:
+                    raise RuntimeError("Independent finalizer release pin mismatch")
+            finalizer_env=dict(os.environ,GC_ADC_FINALIZER=str(repo/"ops/adc/complete-commercial-linux.sh"),
+                GC_ADC_FINALIZER_SOURCE=source_pin,GC_ADC_FINALIZER_VERIFIER=str(authority/"verifier"),
+                GC_ADC_FINALIZER_VERIFIER_PIN=verifier_pin,GC_ADC_FINALIZER_TRUST=str(authority/"trust.json"),
+                GC_ADC_FINALIZER_TRUST_PIN=trust_pin)
             def activate(op,seq,approved):
                 r=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine",op,str(state),str(seq)],
-                                 input=json.dumps(approved),capture_output=True,text=True,timeout=420)
+                                 input=json.dumps(approved),capture_output=True,text=True,timeout=420,env=finalizer_env)
                 if approved["password"] in r.stdout or approved["password"] in r.stderr:
                     raise RuntimeError("Activation leaked approved input")
                 print(r.stdout,flush=True)

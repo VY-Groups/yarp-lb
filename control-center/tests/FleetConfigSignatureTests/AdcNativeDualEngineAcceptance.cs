@@ -237,9 +237,17 @@ internal static class AdcNativeDualEngineAcceptance
                     purpose=activation?"initial-activation":null});
             int Operator(string command)
             {
-                var info=new ProcessStartInfo("dotnet"){UseShellExecute=false};
-                foreach(var arg in new[]{Path.Combine(separate&&OperatingSystem.IsLinux()?"/opt/gatewaycore/adc":commercial,"gateway","GatewayCoreYarp.dll"),separate?"--adc-controller":"--adc-deploy",
-                    command,policyPath,Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)))})info.ArgumentList.Add(arg);
+                var finalizing=activation&&command=="complete-initial-install";
+                var policyDigest=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
+                var info=new ProcessStartInfo(finalizing?"/bin/bash":"dotnet"){UseShellExecute=false};
+                string Required(string key)=>Environment.GetEnvironmentVariable(key)
+                    ??throw new InvalidOperationException("Missing independently pinned finalizer fixture input.");
+                var arguments=finalizing?new[]{"-p",Required("GC_ADC_FINALIZER"),Required("GC_ADC_FINALIZER_SOURCE"),
+                    Required("GC_ADC_FINALIZER_VERIFIER"),Required("GC_ADC_FINALIZER_VERIFIER_PIN"),
+                    Required("GC_ADC_FINALIZER_TRUST"),Required("GC_ADC_FINALIZER_TRUST_PIN"),policyPath,policyDigest}:
+                    new[]{Path.Combine(separate&&OperatingSystem.IsLinux()?"/opt/gatewaycore/adc":commercial,"gateway","GatewayCoreYarp.dll"),
+                        separate?"--adc-controller":"--adc-deploy",command,policyPath,policyDigest};
+                foreach(var arg in arguments)info.ArgumentList.Add(arg);
                 // The licensed controller owns its own installation identity
                 // and quorum credential. Never point the operator at either
                 // data-plane service state directory.
@@ -247,8 +255,32 @@ internal static class AdcNativeDualEngineAcceptance
                     ?Path.Combine(adcRoot,"controller"):state;
                 if(separate)info.Environment.Remove("GATEWAYCORE_FLEET_QUORUM_CONFIG");
                 else info.Environment["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!;
+                // Independently wrong verifier pin must refuse before the
+                // controller executes. The actual activation then consumes
+                // the very same protected policy and approved release pins.
+                if(finalizing)
+                {
+                    info.ArgumentList[4]=new string('0',64);
+                    using var rejected=Process.Start(info)??throw new InvalidOperationException("Finalizer did not start.");
+                    if(!rejected.WaitForExit(30000)){rejected.Kill(true);throw new TimeoutException("Finalizer refusal deadline expired.");}
+                    Must(rejected.ExitCode==78,"finalizer refuses independently wrong verifier pin");
+                    Must(Read(config).Identity==before.Identity&&StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,
+                        "untrusted finalizer input preserves stopped baseline");
+                    Must(!File.Exists(Path.Combine(journalDir,"adc-initial-activation-"+tx+".json")),
+                        "untrusted release input never enters activation");
+                    info.ArgumentList[4]=Required("GC_ADC_FINALIZER_VERIFIER_PIN");
+                    info.RedirectStandardOutput=true;
+                }
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
+                var output=finalizing?child.StandardOutput.ReadToEndAsync():null;
                 if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
+                if(output is not null)
+                {
+                    var observed=output.GetAwaiter().GetResult();
+                    Console.WriteLine(observed);
+                    Must(observed.Split('\n').Any(line=>line.Trim()=="ADC_LINUX_SIGNED_INSTALL_FINALIZED "+Required("GC_ADC_FINALIZER_SOURCE"))==(child.ExitCode==0),
+                        "signed finalizer completion marker agrees with controller outcome");
+                }
                 return child.ExitCode;
             }
             if(activation)
