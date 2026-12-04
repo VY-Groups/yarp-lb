@@ -181,14 +181,45 @@ try:
                           "leafSha256":ids[names[i]][2],"memberId":str(header["member_id"])})
     if len({x["memberId"] for x in endpoints})!=3:
         raise RuntimeError("Native Windows Raft member identity collision")
+    setup=Path(os.environ["GC_ADC_SIGNED_SETUP"])
+    if digest(setup)!=os.environ["GC_ADC_SIGNED_SETUP_SHA256"]:
+        raise RuntimeError("Signed setup digest differs")
+    external=root/"approved-input"
+    external.mkdir()
+    def protected_stage(name,path):
+        pin=digest(path)
+        def stage_with(digest_pin,code):
+            result=subprocess.run([str(setup),"stage",name,str(path),digest_pin],
+                                  capture_output=True,text=True,timeout=300)
+            if result.returncode!=code or code==0 and result.stdout.strip()!="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage":
+                raise RuntimeError("Unexpected signed Setup staging result")
+        stage_with("0"*64,78)
+        if (staging/name).exists():raise RuntimeError("Wrong digest published quorum input")
+        stage_with(pin,0)
+        stage_with(pin,78)
+        if digest(staging/name)!=pin:raise RuntimeError("Staged quorum input changed")
     for source,name in ((ca,"ca.pem"),(writer_cert,"client.pem"),(writer_key,"client.key")):
-        with (staging/name).open("xb") as output:output.write(source.read_bytes())
+        path=external/name
+        with path.open("xb") as output:output.write(source.read_bytes())
+        protected_stage(name,path)
     config=staging/"quorum.json"; manifest=staging/"quorum-import.json"
     settings={"scope":scope,"clusterId":cluster,"caFile":str(quorum/"ca.pem"),
               "certFile":str(quorum/"client.pem"),"keyFile":str(quorum/"client.key"),"endpoints":endpoints}
     def stage(doc):
-        config.write_text(json.dumps(doc),encoding="utf-8")
-        manifest.write_text(json.dumps({n:digest(staging/n) for n in ("quorum.json","ca.pem","client.pem","client.key")}),encoding="utf-8")
+        content=json.dumps(doc)
+        if config.exists():
+            # Existing negative cases deliberately simulate staged corruption.
+            config.write_text(content,encoding="utf-8")
+        else:
+            path=external/config.name
+            path.write_text(content,encoding="utf-8")
+            protected_stage(config.name,path)
+        content=json.dumps({n:digest(staging/n) for n in ("quorum.json","ca.pem","client.pem","client.key")})
+        if manifest.exists():manifest.write_text(content,encoding="utf-8")
+        else:
+            path=external/manifest.name
+            path.write_text(content,encoding="utf-8")
+            protected_stage(manifest.name,path)
         return digest(manifest)
     wrong=stage(dict(settings,scope="F"*64))
     ctl("quorum-import",wrong,code=78)
@@ -196,9 +227,7 @@ try:
     pin=stage(settings)
     ctl("quorum-import","0"*64,code=78)
     if quorum.exists():raise RuntimeError("Wrong digest published quorum")
-    setup=Path(os.environ["GC_ADC_SIGNED_SETUP"])
-    if digest(setup)!=os.environ["GC_ADC_SIGNED_SETUP_SHA256"]:
-        raise RuntimeError("Signed setup digest differs")
+    print("ADC_WINDOWS_SIGNED_PROTECTED_QUORUM_STAGING_PASS",flush=True)
     def setup_authority(*args,code=0):
         result=subprocess.run([str(setup),"authority",*args],capture_output=True,text=True,timeout=300)
         if result.returncode!=code or code==0 and result.stdout.strip()!="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[0]:
