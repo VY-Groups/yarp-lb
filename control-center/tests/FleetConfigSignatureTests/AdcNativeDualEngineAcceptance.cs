@@ -525,6 +525,12 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(InvokeUpgrade("recover-upgrade",rollback?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED")==0&&
                     Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
                     "native upgrade terminal recovery is read-only and idempotent");
+                var initialBoot=evidence.RootElement.GetProperty("dispatchBootIdentity").GetString();
+                Must(initialBoot==AdcBootConfiguration.CurrentBootIdentity(),"native dispatch records actual OS boot identity");
+                Must(InvokeUpgrade("verify-upgrade-reboot")==78&&InvokeUpgrade("recover-upgrade-after-reboot")==78&&
+                    Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
+                    "same native boot cannot certify post-reboot recovery or readiness");
+                Console.WriteLine("ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS");
                 Console.WriteLine("ADC_NATIVE_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
                 return;
             }
