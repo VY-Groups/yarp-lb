@@ -5,9 +5,9 @@ set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset BASH_ENV ENV CDPATH
-[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after]' >&2; exit 64; }
+[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after|prepare-migration|migrate-state|recover-migration]' >&2; exit 64; }
 proof=${8:-}
-[[ $# == 7 || $proof == before || $proof == after ]] || exit 64
+[[ $# == 7 || $proof == before || $proof == after || $proof == prepare-migration || $proof == migrate-state || $proof == recover-migration ]] || exit 64
 source=$1
 verifier=$2
 verifier_pin=${3^^}
@@ -72,7 +72,8 @@ verify
 # distributed fence, license, rollback, readiness and boot receipts.
 # Do not retry an interrupted controller command automatically.
 command=complete-initial-install
-if [[ -n $proof ]]; then command=verify-runtime-$proof; fi
+if [[ $proof == before || $proof == after ]]; then command=verify-runtime-$proof
+elif [[ -n $proof ]]; then command=$proof; fi
 cd -- "$installed/gateway"
 invoke_controller() {
     env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR="$work" \
@@ -81,9 +82,18 @@ invoke_controller() {
 }
 if [[ -n $proof ]]; then
     observed=$(invoke_controller)
-    [[ $observed == "ADC_LICENSED_RUNTIME_VERIFIED $proof" ]] || exit 78
+    case "$proof" in
+        before|after) [[ $observed == "ADC_LICENSED_RUNTIME_VERIFIED $proof" ]] || exit 78 ;;
+        prepare-migration) [[ $observed == ADC_CUSTOMER_MIGRATION_PREPARED ]] || exit 78 ;;
+        migrate-state) [[ $observed == ADC_CUSTOMER_MIGRATION_COMMITTED ]] || exit 78 ;;
+        recover-migration) [[ $observed == ADC_CUSTOMER_MIGRATION_COMMITTED || $observed == ADC_CUSTOMER_MIGRATION_ROLLEDBACK ]] || exit 78 ;;
+    esac
 else
     invoke_controller
 fi
 verify
-if [[ -n $proof ]]; then echo "ADC_LINUX_SIGNED_RUNTIME_VERIFIED $source $proof"; else echo "ADC_LINUX_SIGNED_INSTALL_FINALIZED $source"; fi
+case "$proof" in
+    before|after) echo "ADC_LINUX_SIGNED_RUNTIME_VERIFIED $source $proof" ;;
+    prepare-migration|migrate-state|recover-migration) echo "ADC_LINUX_SIGNED_MIGRATION $source $observed" ;;
+    '') echo "ADC_LINUX_SIGNED_INSTALL_FINALIZED $source" ;;
+esac
