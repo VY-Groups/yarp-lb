@@ -5,7 +5,9 @@ set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset BASH_ENV ENV CDPATH
-[[ $EUID == 0 && $# == 7 ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256' >&2; exit 64; }
+[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after]' >&2; exit 64; }
+proof=${8:-}
+[[ $# == 7 || $proof == before || $proof == after ]] || exit 64
 source=$1
 verifier=$2
 verifier_pin=${3^^}
@@ -69,9 +71,11 @@ verify
 # The shipping controller, not this script, owns the signed activation,
 # distributed fence, license, rollback, readiness and boot receipts.
 # Do not retry an interrupted controller command automatically.
+command=complete-initial-install
+if [[ -n $proof ]]; then command=verify-runtime-$proof; fi
 cd -- "$installed/gateway"
 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR="$work" \
     YARP_CONTROL_PLANE_DIR="$controller" \
-    "$installed/gateway/GatewayCoreYarp" --adc-controller complete-initial-install "$policy" "$policy_pin"
+    "$installed/gateway/GatewayCoreYarp" --adc-controller "$command" "$policy" "$policy_pin"
 verify
-echo "ADC_LINUX_SIGNED_INSTALL_FINALIZED $source"
+if [[ -n $proof ]]; then echo "ADC_LINUX_SIGNED_RUNTIME_VERIFIED $source $proof"; else echo "ADC_LINUX_SIGNED_INSTALL_FINALIZED $source"; fi
