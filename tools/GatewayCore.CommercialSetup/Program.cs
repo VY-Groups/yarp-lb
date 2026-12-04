@@ -83,7 +83,7 @@ internal static class Setup
             {
                 ["upgrade-stage",var worker]=>[Local(worker,true)],
                 ["upgrade",var action,var worker,var policy,var pin] when
-                    (action is "prepare-upgrade" or "upgrade" or "recover-upgrade")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
+                    (action is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
                     [action,Local(worker,true),Local(policy,false),pin],
                 ["commission"]=>[],
                 ["commission",var payload]=>["-Payload",Local(payload,true)],
@@ -187,7 +187,7 @@ internal static class Setup
                 "verify-reboot"=>"ADC_WINDOWS_SIGNED_REBOOT_VERIFIED "+commit,
                 "verify-runtime"=>"ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED "+commit+" "+args[1],
                 _=>"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED "+commit};
-            if(args is ["upgrade","recover-upgrade",_,_,_])
+            if(args is ["upgrade","recover-upgrade" or "recover-upgrade-after-reboot",_,_,_])
             {
                 var rollback="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK "+commit;
                 if(result.Split('\n').Any(line=>line.Trim()==rollback))expected=rollback;
@@ -196,6 +196,14 @@ internal static class Setup
             {
                 var rollback="ADC_WINDOWS_SIGNED_MIGRATION "+commit+" ADC_CUSTOMER_MIGRATION_ROLLEDBACK";
                 if(result.Split('\n').Any(line=>line.Trim()==rollback))expected=rollback;
+            }
+            if(args is ["upgrade","verify-upgrade-reboot",_,_,_])
+            {
+                var rows=result.Split('\n').Select(line=>line.Trim()).Where(line=>line.StartsWith("ADC_UPGRADE_POST_REBOOT_VERIFIED ",StringComparison.Ordinal)).ToArray();
+                if(rows.Length!=1)throw new InvalidDataException("Missing signed upgrade reboot evidence.");
+                var match=System.Text.RegularExpressions.Regex.Match(rows[0],@"\AADC_UPGRADE_POST_REBOOT_VERIFIED previous=([A-F0-9]{64}) current=([A-F0-9]{64}) "+commit+@"\z");
+                if(!match.Success||match.Groups[1].Value==match.Groups[2].Value)throw new InvalidDataException("Distinct native boot identities required.");
+                expected=rows[0];
             }
             if(args[0]=="verify-reboot")
             {
