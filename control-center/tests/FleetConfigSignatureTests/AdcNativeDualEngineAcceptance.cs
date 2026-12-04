@@ -235,6 +235,7 @@ internal static class AdcNativeDualEngineAcceptance
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
                     purpose=activation?"initial-activation":null});
+            string? healthJson=null;
             int Operator(string command)
             {
                 var finalizing=activation&&command=="complete-initial-install";
@@ -271,15 +272,21 @@ internal static class AdcNativeDualEngineAcceptance
                     info.ArgumentList[4]=Required("GC_ADC_FINALIZER_VERIFIER_PIN");
                     info.RedirectStandardOutput=true;
                 }
+                var health=command=="health";
+                if(health)info.RedirectStandardOutput=true;
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
-                var output=finalizing?child.StandardOutput.ReadToEndAsync():null;
+                var output=finalizing||health?child.StandardOutput.ReadToEndAsync():null;
                 if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
                 if(output is not null)
                 {
                     var observed=output.GetAwaiter().GetResult();
-                    Console.WriteLine(observed);
-                    Must(observed.Split('\n').Any(line=>line.Trim()=="ADC_LINUX_SIGNED_INSTALL_FINALIZED "+Required("GC_ADC_FINALIZER_SOURCE"))==(child.ExitCode==0),
-                        "signed finalizer completion marker agrees with controller outcome");
+                    if(health)healthJson=observed;
+                    else
+                    {
+                        Console.WriteLine(observed);
+                        Must(observed.Split('\n').Any(line=>line.Trim()=="ADC_LINUX_SIGNED_INSTALL_FINALIZED "+Required("GC_ADC_FINALIZER_SOURCE"))==(child.ExitCode==0),
+                            "signed finalizer completion marker agrees with controller outcome");
+                    }
                 }
                 return child.ExitCode;
             }
@@ -372,6 +379,33 @@ internal static class AdcNativeDualEngineAcceptance
             var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
             Must(Operator("recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
                 "shipping terminal recovery is idempotent without service mutation");
+            if(separate&&OperatingSystem.IsLinux()&&operation=="commit"&&sequence==6)
+            {
+                // The shared UDP service group is live at this checkpoint.
+                // Inspect via shipping licensed authority; no privileged raw
+                // file reads, fabricated rows, or Gateway access to L4 state.
+                var ready=false;
+                for(var attempt=0;attempt<3&&!ready;attempt++)
+                {
+                    Must(Operator("health")==0&&healthJson is not null,"licensed health inspection executed");
+                    using var health=JsonDocument.Parse(healthJson!);
+                    var report=health.RootElement;
+                    Must(report.GetProperty("gatewayAuthenticatedReady").GetBoolean()&&
+                         report.GetProperty("l4ProcessId").GetInt32()==l.Pid&&
+                         report.GetProperty("gatewayProcessId").GetInt32()==g.Pid&&
+                         report.GetProperty("configSha256").GetString()==Convert.ToHexString(SHA256.HashData(target.L4Bytes())),
+                        "health evidence binds both live processes and exact approved configuration");
+                    ready=report.GetProperty("members").EnumerateArray().Any(row=>
+                        row.GetProperty("protocol").GetString()=="UDP"&&
+                        row.GetProperty("listener").GetString()=="udp"&&
+                        row.GetProperty("status").GetString()=="healthy"&&
+                        row.GetProperty("observedUtc").ValueKind==JsonValueKind.String);
+                    if(!ready)Thread.Sleep(2000);
+                }
+                Must(ready&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&Read(config).Identity==target.Identity,
+                    "shared UDP probe evidence observed without service or configuration mutation");
+                Console.WriteLine("ADC_LICENSED_CONTROLLER_HEALTH_PASS");
+            }
             Console.WriteLine("ADC_NATIVE_DUAL_"+operation.ToUpperInvariant()+"_PASS");
             return;
         }

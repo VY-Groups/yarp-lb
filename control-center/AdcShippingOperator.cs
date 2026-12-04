@@ -158,7 +158,7 @@ internal static class AdcShippingOperator
             {
                 var listener=item!.AsObject();
                 var id=listener["Name"]!.GetValue<string>();
-                var interval=listener[protocol=="TCP"?"ProbeIntervalSeconds":"UdpProbeIntervalSeconds"]?.GetValue<int>()??5;
+                var interval=listener[protocol=="TCP"?"ProbeIntervalSeconds":"UdpProbeIntervalSeconds"]?.GetValue<int>()??2;
                 var backends=listener["Backends"]!.AsArray();
                 for(int index=0;index<backends.Count;index++)
                 {
