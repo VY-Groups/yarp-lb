@@ -213,3 +213,52 @@ if (-not $actual.AreAccessRulesProtected -or
     print("PASS: verified package selection, stale-state refusal, tamper refusal, durable upgrade and rollback, idempotent replay.")
 
 
+
+    if os.name!="nt":
+        # Real fixed-path binary exchange on the disposable VM. Both release
+        # manifests are signed; neither candidate is executed in this test.
+        # No production state is created and no running service is stopped.
+        import shutil
+        from pathlib import Path
+        sudo=["sudo","--"]
+        fixed=Path("/opt/gatewaycore")
+        if fixed.exists() or fixed.is_symlink():
+            raise RuntimeError("Existing GatewayCore installation refused")
+        units=["gatewaycore-yarp.service","gatewaycore-l4.service"]
+        for unit in units:
+            state=subprocess.run(["systemctl","show",unit,"--property=LoadState","--value"],capture_output=True,text=True)
+            if state.stdout.strip()!="not-found":
+                raise RuntimeError("Existing GatewayCore service refused")
+        private=Path(subprocess.check_output(sudo+["mktemp","-d","/root/adc-exchange-ci.XXXXXXXX"],text=True).strip())
+        masked=[]
+        def root_verifier(*args,status=0):
+            result=subprocess.run(sudo+[shutil.which("dotnet"),str(verifier),*map(str,args)],capture_output=True,text=True,timeout=180)
+            if result.returncode!=status:
+                raise RuntimeError("Unexpected fixed binary exchange result: "+result.stderr[-2000:])
+            return result.stdout.strip()
+        try:
+            for src,name in ((candidate,"old"),(next_candidate,"new"),(trust,"trust.json")):
+                subprocess.run(sudo+["cp","-a","--",str(src),str(private/name)],check=True)
+                subprocess.run(sudo+["chown","-R","root:root",str(private/name)],check=True)
+            old=private/"old";new=private/"new";root_trust=private/"trust.json";installed=fixed/"adc"
+            assert root_verifier("install-linux-adc",old,source,root_trust,pin)=="ADC_LINUX_RELEASE_INSTALLED "+source
+            assert root_verifier("prepare-linux-exchange",new,wrong_source,root_trust,pin)=="ADC_LINUX_EXCHANGE_PREPARED "+wrong_source
+            def swap(target,current,status=0):
+                output=root_verifier("exchange-linux-adc",installed,target,root_trust,pin,current,wrong_source,status=status)
+                assert output==("ADC_LINUX_BINARY_EXCHANGE_COMMITTED "+target if status==0 else "")
+            swap(wrong_source,source,78)
+            for unit in units:
+                subprocess.run(sudo+["systemctl","mask",unit],check=True);masked.append(unit)
+            subprocess.run(sudo+["systemctl","daemon-reload"],check=True)
+            assert root_verifier("verify-installed-adc",installed,source,root_trust,pin)=="ADC_RELEASE_PACKAGES_VERIFIED "+source
+            swap(wrong_source,source)
+            assert root_verifier("verify-installed-adc",installed,wrong_source,root_trust,pin)=="ADC_RELEASE_PACKAGES_VERIFIED "+wrong_source
+            swap(wrong_source,source)
+            swap(source,wrong_source)
+            assert root_verifier("verify-installed-adc",installed,source,root_trust,pin)=="ADC_RELEASE_PACKAGES_VERIFIED "+source
+            swap(source,wrong_source)
+            print("ADC_SIGNED_LINUX_ATOMIC_BINARY_EXCHANGE_ROLLBACK_PASS")
+        finally:
+            for unit in masked:subprocess.run(sudo+["systemctl","unmask",unit],check=True)
+            subprocess.run(sudo+["systemctl","daemon-reload"],check=True)
+            subprocess.run(sudo+["rm","-rf","--",str(private),str(fixed)],check=True)

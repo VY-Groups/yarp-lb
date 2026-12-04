@@ -2,9 +2,10 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using GatewayCore.Licensing;
 
-if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc") ||
+if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc" or "prepare-linux-exchange") ||
       (args.Length == 6 && args[0] is "stage-adc" or "backup-installed-adc") ||
-      (args.Length == 6 && args[0] is "select-adc" or "rollback-adc")))
+      (args.Length == 6 && args[0] is "select-adc" or "rollback-adc") ||
+      (args.Length == 7 && args[0] == "exchange-linux-adc")))
 {
     Console.Error.WriteLine("Usage: verify-adc <payload-directory> <source-commit> <trust-json> <trust-sha256>");
     Console.Error.WriteLine("       verify-installed-adc <fixed-Windows-install-directory> <source-commit> <trust-json> <trust-sha256>");
@@ -13,6 +14,8 @@ if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-installed-adc" or 
     Console.Error.WriteLine("       stage-adc <payload-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
     Console.Error.WriteLine("       backup-installed-adc <fixed-install-directory> <source-commit> <trust-json> <trust-sha256> <private-stage-parent>");
     Console.Error.WriteLine("       select-adc|rollback-adc <private-store> <target-commit> <trust-json> <trust-sha256> <expected-current-or-none>");
+    Console.Error.WriteLine("       prepare-linux-exchange <private-payload> <target-commit> <trust-json> <trust-sha256>");
+    Console.Error.WriteLine("       exchange-linux-adc <fixed-install-root> <target-commit> <trust-json> <trust-sha256> <expected-current-commit> <slot-commit>");
     return 64;
 }
 
@@ -76,6 +79,18 @@ try
         PackageStage.InstallLinux(root, directory => VerifyPayload(directory));
         Console.WriteLine("ADC_LINUX_RELEASE_INSTALLED " + commit);
     }
+    else if (args[0] == "prepare-linux-exchange")
+    {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+        LinuxPackageExchange.Prepare(root, commit, directory => VerifyPayload(directory));
+        Console.WriteLine("ADC_LINUX_EXCHANGE_PREPARED " + commit);
+    }
+    else if (args[0] == "exchange-linux-adc")
+    {
+        if (!OperatingSystem.IsLinux()) throw new PlatformNotSupportedException();
+        LinuxPackageExchange.Exchange(root, commit, args[5], args[6], (directory, source) => VerifyPayload(directory, source));
+        Console.WriteLine("ADC_LINUX_BINARY_EXCHANGE_COMMITTED " + commit);
+    }
     else if (args[0] is "select-adc" or "rollback-adc")
     {
         PackageSelection.Apply(root, commit, trustSha256.ToUpperInvariant(), args[5], args[0] == "rollback-adc",
@@ -125,7 +140,7 @@ try
     }
 }
 catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException
-    or JsonException or ArgumentException or FormatException or InvalidOperationException)
+    or JsonException or ArgumentException or FormatException or InvalidOperationException or PlatformNotSupportedException)
 {
     Console.Error.WriteLine("ADC release package verification failed: " + error.GetType().Name);
     return 78;

@@ -194,13 +194,17 @@ internal static class PackageStage
     }
 
     [SupportedOSPlatform("linux")]
-    internal static void InstallLinux(string source, Action<string> verify)
+    internal static void InstallLinux(string source, Action<string> verify, string? exchangeSlot = null)
     {
         if (GetEffectiveUid()!=0) throw new UnauthorizedAccessException("Root package publication required.");
         source=Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
         LinuxPhase("private-input",()=>{RequirePrivateDirectory(source,false);VerifyProtectedTree(source);});
         LinuxPhase("signed-input",()=>verify(source));
         var parent=Path.GetDirectoryName(LinuxInstallRoot)!;
+        var destination=exchangeSlot??LinuxInstallRoot;
+        if(exchangeSlot is not null&&(Path.GetDirectoryName(exchangeSlot)!=parent||
+            !Path.GetFileName(exchangeSlot).StartsWith(".adc-exchange-",StringComparison.Ordinal)))
+            throw new InvalidDataException("Invalid fixed exchange slot.");
         static bool Contains(string outer,string inner)
         {
             var relative=Path.GetRelativePath(outer,inner);
@@ -209,8 +213,9 @@ internal static class PackageStage
         }
         if (Contains(parent,source)||Contains(source,parent))
             throw new InvalidDataException("Package extraction must be separate from installation.");
-        if (Path.Exists(LinuxInstallRoot)||new FileInfo(LinuxInstallRoot).LinkTarget is not null)
-            throw new InvalidDataException("Existing installation requires reviewed upgrade.");
+        if (Path.Exists(destination)||new FileInfo(destination).LinkTarget is not null)
+            throw new InvalidDataException("Existing installation or exchange slot refused.");
+        if(exchangeSlot is not null)VerifyInstalledLinuxTree(LinuxInstallRoot);
         LinuxPhase("fixed-parent",()=>PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory("/opt","ADC installation parent"));
         if (!Directory.Exists(parent))
         {
@@ -244,11 +249,11 @@ internal static class PackageStage
             foreach (var dir in Directory.EnumerateDirectories(temporary,"*",SearchOption.AllDirectories))
                 PackageSelection.FlushDirectory(dir);
             PackageSelection.FlushDirectory(temporary);
-            Directory.Move(temporary,LinuxInstallRoot);
+            Directory.Move(temporary,destination);
             owned=false;
             PackageSelection.FlushDirectory(parent);
-            LinuxPhase("published-protection",()=>VerifyInstalledLinuxTree(LinuxInstallRoot));
-            LinuxPhase("published-signature",()=>verify(LinuxInstallRoot));
+            LinuxPhase("published-protection",()=>VerifyInstalledLinuxTree(destination));
+            LinuxPhase("published-signature",()=>verify(destination));
         }
         finally { if (owned) Directory.Delete(temporary,recursive:true); }
     }
