@@ -821,9 +821,29 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                            x["status"]=="healthy" and x["observedUtc"] for x in report["members"])
             wait(shared_probe_evidence,"actual shared UDP probe evidence")
             print("ADC_LICENSED_SHARED_UDP_PROBE_EVIDENCE_PASS",flush=True)
+            view=admin_call("GET","/admin/api/adc-runtime-health")
+            if view.get("available") is not True:
+                raise RuntimeError("Authenticated controller health publication unavailable")
+            snapshot=view["snapshot"]
+            if (snapshot["gatewayConfigSha256"]!=hashlib.sha256(active["appsettings.json"].read_bytes()).hexdigest().upper() or
+                snapshot["configSha256"]!=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper() or
+                not snapshot["gatewayAuthenticatedReady"] or not any(x["protocol"]=="UDP" and x["listener"]=="udp" and
+                    x["port"]==backend.server_port and x["status"]=="healthy" for x in snapshot["members"])):
+                raise RuntimeError("Dashboard health publication differs from verified live shared configuration")
+            # A valid client TLS certificate alone is not an administrator session.
+            unauthenticated=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context))
+            try:
+                with unauthenticated.open(admin_base+"/admin/api/adc-runtime-health",timeout=10):
+                    raise RuntimeError("Unauthenticated controller health disclosed")
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (401,403):raise RuntimeError("Unexpected health authorization refusal") from None
+                exc.close()
+            print("ADC_AUTHENTICATED_CONTROLLER_HEALTH_DASHBOARD_PASS",flush=True)
         print("ADC_NATIVE_SHARED_OBJECT_CREATE_PASS",flush=True)
         shared_candidate(3,backend.server_port)
         invoke("commit",7);verify_object_commit("shared object update")
+        if licensed_initial and admin_call("GET","/admin/api/adc-runtime-health").get("available") is not False:
+            raise RuntimeError("Dashboard accepted prior configuration health evidence")
         print("ADC_NATIVE_SHARED_OBJECT_UPDATE_PASS",flush=True)
         original={name:f.read_bytes() for name,f in active.items()}
         # A syntactically valid, synchronized but unavailable shared origin

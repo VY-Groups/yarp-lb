@@ -93,6 +93,8 @@ assert.match(vm.runInContext("modulePage('gslb')",ctx),/Manual deployment eviden
 vm.runInContext("currentRole='Administrator'; data.clusters={pool:{Metadata:{'ADC.ServiceGroupTemplate':'template'}}}; data.serviceGroups={template:{Policy:'RoundRobin',Members:{origin:{TrafficRole:'primary'}}}}; data.disabled={}; data.crossEngineBindings={};",ctx);
 assert.match(vm.runInContext('crossEnginePanel()',ctx),/Add \/ update binding/);
 assert.match(vm.runInContext('crossEnginePanel()',ctx),/Import L4 snapshot/);
+assert.match(vm.runInContext('crossEnginePanel()',ctx),/Refresh verified controller health/);
+assert.match(vm.runInContext('crossEnginePanel()',ctx),/No runtime snapshot loaded/);
 assert.equal(vm.runInContext("JSON.stringify(changeCrossEngineBinding({},'tcp-listener','pool','TCP',false))",ctx),'{"tcp-listener":{"Cluster":"pool","ServiceGroup":"template","Protocol":"TCP"}}');
 assert.equal(vm.runInContext("JSON.stringify(changeCrossEngineBinding({'tcp-listener':{}},'tcp-listener','','',true))",ctx),'{}');
 assert.throws(()=>vm.runInContext("changeCrossEngineBinding({},'bad id','pool','TCP',false)",ctx),/Listener ID/);

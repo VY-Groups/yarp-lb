@@ -193,19 +193,22 @@ internal sealed class AdcProvisionedActiveStorage
             if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
             using(var output=new FileStream(temporary,options))
             {
-                if(OperatingSystem.IsWindows())
-                {
-                    var acl=new FileSecurity();
-                    acl.SetAccessRuleProtection(true,false);
-                    acl.SetOwner(new SecurityIdentifier("S-1-5-32-544"));
-                    foreach(var sid in Administrators)
-                        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),FileSystemRights.FullControl,AccessControlType.Allow));
-                    foreach(var sid in SharedReaders())
-                        acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),FileSystemRights.ReadAndExecute,AccessControlType.Allow));
-                    output.SetAccessControl(acl);
-                    CheckAcl(output.GetAccessControl(),SharedReaders(),false,true);
-                }
                 output.Write(bytes);output.Flush(true);
+            }
+            if(OperatingSystem.IsWindows())
+            {
+                // The parent allows no engine writes. Set the explicit DACL
+                // by protected path, not a stream opened without WRITE_DAC.
+                var acl=new FileSecurity();
+                acl.SetAccessRuleProtection(true,false);
+                acl.SetOwner(new SecurityIdentifier("S-1-5-32-544"));
+                foreach(var sid in Administrators)
+                    acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),FileSystemRights.FullControl,AccessControlType.Allow));
+                foreach(var sid in SharedReaders())
+                    acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),FileSystemRights.ReadAndExecute,AccessControlType.Allow));
+                new FileInfo(temporary).SetAccessControl(acl);
+                using var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(temporary,"ADC sanitized health publication",requireSingleLink:true);
+                CheckAcl(verified.GetAccessControl(),SharedReaders(),false,true);
             }
             if(OperatingSystem.IsLinux())
             {
