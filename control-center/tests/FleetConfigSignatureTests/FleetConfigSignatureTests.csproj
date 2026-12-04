@@ -21,6 +21,7 @@
     <Compile Include="../../AdcCommissioningImport.cs" Link="AdcCommissioningImport.cs" />
     <Compile Include="../../AdcFenceLifecycle.cs" Link="AdcFenceLifecycle.cs" />
     <Compile Include="../../AdcInitialActivation.cs" Link="AdcInitialActivation.cs" />
+    <Compile Include="../../AdcBootConfiguration.cs" Link="AdcBootConfiguration.cs" />
     <Compile Include="../../FleetQuorum.cs" Link="FleetQuorum.cs" />
     <Compile Include="../../GatewayAgent/EngineConfigContract.cs" Link="EngineConfigContract.cs" />
     <Compile Include="../../WindowsStateProtection.cs" Link="WindowsStateProtection.cs" />
