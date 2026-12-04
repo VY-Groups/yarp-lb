@@ -411,9 +411,48 @@ internal static class AdcNativeDualEngineAcceptance
                 var expectedProof=operation=="rollback"?"verify-runtime-before":"verify-runtime-after";
                 var wrongProof=operation=="rollback"?"verify-runtime-after":"verify-runtime-before";
                 var journalBytes=File.ReadAllBytes(receiptPath);
-                Must(Operator(expectedProof)==0,"licensed exact runtime proof confirms the terminal snapshot");
+                int ReleaseBoundProof(string command)
+                {
+                    var side=command=="verify-runtime-before"?"before":"after";
+                    var policyDigest=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
+                    var windows=OperatingSystem.IsWindows();
+                    string RequireEnv(string name)=>Environment.GetEnvironmentVariable(name)
+                        ??throw new InvalidOperationException("Missing release authority fixture input.");
+                    string source;
+                    ProcessStartInfo info;
+                    if(windows)
+                    {
+                        var setup=RequireEnv("GC_ADC_SIGNED_SETUP");
+                        Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup)))==RequireEnv("GC_ADC_SIGNED_SETUP_SHA256"),"signed Setup digest unchanged");
+                        source=RequireEnv("GC_ADC_FINALIZER_SOURCE");
+                        info=new ProcessStartInfo(setup);
+                        foreach(var arg in new[]{"verify-runtime",side,policyPath,policyDigest})info.ArgumentList.Add(arg);
+                    }
+                    else
+                    {
+                        var release=Path.Combine(adcRoot,"controller","installer-authority");
+                        source=File.ReadAllText(Path.Combine(commercial,"source.commit")).Trim();
+                        var verifierPin=File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant();
+                        var trustPin=File.ReadAllText(Path.Combine(commercial,"release.sha256")).Trim().ToUpperInvariant();
+                        info=new ProcessStartInfo("/bin/bash");
+                        foreach(var arg in new[]{"-p",Path.GetFullPath("ops/adc/complete-commercial-linux.sh"),source,
+                            Path.Combine(release,"verifier"),verifierPin,Path.Combine(release,"trust.json"),trustPin,policyPath,policyDigest,side})
+                            info.ArgumentList.Add(arg);
+                    }
+                    info.UseShellExecute=false;info.RedirectStandardOutput=true;info.RedirectStandardError=true;
+                    using var child=Process.Start(info)??throw new InvalidOperationException("Runtime verifier unavailable.");
+                    var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
+                    if(!child.WaitForExit(300000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Runtime verifier timed out.");}
+                    var observed=output.GetAwaiter().GetResult();_=error.GetAwaiter().GetResult();
+                    var marker=(windows?"ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED ":"ADC_LINUX_SIGNED_RUNTIME_VERIFIED ")+source+" "+side;
+                    Must(observed.Split('\n').Any(line=>line.Trim()==marker)==(child.ExitCode==0),"release-bound runtime marker agrees with result");
+                    return child.ExitCode;
+                }
+                // Both wrappers exercise independent release inventory checks
+                // before and after the shipping authenticated runtime gate.
+                Must(ReleaseBoundProof(expectedProof)==0,"licensed release-bound runtime proof confirms the terminal snapshot");
                 if(before.Identity!=after.Identity)
-                    Must(Operator(wrongProof)==78,"licensed runtime proof rejects the opposite snapshot");
+                    Must(ReleaseBoundProof(wrongProof)==78,"licensed runtime proof rejects the opposite snapshot");
                 Must(Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&Read(config).Identity==target.Identity&&
                     File.ReadAllBytes(receiptPath).SequenceEqual(journalBytes),
                     "runtime proof is read-only and leaves terminal fence evidence unchanged");
