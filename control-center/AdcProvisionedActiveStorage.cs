@@ -127,6 +127,23 @@ internal sealed class AdcProvisionedActiveStorage
         return bytes;
     }
 
+    // Only an already fenced/stopped native upgrade may call this adapter.
+    // Keep commissioned inode ownership and ACLs; a durable archive covers
+    // an interruption between writes or a partial write of one file.
+    internal void ReplaceForUpgrade(string path,byte[] bytes,int max,Action requireStopped)
+    {
+        if(bytes.Length<1||bytes.Length>max)throw new InvalidDataException("Upgrade configuration size invalid.");
+        requireStopped();Check(path);
+        using(var stream=new FileStream(path,FileMode.Open,FileAccess.Write,FileShare.None))
+        {
+            requireStopped();
+            stream.Position=0;stream.Write(bytes);stream.SetLength(bytes.Length);stream.Flush(true);
+        }
+        requireStopped();
+        if(!Read(path,max).AsSpan().SequenceEqual(bytes))
+            throw new InvalidDataException("Upgrade configuration readback differs.");
+    }
+
     // Dedicated sanitized health export; never relax the engine-private
     // configuration or licensing directory permissions to share a report.
     private static string SharedHealthPath=>Path.Combine(AdcCommissioningImport.Root,"shared","controller-health.json");
