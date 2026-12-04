@@ -169,7 +169,7 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
     public void RestoreApprovedStartupAndStart(){RequireAuthority();services.RestoreApprovedStartupAndStart();}
     public AdcUpgradeObservation Observe()
     {
-        RequireAuthority();services.VerifyBaseline();
+        RequireAuthority();var identities=services.VerifyBaseline();
         string source;
         var first=Invoke("verify-installed-adc",Root,release.PreviousSource);
         if(first==(0,"ADC_RELEASE_PACKAGES_VERIFIED "+release.PreviousSource))source=release.PreviousSource;
@@ -183,9 +183,12 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
         var native=host(observed);
         native.ValidateShippingConfigurations(observed);
         var ready=native.Probe(observed);
-        services.VerifyBaseline();
+        if(services.VerifyBaseline()!=identities)
+            throw new InvalidOperationException("Native process identity changed during authenticated readiness.");
         if(readActive().Identity!=observed.Identity)throw new InvalidOperationException("Upgrade configuration changed during readiness.");
         Verified("verify-installed-adc",Root,source,"ADC_RELEASE_PACKAGES_VERIFIED "+source);
+        if(services.VerifyBaseline()!=identities||readActive().Identity!=observed.Identity)
+            throw new InvalidOperationException("Native process or configuration changed during final signed inventory verification.");
         RequireAuthority();return new(source,observed.Identity,ready.GatewayReady,ready.L4Ready);
     }
 }
