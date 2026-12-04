@@ -206,6 +206,7 @@ jobs:
         run: |
           set -euo pipefail
           export GC_ADC_NATIVE_ONLY=true
+          export GC_ADC_SEPARATE_IDENTITIES=true
           export GC_ADC_COMMERCIAL_ROOT="$RUNNER_TEMP/adc-licensed-native"
           export GC_FLEET_QUORUM_DLL="$GITHUB_WORKSPACE/tests/FleetQuorumAcceptance/bin/Release/net10.0/FleetQuorumAcceptance.dll"
           python3 tests/WafEtcd/commercial_fleet_quorum.py
