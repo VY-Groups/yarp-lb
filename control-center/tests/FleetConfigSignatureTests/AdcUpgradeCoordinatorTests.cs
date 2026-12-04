@@ -51,8 +51,9 @@ internal static class AdcUpgradeCoordinatorTests
     {
         if(!OperatingSystem.IsWindows()&&!OperatingSystem.IsLinux())return;
         var root=Path.Combine(Path.GetTempPath(),"adc-upgrade-tests-"+Guid.NewGuid().ToString("N"));
-        if(OperatingSystem.IsWindows())WindowsStateProtection.CreateNewOfflinePrivateDirectory(root);
-        else Directory.CreateDirectory(root,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+        var dir=root;
+        if(OperatingSystem.IsWindows()){dir=Path.Combine(root,"ControlPlane");WindowsStateProtection.InitializeStateDirectory(root,dir);}
+        else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
         try
         {
             string D(char c)=>new(c,64);
@@ -60,7 +61,7 @@ internal static class AdcUpgradeCoordinatorTests
             var after=before with {GatewayConfigSha256=D('9')};
             AdcUpgradeCoordinator.Intent NewIntent()=>new("rollout_"+Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(12)),1,
                 D('1'),D('2'),new string('a',40),new string('b',40),before,after);
-            var intent=NewIntent();var runtime=new Runtime(intent);var coordinator=new AdcUpgradeCoordinator(root,intent,runtime);
+            var intent=NewIntent();var runtime=new Runtime(intent);var coordinator=new AdcUpgradeCoordinator(dir,intent,runtime);
             Must(coordinator.Run().Phase==AdcUpgradeCoordinator.Phase.Committed,"commit exact release/config");
             var mutations=runtime.Mutations;
             Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.Committed&&runtime.Mutations==mutations,"terminal recovery does not mutate");
@@ -68,27 +69,34 @@ internal static class AdcUpgradeCoordinatorTests
             foreach(var point in new[]{"stop","exchange","configuration","start","readiness"})
             {
                 intent=NewIntent();runtime=new Runtime(intent){Fail=point};
-                coordinator=new(root,intent,runtime);
+                coordinator=new(dir,intent,runtime);
                 Refused(()=>coordinator.Run());
                 Must(coordinator.Read()?.Phase==AdcUpgradeCoordinator.Phase.RolledBack&&
                     runtime.Source==intent.PreviousSource&&runtime.Configuration==before&&runtime.Running,
                     "restores both exact release and configuration after "+point);
             }
             intent=NewIntent();runtime=new Runtime(intent){Fail="configuration",LoseAuthority=true};
-            coordinator=new(root,intent,runtime);Refused(()=>coordinator.Run());
+            coordinator=new(dir,intent,runtime);Refused(()=>coordinator.Run());
             Must(coordinator.Read()?.Phase==AdcUpgradeCoordinator.Phase.Applying&&!runtime.Running,"lost fence retains intent");
             mutations=runtime.Mutations;Refused(()=>coordinator.Recover());
             Must(runtime.Mutations==mutations,"no mutation without authority");
             runtime.Authority=true;
             Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.RolledBack,"original fence recovery");
             intent=NewIntent();runtime=new Runtime(intent){Fail="start",FailRollback=true};
-            coordinator=new(root,intent,runtime);Refused(()=>coordinator.Run());
+            coordinator=new(dir,intent,runtime);Refused(()=>coordinator.Run());
             Must(coordinator.Read()?.Phase==AdcUpgradeCoordinator.Phase.RollingBack,"failed compensation remains unresolved");
             runtime.FailRollback=false;
             Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.RolledBack,"retry compensation only");
             intent=NewIntent();runtime=new Runtime(intent){FailArchive=true};
-            coordinator=new(root,intent,runtime);Refused(()=>coordinator.Run());
+            coordinator=new(dir,intent,runtime);Refused(()=>coordinator.Run());
             Must(coordinator.Read() is null&&runtime.Mutations==0,"invalid preparation never dispatches");
+            intent=NewIntent();runtime=new Runtime(intent);
+            coordinator=new(dir,intent,runtime);
+            Must(coordinator.RecoverUndispatched().Phase==AdcUpgradeCoordinator.Phase.RolledBack&&runtime.Mutations==0,
+                "unchanged original baseline resolves pre-dispatch fence recovery without mutation");
+            intent=NewIntent();runtime=new Runtime(intent){Source=intent.TargetSource};
+            coordinator=new(dir,intent,runtime);Refused(()=>coordinator.RecoverUndispatched());
+            Must(coordinator.Read() is null&&runtime.Mutations==0,"changed pre-dispatch baseline refuses recovery");
             Console.WriteLine("ADC_TWO_VERSION_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");
         }
         finally{Directory.Delete(root,true);}
