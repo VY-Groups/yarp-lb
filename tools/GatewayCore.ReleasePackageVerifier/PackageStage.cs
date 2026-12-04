@@ -170,9 +170,8 @@ internal static class PackageStage
     {
         if (GetEffectiveUid()!=0) throw new UnauthorizedAccessException("Root package publication required.");
         source=Path.TrimEndingDirectorySeparator(Path.GetFullPath(source));
-        RequirePrivateDirectory(source,false);
-        VerifyProtectedTree(source);
-        verify(source);
+        LinuxPhase("private-input",()=>{RequirePrivateDirectory(source,false);VerifyProtectedTree(source);});
+        LinuxPhase("signed-input",()=>verify(source));
         var parent=Path.GetDirectoryName(LinuxInstallRoot)!;
         static bool Contains(string outer,string inner)
         {
@@ -184,16 +183,17 @@ internal static class PackageStage
             throw new InvalidDataException("Package extraction must be separate from installation.");
         if (Path.Exists(LinuxInstallRoot)||new FileInfo(LinuxInstallRoot).LinkTarget is not null)
             throw new InvalidDataException("Existing installation requires reviewed upgrade.");
-        PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory("/opt","ADC installation parent");
+        LinuxPhase("fixed-parent",()=>PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory("/opt","ADC installation parent"));
         if (!Directory.Exists(parent))
         {
             if (new FileInfo(parent).LinkTarget is not null) throw new InvalidDataException("Linked parent.");
             Directory.CreateDirectory(parent,PrivateDirectory);
             File.SetUnixFileMode(parent,PublicDirectory);
         }
-        PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory(parent,"ADC installation parent");
-        if (File.GetUnixFileMode(parent)!=PublicDirectory)
-            throw new InvalidDataException("Installation parent mode differs.");
+        LinuxPhase("protected-parent",()=>{
+            PrivateKeyFileSecurity.ValidateLinuxTrustedExecutableDirectory(parent,"ADC installation parent");
+            if (File.GetUnixFileMode(parent)!=PublicDirectory) throw new InvalidDataException("Installation parent mode differs.");
+        });
         var temporary=Path.Combine(parent,".adc-install-"+Guid.NewGuid().ToString("N"));
         bool owned=false;
         try
@@ -202,8 +202,8 @@ internal static class PackageStage
             owned=true;
             int entries=0;
             long bytes=0;
-            CopyTree(source,temporary,0,ref entries,ref bytes);
-            verify(temporary);
+            LinuxPhase("private-copy",()=>CopyTree(source,temporary,0,ref entries,ref bytes));
+            LinuxPhase("signed-copy",()=>verify(temporary));
             // Copied files are still private, owned by root and free of
             // links. Only the fixed native entry points get execute bits.
             foreach (var file in Directory.EnumerateFiles(temporary,"*",SearchOption.AllDirectories))
@@ -211,18 +211,28 @@ internal static class PackageStage
             foreach (var dir in Directory.EnumerateDirectories(temporary,"*",SearchOption.AllDirectories))
                 File.SetUnixFileMode(dir,PublicDirectory);
             File.SetUnixFileMode(temporary,PublicDirectory);
-            VerifyInstalledLinuxTree(temporary);
-            verify(temporary);
+            LinuxPhase("runtime-protection",()=>VerifyInstalledLinuxTree(temporary));
+            LinuxPhase("signed-runtime",()=>verify(temporary));
             foreach (var dir in Directory.EnumerateDirectories(temporary,"*",SearchOption.AllDirectories))
                 PackageSelection.FlushDirectory(dir);
             PackageSelection.FlushDirectory(temporary);
             Directory.Move(temporary,LinuxInstallRoot);
             owned=false;
             PackageSelection.FlushDirectory(parent);
-            VerifyInstalledLinuxTree(LinuxInstallRoot);
-            verify(LinuxInstallRoot);
+            LinuxPhase("published-protection",()=>VerifyInstalledLinuxTree(LinuxInstallRoot));
+            LinuxPhase("published-signature",()=>verify(LinuxInstallRoot));
         }
         finally { if (owned) Directory.Delete(temporary,recursive:true); }
+    }
+
+    private static void LinuxPhase(string phase,Action operation)
+    {
+        try { operation(); }
+        catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        {
+            Console.Error.WriteLine("ADC_LINUX_PUBLICATION_REFUSED phase="+phase+" type="+error.GetType().Name);
+            throw;
+        }
     }
 
     [System.Runtime.InteropServices.DllImport("libc", EntryPoint="geteuid")]

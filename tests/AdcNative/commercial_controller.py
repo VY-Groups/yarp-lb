@@ -65,12 +65,29 @@ with tempfile.TemporaryDirectory(prefix="adc-linux-install-",dir="/root") as wor
         publish(trust_pin,78)
         assert not app_root.exists() and not root.exists()
     finally:manifest.write_bytes(saved)
-    publish(trust_pin,0)
+    def commission(verifier_digest,trust_digest,status):
+        result=subprocess.run(["/bin/bash","-p",str(repo/"ops/adc/install-commercial-linux.sh"),
+            str(payload),source,str(verifier),verifier_digest,str(trust),trust_digest],
+            env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin"},capture_output=True,text=True,timeout=150)
+        if result.returncode!=status:
+            raise RuntimeError("Unexpected installer exit: "+result.stdout+result.stderr)
+        if status==0 and "ADC_LINUX_SIGNED_COMMISSIONING_READY "+source not in result.stdout:
+            raise RuntimeError("Missing signed commissioning evidence")
+    commission("0"*64,trust_pin,78)
+    assert not app_root.exists() and not root.exists()
+    commission(digest(verifier),"0"*64,78)
+    assert not app_root.exists() and not root.exists()
+    manifest.write_bytes(b"invalid")
+    try:
+        commission(digest(verifier),trust_pin,78)
+        assert not app_root.exists() and not root.exists()
+    finally:manifest.write_bytes(saved)
+    commission(digest(verifier),trust_pin,0)
     publish(trust_pin,0,"verify-installed-adc",app_root)
-    publish(trust_pin,78)
-    assert not root.exists()
+    commission(digest(verifier),trust_pin,78)
+    assert root.is_dir() and app_root.is_dir()
     print("ADC_LINUX_SIGNED_FRESH_PUBLICATION_PASS",flush=True)
-run(["bash",repo/"ops/adc/provision-identities.sh"])
+    print("ADC_LINUX_SIGNED_INSTALLER_COMMISSIONING_PASS",flush=True)
 command("prepare",marker="ADC_CONTROLLER_AUTHORITY_STAGING_READY")
 command("license-init",marker="ADC_CONTROLLER_LICENSE_IDENTITY_READY")
 command("license-init",ok=False)
