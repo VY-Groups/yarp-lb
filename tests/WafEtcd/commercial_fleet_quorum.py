@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                     if time.monotonic()>=deadline:raise
                     time.sleep(1)
             print("ADC_COMMISSIONED_CONTROLLER_REAL_QUORUM_PASS",flush=True)
-            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG",
+            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG,GC_ADC_SEPARATE_IDENTITIES",
                 sys.executable,str(ROOT/"tests/AdcNative/dual_engine.py")],env=env,check=True,timeout=1100)
             sys.exit(0)
         # Separate VIP owner namespace, exact canonical address and independent client cert.
