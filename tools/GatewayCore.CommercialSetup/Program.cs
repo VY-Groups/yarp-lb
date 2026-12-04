@@ -43,10 +43,11 @@ internal static class Setup
             if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))throw new UnauthorizedAccessException();
             string[] operation=args switch
             {
+                ["commission"]=>[],
                 ["commission",var payload]=>["-Payload",Local(payload,true)],
                 ["bind-scope",var scope] when Hex(scope,64)&&scope==scope.ToUpperInvariant()=>["-BindScope","-ExpectedScope",scope],
                 ["finalize",var policy,var pin] when Hex(pin,64)&&pin==pin.ToUpperInvariant()=>["-Finalize","-Policy",Local(policy,false),"-PolicySha256",pin],
-                _=>throw new ArgumentException("Usage: commission PAYLOAD | bind-scope SCOPE | finalize POLICY SHA256")
+                _=>throw new ArgumentException("Usage: commission [PAYLOAD] | bind-scope SCOPE | finalize POLICY SHA256")
             };
             var programFiles=Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             _=Local(programFiles,true);
@@ -70,6 +71,14 @@ internal static class Setup
             var role=Extract("role.ps1",PathFor("role.ps1"),1048576);
             _=Extract("installer.ps1",PathFor("installer.ps1"),1048576);
             _=Extract("source.commit",PathFor("source.commit"),128);
+            if(args is ["commission"])
+            {
+                var embedded=PathFor("payload");
+                using var archive=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip")
+                    ??throw new InvalidDataException("Missing signed embedded release payload.");
+                EmbeddedPayload.Extract(archive,embedded);
+                operation=["-Payload",embedded];
+            }
             var commit=File.ReadAllText(PathFor("source.commit")).Trim();
             if(!Hex(commit,40)||commit!=commit.ToLowerInvariant())throw new InvalidDataException("Invalid signed source.");
             var powershell=Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");

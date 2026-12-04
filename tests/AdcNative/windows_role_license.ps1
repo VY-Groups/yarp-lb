@@ -117,7 +117,10 @@ try{
     $setupDir=Join-Path $fixture 'setup'
     $sourceFile=Join-Path $fixture 'source.commit'
     [IO.File]::WriteAllText($sourceFile,$env:GITHUB_SHA,[Text.UTF8Encoding]::new($false))
-    Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$sourceFile",'-o',$setupDir)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $archive=Join-Path $fixture 'signed-payload.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory($payload,$archive,[IO.Compression.CompressionLevel]::Optimal,$false)
+    Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$sourceFile","-p:SignedPayloadArchive=$archive",'-o',$setupDir)
     $setup=Join-Path $setupDir 'GatewayCore-Commercial-Setup.exe'
     $signer=New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Disposable GatewayCore Setup '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
     $signerFile=Join-Path $fixture 'setup-signer.cer'
@@ -130,9 +133,15 @@ try{
         Must ($verified.Status -eq 'Valid' -and $verified.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Setup signature verification failed'
         $env:GC_ADC_SIGNED_SETUP=$setup
         $env:GC_ADC_SIGNED_SETUP_SHA256=(Get-FileHash -LiteralPath $setup).Hash
-        $output=@(& $setup commission $payload)
-        Must ($LASTEXITCODE -eq 0 -and $output -ccontains ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$env:GITHUB_SHA)) 'Signed Setup EXE commissioning failed'
-        Write-Output 'ADC_AUTHENTICODE_SETUP_COMMISSION_PASS'
+        # Move the original extraction aside: a single-file offline setup
+        # must install using only its signed embedded payload inventory.
+        $hidden=$payload+'-unavailable'
+        Move-Item -LiteralPath $payload -Destination $hidden
+        try{
+            $output=@(& $setup commission)
+            Must ($LASTEXITCODE -eq 0 -and $output -ccontains ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$env:GITHUB_SHA)) 'Embedded signed Setup EXE commissioning failed'
+        }finally{Move-Item -LiteralPath $hidden -Destination $payload}
+        Write-Output 'ADC_AUTHENTICODE_SINGLE_FILE_SETUP_COMMISSION_PASS'
     }finally{
         Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$signer.Thumbprint) -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$signer.Thumbprint) -DeleteKey -ErrorAction SilentlyContinue

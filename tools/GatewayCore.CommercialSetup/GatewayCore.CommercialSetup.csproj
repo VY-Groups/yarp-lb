@@ -15,8 +15,9 @@
     <EmbeddedResource Include="$(IndependentVerifier)" LogicalName="verifier.exe"/>
     <EmbeddedResource Include="$(IndependentTrust)" LogicalName="trust.json"/>
     <EmbeddedResource Include="$(ReleaseSourceFile)" LogicalName="source.commit"/>
+    <EmbeddedResource Include="$(SignedPayloadArchive)" LogicalName="payload.zip"/>
   </ItemGroup>
   <Target Name="RequireReleaseAuthority" BeforeTargets="PrepareForBuild">
-    <Error Condition="!Exists('$(IndependentVerifier)') Or !Exists('$(IndependentTrust)') Or !Exists('$(ReleaseSourceFile)')" Text="Independently approved verifier, trust and source files are mandatory."/>
+    <Error Condition="!Exists('$(IndependentVerifier)') Or !Exists('$(IndependentTrust)') Or !Exists('$(ReleaseSourceFile)') Or !Exists('$(SignedPayloadArchive)')" Text="Independently approved verifier, trust, source and signed payload archive are mandatory."/>
   </Target>
 </Project>
