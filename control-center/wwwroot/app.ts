@@ -156,7 +156,7 @@ async function editListenerCandidate() {
         $('modal-title').textContent = 'Listener plan preflight';
         $('modal-help').textContent = 'Edit a candidate only. Validation does not deploy listeners or change the approved configuration. Host provisioning and independent approval remain required.';
         $('confirm').textContent = 'Validate candidate';
-        $('modal-fields').innerHTML = '<label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
+        $('modal-fields').innerHTML = '<fieldset><legend>Native TCP/UDP listener candidate</legend><label for="native-listener-id">Listener ID</label><input id="native-listener-id" maxlength="64" autocomplete="off"><label for="native-listener-ip">Bind IPv4 address</label><input id="native-listener-ip" maxlength="45" autocomplete="off"><label for="native-listener-port">Port (1–65535)</label><input id="native-listener-port" type="number" min="1" max="65535"><label for="native-listener-protocol">Protocol</label><select id="native-listener-protocol"><option>TCP</option><option>UDP</option></select><div class="adc-map-actions"><button type="button" id="native-listener-load">Load by ID</button><button type="button" id="native-listener-add">Add listener</button><button type="button" id="native-listener-update">Update listener</button><button type="button" id="native-listener-remove">Remove listener</button></div><p class="subtle">Edits only the candidate JSON below. Validate the entire plan before separate signed host provisioning.</p></fieldset><label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
         const input = $('listener-candidate') as HTMLTextAreaElement;
         const result = $('listener-candidate-result');
         const confirm = $('confirm') as HTMLButtonElement;
@@ -169,6 +169,60 @@ async function editListenerCandidate() {
         input.value = JSON.stringify({ version: 1, listeners: rows }, null, 2);
         result.textContent = Array.isArray(current.unifiedPlan) ? 'Candidate initialized from the active host plan.' : 'No active host plan. Enter actual approved IP addresses and ports; blank values are not deployment defaults.';
         input.addEventListener('input', () => { result.textContent = 'Candidate changed; validate again.'; });
+        const nativeId = $('native-listener-id') as HTMLInputElement;
+        const nativeIp = $('native-listener-ip') as HTMLInputElement;
+        const nativePort = $('native-listener-port') as HTMLInputElement;
+        const nativeProtocol = $('native-listener-protocol') as HTMLSelectElement;
+        const editNative = (operation: string) => {
+            try {
+                if (generation !== authGeneration || !['Administrator', 'Operator'].includes(currentRole))
+                    throw Error('Operator or Administrator role required.');
+                const candidate = JSON.parse(input.value);
+                if (candidate?.version !== 1 || !Array.isArray(candidate.listeners) || candidate.listeners.some((row: any) => !row || typeof row.id !== 'string'))
+                    throw Error('Correct the version-1 candidate JSON first.');
+                const id = nativeId.value.trim();
+                if (!id || id.length > 64 || /^gateway-/i.test(id))
+                    throw Error('Enter a non-reserved listener ID.');
+                const matches = candidate.listeners.filter((row: any) => row.id.toLowerCase() === id.toLowerCase());
+                if (matches.length > 1)
+                    throw Error('Resolve duplicate listener IDs first.');
+                const existing = matches[0];
+                if (operation === 'add' ? existing : !existing || !['TCP', 'UDP'].includes(existing.protocol))
+                    throw Error('Add requires a new ID; load, update and remove require an existing native TCP/UDP ID.');
+                if (operation === 'load') {
+                    nativeId.value = existing.id;
+                    nativeIp.value = String(existing.ip);
+                    nativePort.value = String(existing.port);
+                    nativeProtocol.value = existing.protocol;
+                    return;
+                }
+                if (operation === 'remove') {
+                    candidate.listeners = candidate.listeners.filter((row: any) => row !== existing);
+                }
+                else {
+                    const ip = nativeIp.value.trim();
+                    const port = Number(nativePort.value);
+                    const protocol = nativeProtocol.value;
+                    if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(ip) || ip.split('.').some(part => Number(part) > 255) || !Number.isInteger(port) || port < 1 || port > 65535 || !['TCP', 'UDP'].includes(protocol))
+                        throw Error('Enter an IPv4 address, a port from 1 to 65535, and TCP or UDP.');
+                    const row = { id: existing?.id || id, ip, port, protocol };
+                    if (existing)
+                        Object.assign(existing, row);
+                    else
+                        candidate.listeners.push(row);
+                }
+                const next = JSON.stringify(candidate, null, 2);
+                if (next.length > 65536)
+                    throw Error('Candidate exceeds the editor limit.');
+                input.value = next;
+                input.dispatchEvent(new Event('input'));
+            }
+            catch (error) {
+                result.textContent = 'Candidate edit rejected: ' + String(error);
+            }
+        };
+        for (const operation of ['load', 'add', 'update', 'remove'])
+            $('native-listener-' + operation).onclick = () => editNative(operation);
         form.onsubmit = async e => {
             if ((e as SubmitEvent).submitter?.getAttribute('value') === 'cancel')
                 return;
