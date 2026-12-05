@@ -15,7 +15,8 @@ public static class SecureAffinityDraft
     public static bool Advanced(string? mode) => mode is SecureHeader or SourceIp or HeaderKey or QueryKey;
     public static bool AdvancedPolicy(string? policy) => policy is HeaderPolicy or KeyPolicy;
     public static bool ReservedHeader(string? name) =>
-        name?.StartsWith(HeaderPrefix,StringComparison.OrdinalIgnoreCase)==true;
+        name?.StartsWith(HeaderPrefix,StringComparison.OrdinalIgnoreCase)==true ||
+        string.Equals(name,RoutingHeader,StringComparison.OrdinalIgnoreCase);
     public static string? AdvancedKey(string id,string? mode) => mode switch
     {
         SecureHeader => HeaderPrefix+id, SourceIp => PeerKey, HeaderKey => RoutingHeader, QueryKey => RoutingQuery, _ => null
