@@ -252,7 +252,7 @@ async function editListenerCandidate() {
         $('modal-title').textContent = 'Listener plan preflight';
         $('modal-help').textContent = 'Edit a candidate only. Validation does not deploy listeners or change the approved configuration. Host provisioning and independent approval remain required.';
         $('confirm').textContent = 'Validate candidate';
-        $('modal-fields').innerHTML = '<fieldset><legend>Native TCP/UDP listener candidate</legend><label for="native-listener-id">Listener ID</label><input id="native-listener-id" maxlength="64" autocomplete="off"><label for="native-listener-ip">Bind IPv4 address</label><input id="native-listener-ip" maxlength="45" autocomplete="off"><label for="native-listener-port">Port (1–65535)</label><input id="native-listener-port" type="number" min="1" max="65535"><label for="native-listener-protocol">Protocol</label><select id="native-listener-protocol"><option>TCP</option><option>UDP</option></select><div class="adc-map-actions"><button type="button" id="native-listener-load">Load by ID</button><button type="button" id="native-listener-add">Add listener</button><button type="button" id="native-listener-update">Update listener</button><button type="button" id="native-listener-remove">Remove listener</button></div><p class="subtle">Edits only the candidate JSON below. Validate the entire plan before separate signed host provisioning.</p></fieldset><label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
+        $('modal-fields').innerHTML = '<fieldset><legend>Native TCP/UDP listener candidate</legend><label for="native-listener-id">Listener ID</label><input id="native-listener-id" maxlength="64" autocomplete="off"><label for="native-listener-ip">Bind IPv4 address</label><input id="native-listener-ip" maxlength="45" autocomplete="off"><label for="native-listener-port">Port (1–65535)</label><input id="native-listener-port" type="number" min="1" max="65535"><label for="native-listener-protocol">Protocol</label><select id="native-listener-protocol"><option>TCP</option><option>UDP</option></select><div class="adc-map-actions"><button type="button" id="native-listener-load">Load by ID</button><button type="button" id="native-listener-add">Add listener</button><button type="button" id="native-listener-update">Update listener</button><button type="button" id="native-listener-remove">Remove listener</button></div><p class="subtle">Edits only the candidate JSON below. Validate the entire plan before separate signed host provisioning.</p></fieldset><label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><fieldset><legend>Optional native engine configuration</legend><p class="subtle">Select a native listener by ID above. Set its policy and backend rows, then add/update its engine candidate. Configuration JSON remains editable; validation never deploys it.</p><label for="native-policy">Balancing and persistence selection</label><select id="native-policy"><option>RoundRobin</option><option>WeightedRoundRobin</option><option>WeightedRandom</option><option>SourceIpHash</option><option>WeightedLeastConnections</option><option>PrimaryBackup</option><option>FastestResponse</option><option>Adaptive</option></select><label for="native-limit">Listener connection/session limit</label><input id="native-limit" type="number" min="1" max="4096" value="1024"><label for="native-idle">Idle timeout (seconds)</label><input id="native-idle" type="number" min="1" max="3600" value="30"><label for="native-probe">Probe interval (seconds)</label><input id="native-probe" type="number" min="1" max="60" value="2"><label for="native-slow">Recovery slow-start (seconds)</label><input id="native-slow" type="number" min="0" max="600" value="0"><label for="native-udp-request">UDP probe request (optional)</label><input id="native-udp-request" maxlength="512"><label for="native-udp-response">UDP expected response (optional)</label><input id="native-udp-response" maxlength="512"><label for="native-backends">Backend rows (JSON array: Host, Port, Weight, Priority, MaxActiveFlows, DrainNewConnections)</label><textarea id="native-backends" class="json-editor" maxlength="16384">[]</textarea><label><input id="native-public" type="checkbox"> Candidate explicitly opts into non-loopback listeners (separate host authorization required)</label><div class="adc-map-actions"><button type="button" id="native-engine-load">Load engine listener</button><button type="button" id="native-engine-save">Add/update engine listener</button><button type="button" id="native-engine-remove">Remove engine listener</button></div><label for="native-engine-candidate">Native engine candidate (JSON; blank validates plan only)</label><textarea id="native-engine-candidate" class="json-editor" maxlength="524288" spellcheck="false"></textarea></fieldset><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
         const input = $('listener-candidate');
         const result = $('listener-candidate-result');
         const confirm = $('confirm');
@@ -319,6 +319,86 @@ async function editListenerCandidate() {
         };
         for (const operation of ['load', 'add', 'update', 'remove'])
             $('native-listener-' + operation).onclick = () => editNative(operation);
+        const engine = $('native-engine-candidate');
+        const field = (id) => $('native-' + id);
+        engine.addEventListener('input', () => { result.textContent = 'Candidate changed; validate again.'; });
+        const editEngine = (operation) => {
+            try {
+                if (generation !== authGeneration || !['Administrator', 'Operator'].includes(currentRole))
+                    throw Error('Operator or Administrator role required.');
+                const plan = JSON.parse(input.value);
+                const id = nativeId.value.trim();
+                const rows = Array.isArray(plan.listeners) ? plan.listeners.filter((row) => row.id === id && ['TCP', 'UDP'].includes(row.protocol)) : [];
+                if (rows.length !== 1)
+                    throw Error('Choose exactly one native listener ID from the plan.');
+                const row = rows[0];
+                const section = row.protocol === 'TCP' ? 'Tcp' : 'Udp';
+                const cfg = engine.value.trim() ? JSON.parse(engine.value) : { Tcp: [], Udp: [] };
+                if (!Array.isArray(cfg.Tcp) || !Array.isArray(cfg.Udp))
+                    throw Error('Correct the native candidate arrays first.');
+                const existing = cfg[section].filter((item) => item.Name === id);
+                if (existing.length > 1)
+                    throw Error('Resolve duplicate native listener IDs.');
+                const prior = existing[0];
+                if (operation === 'load') {
+                    if (!prior)
+                        throw Error('No engine candidate for this listener.');
+                    field('policy').value = prior.BalancingPolicy || 'RoundRobin';
+                    field('limit').value = String(prior.TcpMaxConnections || prior.UdpMaxSessions || 1024);
+                    field('idle').value = String(prior.TcpIdleTimeoutSeconds || prior.UdpIdleTimeoutSeconds || (section === 'Tcp' ? 300 : 30));
+                    field('probe').value = String(prior.ProbeIntervalSeconds || prior.UdpProbeIntervalSeconds || 2);
+                    field('slow').value = String(prior.SlowStartSeconds || 0);
+                    field('udp-request').value = prior.UdpProbePayload || '';
+                    field('udp-response').value = prior.UdpProbeExpectedResponse || '';
+                    field('backends').value = JSON.stringify(prior.Backends, null, 2);
+                    field('public').checked = cfg.AllowNonLoopbackListeners === true;
+                    return;
+                }
+                if (operation === 'remove') {
+                    if (!prior)
+                        throw Error('No engine candidate for this listener.');
+                    cfg[section] = cfg[section].filter((item) => item !== prior);
+                }
+                else {
+                    const backends = JSON.parse(field('backends').value);
+                    if (!Array.isArray(backends) || backends.length < 1 || backends.length > 16)
+                        throw Error('Provide 1–16 backend rows.');
+                    const candidate = { ...(prior || {}), Name: id, ListenHost: row.ip, ListenPort: row.port, BalancingPolicy: field('policy').value, SlowStartSeconds: Number(field('slow').value), Backends: backends };
+                    if (section === 'Tcp') {
+                        candidate.TcpMaxConnections = Number(field('limit').value);
+                        candidate.TcpIdleTimeoutSeconds = Number(field('idle').value);
+                        candidate.ProbeIntervalSeconds = Number(field('probe').value);
+                    }
+                    else {
+                        candidate.UdpMaxSessions = Number(field('limit').value);
+                        candidate.UdpIdleTimeoutSeconds = Number(field('idle').value);
+                        delete candidate.UdpProbePayload;
+                        delete candidate.UdpProbeExpectedResponse;
+                        delete candidate.UdpProbeIntervalSeconds;
+                        if (field('udp-request').value || field('udp-response').value) {
+                            candidate.UdpProbePayload = field('udp-request').value;
+                            candidate.UdpProbeExpectedResponse = field('udp-response').value;
+                            candidate.UdpProbeIntervalSeconds = Number(field('probe').value);
+                        }
+                    }
+                    cfg.AllowNonLoopbackListeners = field('public').checked;
+                    if (prior)
+                        Object.assign(prior, candidate);
+                    else
+                        cfg[section].push(candidate);
+                }
+                const next = JSON.stringify(cfg, null, 2);
+                if (next.length > 524288)
+                    throw Error('Native candidate exceeds the editor limit.');
+                engine.value = next;
+                engine.dispatchEvent(new Event('input'));
+            }
+            catch (error) {
+                result.textContent = 'Native candidate edit rejected: ' + String(error);
+            }
+        };
+        for (const operation of ['load', 'save', 'remove'])
+            $('native-engine-' + operation).onclick = () => editEngine(operation);
         form.onsubmit = async (e) => {
             if (e.submitter?.getAttribute('value') === 'cancel')
                 return;
@@ -326,18 +406,21 @@ async function editListenerCandidate() {
             if (confirm.disabled)
                 return;
             const value = input.value;
+            const engineValue = engine.value;
             confirm.disabled = true;
             result.textContent = 'Validating candidate…';
             try {
                 const candidate = JSON.parse(value);
-                const reply = await api('/admin/api/virtual-servers/preflight', 'POST', candidate);
-                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && generation === authGeneration)
+                const reply = engineValue.trim()
+                    ? await api('/admin/api/virtual-servers/native-preflight', 'POST', { plan: candidate, configuration: JSON.parse(engineValue) })
+                    : await api('/admin/api/virtual-servers/preflight', 'POST', candidate);
+                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && engine.value === engineValue && generation === authGeneration)
                     result.textContent = reply.valid && reply.mode === 'validation-only' && reply.runtimeBindingVerified === false
                         ? 'Candidate validated. No configuration changed; runtime binding not verified. Approved revision: ' + String(reply.approvedRevision)
                         : 'Unexpected validation response; do not deploy.';
             }
             catch (error) {
-                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && generation === authGeneration)
+                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && engine.value === engineValue && generation === authGeneration)
                     result.textContent = 'Candidate rejected: ' + String(error);
             }
             finally {
