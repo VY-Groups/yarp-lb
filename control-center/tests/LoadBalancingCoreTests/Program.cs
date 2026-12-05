@@ -20,6 +20,16 @@ Check(LoadBalancingCore.CompareProjectedLoad(1, 1, 0, 1) > 0, "equal weights pre
 Check(LoadBalancingCore.CompareProjectedLoad(3, 4, 0, 1) == 0, "equal normalized projected load");
 Check(LoadBalancingCore.CompareProjectedLoad(10, 4, 1, 1) > 0, "busy high-weight backend can lose");
 Check(LoadBalancingCore.CompareProjectedLoad(int.MaxValue, 100, int.MaxValue - 1, 100) > 0, "wide integer arithmetic");
+Check(LoadBalancingCore.AdaptiveScore(0,1,10)<LoadBalancingCore.AdaptiveScore(0,1,100),"adaptive latency prefers faster equal-capacity backend");
+Check(LoadBalancingCore.AdaptiveScore(9,1,10)>LoadBalancingCore.AdaptiveScore(0,1,50),"adaptive projected work avoids overloaded faster backend");
+Check(LoadBalancingCore.AdaptiveScore(9,10,10)<LoadBalancingCore.AdaptiveScore(0,1,50),"adaptive respects reviewed configured capacity");
+Check(LoadBalancingCore.AdaptiveScore(0,1,null)==50,"unknown adaptive sample has bounded neutral score");
+Check(LoadBalancingCore.AdaptiveScore(0,1,0)==1&&LoadBalancingCore.AdaptiveScore(0,1,90000)==60000,"adaptive timing bounded");
+Check(double.IsFinite(LoadBalancingCore.AdaptiveScore(int.MaxValue,1,60000)),"adaptive score avoids integer overflow");
+var invalidAdaptive=false;
+try{_=LoadBalancingCore.AdaptiveScore(0,1,double.NaN);}
+catch(ArgumentOutOfRangeException){invalidAdaptive=true;}
+Check(invalidAdaptive,"nonfinite adaptive sample refused");
 foreach (var badWeight in new[] {0, 101})
 {
     var invalidLoadWeight = false;

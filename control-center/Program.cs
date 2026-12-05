@@ -578,6 +578,7 @@ builder.Services.AddSingleton<ILoadBalancingPolicy, WeightedRandomPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, WeightedLeastRequestsPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, WeightedRoundRobinPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, FastestResponsePolicy>();
+builder.Services.AddSingleton<ILoadBalancingPolicy, AdaptiveHttpPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, SourceIpHashPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, PrimaryBackupPolicy>();
 // Poll YARP active-health state independently of incoming requests.
@@ -4256,6 +4257,22 @@ app.MapReverseProxy(proxyPipeline =>
             });
             await middleware.Invoke(context);
         };
+    });
+    proxyPipeline.Use(async (context,next) =>
+    {
+        var feature=context.GetReverseProxyFeature();
+        if(feature.Cluster.Config.LoadBalancingPolicy!="Adaptive" ||
+            !(HttpMethods.IsGet(context.Request.Method)||HttpMethods.IsHead(context.Request.Method)))
+        {
+            await next();return;
+        }
+        // Measure forwarding after local admission/queueing, not queue wait.
+        var started=System.Diagnostics.Stopwatch.GetTimestamp();
+        await next();
+        if(!context.RequestAborted.IsCancellationRequested&&context.Response.StatusCode is >= 200 and < 300 &&
+            context.Features.Get<Yarp.ReverseProxy.Forwarder.IForwarderErrorFeature>() is null &&
+            feature.ProxiedDestination is { } destination)
+            AdaptiveHttpPolicy.Observe(destination,System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
     });
     proxyPipeline.UsePassiveHealthChecks();
 }).RequireRateLimiting("proxy-concurrency");
