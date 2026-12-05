@@ -265,9 +265,11 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await candidateInput.fill(JSON.stringify(draftPlan));
     await page.locator('#native-listener-id').fill('native-policy-tcp');
     await page.locator('#native-policy').selectOption('SourceIpHash');
+    await page.locator('#native-shared-required').check();
     await page.locator('#native-backends').fill(JSON.stringify([{Host:'127.0.0.1',Port:19003,Weight:2,MaxActiveFlows:5}]));
     await page.locator('#native-engine-save').click();
     expect(JSON.parse(await page.locator('#native-engine-candidate').inputValue()).Tcp[0].BalancingPolicy).toBe('SourceIpHash');
+    expect(JSON.parse(await page.locator('#native-engine-candidate').inputValue()).Tcp[0].RequireSharedPersistence).toBe(true);
     await page.locator('#confirm').click();
     await expect(page.locator('#listener-candidate-result')).toContainText('Candidate validated. No configuration changed');
     await page.locator('#native-engine-candidate').fill(JSON.stringify({Tcp:[],Udp:[]}));
