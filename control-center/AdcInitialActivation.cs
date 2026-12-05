@@ -17,14 +17,16 @@ internal sealed class AdcInitialActivation
     private readonly Func<Action,IAdcHostLifecycle> createHost;
     private readonly Func<AdcDeploymentBundle> readActive;
     private readonly Action verifyRunning;
+    private readonly Func<bool> stoppedPreflight;
     private long epoch;
     private bool held;
     internal AdcInitialActivation(string directory,string policyPin,string scope,AdcHostApproval approval,
         IAdcFenceTransport transport,Func<Action,IAdcHostLifecycle> createHost,
-        Func<AdcDeploymentBundle> readActive,Action verifyRunning)
+        Func<AdcDeploymentBundle> readActive,Action verifyRunning,Func<bool> stoppedPreflight)
     {
         this.directory=directory;this.policyPin=policyPin;this.scope=scope;this.approval=approval;
         this.transport=transport;this.createHost=createHost;this.readActive=readActive;this.verifyRunning=verifyRunning;
+        this.stoppedPreflight=stoppedPreflight;
         if(!FleetRolloutJournal.IsDigest(policyPin)||!FleetRolloutJournal.IsDigest(scope))
             throw new InvalidDataException("Pinned activation policy and license scope required.");
         AdcHostApproval.PrivateDirectory(directory);
@@ -86,7 +88,7 @@ internal sealed class AdcInitialActivation
         if(readActive().Identity!=a.Before)
             throw new InvalidOperationException("Committed activation configuration changed.");
     }
-    internal int Run(bool recovery)
+    internal int Run(bool recovery,bool committedOnly=false)
     {
         var a=approval.Read();
         var lockPath=Path.Combine(directory,"adc-host.lock");
@@ -96,6 +98,12 @@ internal sealed class AdcInitialActivation
         try
         {
             var r=Read(a);
+            if(committedOnly)
+            {
+                if(!recovery||r is not {Outcome:"activated",Released:true}||readActive().Identity!=a.Before)
+                    throw new InvalidOperationException("Automatic-start activation recovery requires released committed receipt.");
+                return Finish(a,r);
+            }
             if(r?.Outcome is not null)
             {
                 if(!recovery)throw new InvalidOperationException("Activation already terminal.");
@@ -105,7 +113,10 @@ internal sealed class AdcInitialActivation
             if(!recovery)
             {
                 if(r is not null)throw new InvalidOperationException("Interrupted activation requires recovery.");
-                if(!host.GatewayStopped()||!host.L4Stopped()||readActive().Identity!=a.Before)
+                // Read-only native preflight under the local lock. The actual
+                // host adapter requires a live fence for every observation and
+                // mutation; repeat stopped-state verification after acquisition.
+                if(!stoppedPreflight()||readActive().Identity!=a.Before)
                     throw new InvalidOperationException("Exact stopped fresh-install baseline required.");
                 r=new(1,a.Transaction,approval.Digest,policyPin,scope,0,null,false);
                 Save(a,r,create:true);

@@ -72,7 +72,9 @@ internal static class AdcNativeDualEngineAcceptance
             }
             return;
         }
-        if(operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
+        var activation=operation is "activation-rollback" or "activation-commit";
+        var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
+        if(!activation&&!upgrade&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
         long sequence=long.Parse(argument,System.Globalization.CultureInfo.InvariantCulture);
         const string node="native-ci";
         var revision=new string('A',64);
@@ -132,12 +134,26 @@ internal static class AdcNativeDualEngineAcceptance
         }
         AdcNativeServiceControl.Pin Pin(Engine engine,AdcNativeServiceControl.ProcessIdentity identity)=>
             new(AdcNativeServiceControl.Inspect(engine,timeout).DefinitionSha256,identity.ExecutablePath);
-        var oldGateway=Identity(Engine.Gateway);var oldL4=Identity(Engine.L4);
-        var gatewayPin=Pin(Engine.Gateway,oldGateway);var l4Pin=Pin(Engine.L4,oldL4);
+        var commercial=Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT");
+        if(activation&&(!separate||commercial is null||
+            (OperatingSystem.IsWindows()&&Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_SIGNED_ACTIVATION")!="true")))
+            throw new InvalidOperationException("Signed commissioned activation fixture required.");
+        AdcNativeServiceControl.Pin StoppedPin(Engine engine)
+        {
+            var observed=AdcNativeServiceControl.Inspect(engine,timeout);
+            if(observed.Pid!=0||(OperatingSystem.IsWindows()?observed.State!="Stopped":
+                observed.State is not ("inactive/dead" or "failed/failed")))
+                throw new InvalidOperationException("Expected exact stopped activation baseline.");
+            return new(observed.DefinitionSha256,observed.ConfiguredExecutablePath);
+        }
+        var oldGateway=activation?null:Identity(Engine.Gateway);
+        var oldL4=activation?null:Identity(Engine.L4);
+        var gatewayPin=activation?StoppedPin(Engine.Gateway):Pin(Engine.Gateway,oldGateway!);
+        var l4Pin=activation?StoppedPin(Engine.L4):Pin(Engine.L4,oldL4!);
         AdcProvisionedActiveStorage? provisioned=null;
         if(separate)
         {
-            AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
+            if(!activation)AdcNativeServiceControl.VerifyIndependentRunning(gatewayPin,l4Pin,timeout);
             var ids=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,timeout);
             provisioned=new(activePaths[0],activePaths[1],activePaths[2],activePaths[3],ids.Gateway,ids.L4);
         }
@@ -167,17 +183,17 @@ internal static class AdcNativeDualEngineAcceptance
         var tx="rollout_"+Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
         var grant=AdcDeploymentAuthorization.Sign(signing.ExportPkcs8PrivateKeyPem(),tx,node,before,after,sequence,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300);
-        var commercial=Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT");
         if(commercial is not null)
         {
-            if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG") is null)
-                throw new InvalidOperationException("Commercial fixture requires real pinned Linux quorum.");
+            if(Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG") is null||
+                (OperatingSystem.IsWindows()&&(!separate||Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_SIGNED_ACTIVATION")!="true")))
+                throw new InvalidOperationException("Commercial fixture requires real pinned quorum.");
             var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
             void Write(string path,object value)
             {
-                using var stream=new FileStream(path,new FileStreamOptions{Mode=FileMode.CreateNew,
-                    Access=FileAccess.Write,Share=FileShare.None,
-                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite});
+                var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                using var stream=new FileStream(path,options);
                 JsonSerializer.Serialize(stream,value,json);stream.Flush(true);
             }
             var approvalPath=Path.Combine(secrets,"approval-"+sequence+".json");
@@ -194,7 +210,18 @@ internal static class AdcNativeDualEngineAcceptance
                 Probe("gateway-https","/api/identity",[],expected,Hash(traffic)),
                 Probe("vip-http","/api/identity",[],expected),Probe("tcp","",echo,echo),Probe("udp","",echo,echo)];
             var sessionPath=Path.Combine(secrets,"shipping-session.json");
-            if(!File.Exists(sessionPath))
+            object? initialPin=null;
+            if(activation)
+            {
+                // Pin independently supplied disposable input. Never mint a
+                // session or pass credential values through argv or logs.
+                var approved=JsonSerializer.Deserialize<AdcInitialManagementSession.ApprovedInput>(Console.In.ReadToEnd(),json)
+                    ??throw new InvalidDataException("Missing initial activation input.");
+                var inputPath=Path.Combine(secrets,"activation-input-"+sequence+".json");
+                Write(inputPath,approved);
+                initialPin=PinFile(inputPath);
+            }
+            if(!activation&&!File.Exists(sessionPath))
             {
                 using var session=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(secrets,"session.json")));
                 Write(sessionPath,new {sessionToken=session.RootElement.GetProperty("session").GetString(),
@@ -202,20 +229,90 @@ internal static class AdcNativeDualEngineAcceptance
             }
             var lockPath=Path.Combine(journalDir,"adc-host.lock");
             if(!File.Exists(lockPath))
-                using(var file=new FileStream(lockPath,new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,
-                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite}))file.Flush(true);
+            {
+                var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                using var file=new FileStream(lockPath,options);file.Flush(true);
+            }
+            var migration=separate&&!activation&&!upgrade&&sequence is 1 or 3;
+            string RequireUpgradeEnv(string name)=>Environment.GetEnvironmentVariable(name)??throw new InvalidOperationException("Missing native upgrade fixture input.");
+            string? previousSource=null,targetSource=null,worker=null,verifierPath=null,trustPath=null,trustPin=null;
+            object? upgradePolicy=null;
+            if(upgrade)
+            {
+                if(!separate||(!OperatingSystem.IsLinux()&&Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_TWO_VERSION")!="true"))throw new InvalidOperationException("Licensed disposable two-version fixture required.");
+                previousSource=File.ReadAllText(Path.Combine(commercial,"source.commit")).Trim();
+                targetSource=RequireUpgradeEnv("GC_ADC_UPGRADE_TARGET_SOURCE");
+                worker=RequireUpgradeEnv("GC_ADC_UPGRADE_WORKER");
+                var release=Path.Combine(adcRoot,"controller","installer-authority");
+                verifierPath=OperatingSystem.IsWindows()?RequireUpgradeEnv("GC_ADC_FINALIZER_VERIFIER"):Path.Combine(release,"verifier");
+                trustPath=OperatingSystem.IsWindows()?RequireUpgradeEnv("GC_ADC_FINALIZER_TRUST"):Path.Combine(release,"trust.json");
+                trustPin=File.ReadAllText(Path.Combine(commercial,"release.sha256")).Trim().ToUpperInvariant();
+                Must(previousSource!=targetSource&&
+                    Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(verifierPath)))==File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant()&&
+                    Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(trustPath)))==trustPin,
+                    "two distinct sources and independent verifier/trust pins");
+                upgradePolicy=new {previousSource,targetSource,workerPayload=worker,verifier=PinFile(verifierPath),trust=PinFile(trustPath),
+                    gatewayBoot=AdcNativeServiceControl.BootState(Engine.Gateway,gatewayPin,timeout).Enabled,
+                    l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled};
+            }
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
             Write(policyPath,new {schema=separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
                 gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
-                    serverSha256=Hash(admin),sessionFile=sessionPath},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false});
+                    serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
+                    purpose=activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy});
+            string? healthJson=null;
             int Operator(string command)
             {
-                var info=new ProcessStartInfo("dotnet"){UseShellExecute=false};
-                foreach(var arg in new[]{Path.Combine(commercial,"gateway","GatewayCoreYarp.dll"),separate?"--adc-controller":"--adc-deploy",
-                    command,policyPath,Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)))})info.ArgumentList.Add(arg);
+                var finalizing=activation&&command=="complete-initial-install";
+                var policyDigest=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
+                var windows=OperatingSystem.IsWindows();
+                var info=new ProcessStartInfo(finalizing?(windows?Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe"):"/bin/bash"):"dotnet"){UseShellExecute=false};
+                if(finalizing&&windows)
+                    info.Environment["PSModulePath"]=string.Join(Path.PathSeparator,
+                        Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","Modules"),
+                        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"WindowsPowerShell","Modules"));
+                string Required(string key)=>Environment.GetEnvironmentVariable(key)
+                    ??throw new InvalidOperationException("Missing independently pinned finalizer fixture input.");
+                var arguments=finalizing?(windows?new[]{"-NoProfile","-NonInteractive","-File",Required("GC_ADC_FINALIZER"),
+                    "-Finalize","-SourceCommit",Required("GC_ADC_FINALIZER_SOURCE"),"-ReleaseVerifier",Required("GC_ADC_FINALIZER_VERIFIER"),
+                    "-VerifierSha256",Required("GC_ADC_FINALIZER_VERIFIER_PIN"),"-ReleaseTrust",Required("GC_ADC_FINALIZER_TRUST"),
+                    "-ReleaseTrustSha256",Required("GC_ADC_FINALIZER_TRUST_PIN"),"-Policy",policyPath,"-PolicySha256",policyDigest}:
+                    new[]{"-p",Required("GC_ADC_FINALIZER"),Required("GC_ADC_FINALIZER_SOURCE"),
+                    Required("GC_ADC_FINALIZER_VERIFIER"),Required("GC_ADC_FINALIZER_VERIFIER_PIN"),
+                    Required("GC_ADC_FINALIZER_TRUST"),Required("GC_ADC_FINALIZER_TRUST_PIN"),policyPath,policyDigest}):
+                    new[]{Path.Combine(separate?(windows?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"GatewayCore","ADC"):"/opt/gatewaycore/adc"):commercial,"gateway","GatewayCoreYarp.dll"),
+                        separate?"--adc-controller":"--adc-deploy",command,policyPath,policyDigest};
+                var migrating=command is "prepare-migration" or "migrate-state" or "recover-migration";
+                string? migrationSource=null;
+                if(migrating)
+                {
+                    if(windows)
+                    {
+                        var setup=Required("GC_ADC_SIGNED_SETUP");
+                        Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup)))==Required("GC_ADC_SIGNED_SETUP_SHA256"),
+                            "exact signed Setup for migration");
+                        migrationSource=Required("GC_ADC_FINALIZER_SOURCE");
+                        info.FileName=setup;
+                        arguments=["migration",command,policyPath,policyDigest];
+                    }
+                    else
+                    {
+                        var release=Path.Combine(adcRoot,"controller","installer-authority");
+                        migrationSource=File.ReadAllText(Path.Combine(commercial,"source.commit")).Trim();
+                        info.FileName="/bin/bash";
+                        arguments=["-p",Path.GetFullPath("ops/adc/complete-commercial-linux.sh"),migrationSource,
+                            Path.Combine(release,"verifier"),File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant(),
+                            Path.Combine(release,"trust.json"),File.ReadAllText(Path.Combine(commercial,"release.sha256")).Trim().ToUpperInvariant(),
+                            policyPath,policyDigest,command];
+                    }
+                    info.RedirectStandardOutput=true;
+                    info.RedirectStandardError=true;
+                }
+                foreach(var arg in arguments)info.ArgumentList.Add(arg);
                 // The licensed controller owns its own installation identity
                 // and quorum credential. Never point the operator at either
                 // data-plane service state directory.
@@ -223,11 +320,244 @@ internal static class AdcNativeDualEngineAcceptance
                     ?Path.Combine(adcRoot,"controller"):state;
                 if(separate)info.Environment.Remove("GATEWAYCORE_FLEET_QUORUM_CONFIG");
                 else info.Environment["GATEWAYCORE_FLEET_QUORUM_CONFIG"]=Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!;
+                // Independently wrong verifier pin must refuse before the
+                // controller executes. The actual activation then consumes
+                // the very same protected policy and approved release pins.
+                if(finalizing)
+                {
+                    var pinIndex=windows?Array.IndexOf(arguments,"-VerifierSha256")+1:4;
+                    info.ArgumentList[pinIndex]=new string('0',64);
+                    using var rejected=Process.Start(info)??throw new InvalidOperationException("Finalizer did not start.");
+                    if(!rejected.WaitForExit(30000)){rejected.Kill(true);throw new TimeoutException("Finalizer refusal deadline expired.");}
+                    Must(rejected.ExitCode==(windows?1:78),"finalizer refuses independently wrong verifier pin");
+                    Must(Read(config).Identity==before.Identity&&StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,
+                        "untrusted finalizer input preserves stopped baseline");
+                    Must(!File.Exists(Path.Combine(journalDir,"adc-initial-activation-"+tx+".json")),
+                        "untrusted release input never enters activation");
+                    info.ArgumentList[pinIndex]=Required("GC_ADC_FINALIZER_VERIFIER_PIN");
+                    if(windows)
+                    {
+                        var setup=Required("GC_ADC_SIGNED_SETUP");
+                        Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup)))==Required("GC_ADC_SIGNED_SETUP_SHA256"),
+                            "exact previously Authenticode-verified Setup executable");
+                        info.FileName=setup;
+                        info.ArgumentList.Clear();
+                        foreach(var arg in new[]{"finalize",policyPath,policyDigest})info.ArgumentList.Add(arg);
+                    }
+                    info.RedirectStandardOutput=true;
+                }
+                var health=command=="health";
+                if(health)info.RedirectStandardOutput=true;
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
+                var output=finalizing||health||migrating?child.StandardOutput.ReadToEndAsync():null;
+                var migrationError=migrating?child.StandardError.ReadToEndAsync():null;
                 if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
-                return child.ExitCode;
+                if(output is not null)
+                {
+                    var observed=output.GetAwaiter().GetResult();
+                    if(health)healthJson=observed;
+                    else if(migrating)
+                    {
+                        _=migrationError!.GetAwaiter().GetResult();
+                        var prefix=(windows?"ADC_WINDOWS_SIGNED_MIGRATION ":"ADC_LINUX_SIGNED_MIGRATION ")+migrationSource+" ADC_CUSTOMER_MIGRATION_";
+                        var expected=command=="prepare-migration"?prefix+"PREPARED":
+                            command=="migrate-state"||operation=="commit"?prefix+"COMMITTED":prefix+"ROLLEDBACK";
+                        Must(observed.Split('\n').Any(line=>line.Trim()==expected)==(child.ExitCode==0),
+                            "signed migration outcome matches process result");
+                    }
+                    else
+                    {
+                        Console.WriteLine(observed);
+                        Must(observed.Split('\n').Any(line=>line.Trim()==(windows?"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED ":"ADC_LINUX_SIGNED_INSTALL_FINALIZED ")+Required("GC_ADC_FINALIZER_SOURCE"))==(child.ExitCode==0),
+                            "signed finalizer completion marker agrees with controller outcome");
+                    }
+                }
+                return finalizing&&windows&&child.ExitCode==1?78:child.ExitCode;
             }
-            var exit=Operator("deploy");
+            if(activation)
+            {
+                var refused=operation=="activation-rollback";
+                // Exercise the shipping combined commissioning command, not
+                // separate test-only activation and startup-mode transitions.
+                var status=Operator("complete-initial-install");
+                var expectedStatus=refused?78:0;
+                Must(status==expectedStatus,"signed initial activation returned expected outcome");
+                var receiptFile=Path.Combine(journalDir,"adc-initial-activation-"+tx+".json");
+                Must(File.Exists(receiptFile),"activation reached durable transaction, not merely preflight refusal");
+                var terminalBytes=File.ReadAllBytes(receiptFile);
+                using var proof=JsonDocument.Parse(terminalBytes);
+                var row=proof.RootElement;
+                Must(row.GetProperty("transaction").GetString()==tx&&row.GetProperty("epoch").GetInt64()>0&&
+                    row.GetProperty("released").GetBoolean()&&row.GetProperty("outcome").GetString()==(refused?"rolled-back":"activated"),
+                    "durable signed activation receipt and real fence release");
+                Must(Read(config).Identity==before.Identity,"initial activation preserves all active bytes");
+                if(refused)
+                {
+                    Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"both native services restored to stopped baseline");
+                }
+                else AdcNativeServiceControl.VerifyIndependentRunning(
+                    AdcNativeServiceControl.BootState(Engine.Gateway,gatewayPin,timeout).Current,
+                    AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Current,timeout);
+                var activatedGateway=refused?null:Identity(Engine.Gateway);
+                var activatedL4=refused?null:Identity(Engine.L4);
+                Must(Operator("recover-activation")==expectedStatus&&File.ReadAllBytes(receiptFile).SequenceEqual(terminalBytes),
+                    "terminal activation recovery is idempotent");
+                if(refused)
+                    Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"recovery leaves native services stopped");
+                else
+                    Must(Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,"recovery leaves running processes unchanged");
+                var bootReceipt=Path.Combine(journalDir,"adc-boot-"+tx+".json");
+                bool BootEnabled(Engine e,AdcNativeServiceControl.Pin pin)=>
+                    AdcNativeServiceControl.BootState(e,pin,timeout).Enabled;
+                if(refused)
+                {
+                    Must(!File.Exists(bootReceipt)&&!BootEnabled(Engine.Gateway,gatewayPin)&&!BootEnabled(Engine.L4,l4Pin),
+                        "refused initial installation never enables automatic startup");
+                }
+                else
+                {
+                    // Both startup settings and the durable receipt must be
+                    // published by the production complete-install command.
+                    Must(File.Exists(bootReceipt),"complete initial installation produced durable boot receipt");
+                    var bootBytes=File.ReadAllBytes(bootReceipt);
+                    using var bootProof=JsonDocument.Parse(bootBytes);
+                    Must(bootProof.RootElement.GetProperty("transaction").GetString()==tx&&
+                         bootProof.RootElement.GetProperty("state").GetString()=="enabled"&&
+                         FleetRolloutJournal.IsDigest(bootProof.RootElement.GetProperty("bootIdentity").GetString())&&
+                         BootEnabled(Engine.Gateway,gatewayPin)&&BootEnabled(Engine.L4,l4Pin),
+                         "licensed initial installation enabled both native services at boot");
+                    Must(Operator("recover-boot")==0&&File.ReadAllBytes(bootReceipt).SequenceEqual(bootBytes)&&
+                         Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,
+                         "shipping boot receipt recovery is idempotent without process mutation");
+                    Must(Read(config).Identity==before.Identity&&BootEnabled(Engine.Gateway,gatewayPin)&&BootEnabled(Engine.L4,l4Pin),
+                        "automatic startup preserves licensed active configuration");
+                    var rebootPin=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
+                    var rebootWindows=OperatingSystem.IsWindows();
+                    string RebootEnv(string key)=>Environment.GetEnvironmentVariable(key)
+                        ??throw new InvalidOperationException("Missing reboot release authority input.");
+                    var rebootInfo=new ProcessStartInfo(rebootWindows?RebootEnv("GC_ADC_SIGNED_SETUP"):"/bin/bash")
+                        {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+                    if(rebootWindows)
+                    {
+                        Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(rebootInfo.FileName)))==
+                            RebootEnv("GC_ADC_SIGNED_SETUP_SHA256"),"exact signed Setup for reboot verification");
+                        foreach(var arg in new[]{"verify-reboot",policyPath,rebootPin})rebootInfo.ArgumentList.Add(arg);
+                    }
+                    else
+                    {
+                        foreach(var arg in new[]{"-p",RebootEnv("GC_ADC_FINALIZER"),RebootEnv("GC_ADC_FINALIZER_SOURCE"),
+                            RebootEnv("GC_ADC_FINALIZER_VERIFIER"),RebootEnv("GC_ADC_FINALIZER_VERIFIER_PIN"),
+                            RebootEnv("GC_ADC_FINALIZER_TRUST"),RebootEnv("GC_ADC_FINALIZER_TRUST_PIN"),policyPath,rebootPin,"verify-reboot"})
+                            rebootInfo.ArgumentList.Add(arg);
+                    }
+                    using(var child=Process.Start(rebootInfo)??throw new InvalidOperationException("Reboot proof unavailable."))
+                    {
+                        var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
+                        if(!child.WaitForExit(240000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Reboot proof deadline.");}
+                        var observed=output.GetAwaiter().GetResult();_=error.GetAwaiter().GetResult();
+                        Must(child.ExitCode!=0&&!observed.Contains("SIGNED_REBOOT_VERIFIED",StringComparison.Ordinal),
+                            "authenticated installer refuses same-boot proof");
+                    }
+                    Must(Operator("verify-reboot")==78&&File.ReadAllBytes(bootReceipt).SequenceEqual(bootBytes)&&
+                         Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,
+                         "same-boot readiness cannot masquerade as OS reboot acceptance");
+                    Console.WriteLine("ADC_LICENSED_COMPLETE_INITIAL_INSTALL_PASS");
+                    // Reset only the disposable fixture's startup policy
+                    // for the later independent boot-interruption scenario.
+                    // Do not edit or recycle either production receipt.
+                    AdcNativeServiceControl.SetBoot(Engine.Gateway,gatewayPin,false,timeout);
+                    AdcNativeServiceControl.SetBoot(Engine.L4,l4Pin,false,timeout);
+                    Must(!BootEnabled(Engine.Gateway,gatewayPin)&&!BootEnabled(Engine.L4,l4Pin),
+                        "disposable test teardown restored manual startup");
+                }
+                Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
+                return;
+            }
+            if(upgrade)
+            {
+                var rollback=operation=="upgrade-rollback";
+                var pin=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
+                int InvokeUpgrade(string action,string? marker=null)
+                {
+                    var windows=OperatingSystem.IsWindows();
+                    var setup=windows?RequireUpgradeEnv("GC_ADC_UPGRADE_SETUP"):null;
+                    if(windows)Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup!)))==RequireUpgradeEnv("GC_ADC_UPGRADE_SETUP_SHA256"),"exact Authenticode-verified target Setup");
+                    var info=new ProcessStartInfo(setup??verifierPath!){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+                    string[] arguments;
+                    if(windows)
+                        arguments=["upgrade",action,worker!,policyPath,pin];
+                    else
+                    {
+                        info.Environment.Clear();info.Environment["PATH"]="/usr/bin:/bin";info.Environment["HOME"]="/root";
+                        info.Environment["DOTNET_BUNDLE_EXTRACT_BASE_DIR"]=Path.Combine(Path.GetDirectoryName(verifierPath!)!,"bundle");
+                        arguments=["run-upgrade-worker",worker!,targetSource!,trustPath!,trustPin!,action,policyPath,pin];
+                    }
+                    foreach(var arg in arguments)info.ArgumentList.Add(arg);
+                    using var child=Process.Start(info)??throw new InvalidOperationException("Native upgrade verifier unavailable.");
+                    var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
+                    if(!child.WaitForExit(1920000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Native upgrade deadline expired.");}
+                    var observed=output.GetAwaiter().GetResult();var diagnostics=error.GetAwaiter().GetResult();
+                    if(child.ExitCode!=0)Console.Error.WriteLine("Native upgrade refused: "+diagnostics);
+                    if(marker is not null)Must(observed.Trim()==marker+" "+targetSource,"exact independent upgrade marker");
+                    return child.ExitCode;
+                }
+                var upgradeReceipt=Path.Combine(journalDir,"adc-upgrade-"+tx+".json");
+                Must(InvokeUpgrade("prepare-upgrade","ADC_TWO_VERSION_UPGRADE_PREPARED")==0,"native two-source preparation");
+                Must(!File.Exists(upgradeReceipt)&&Read(config).Identity==before.Identity&&Identity(Engine.Gateway)==oldGateway&&Identity(Engine.L4)==oldL4,
+                    "preparation preserves live services and configuration");
+                Must(InvokeUpgrade("upgrade",rollback?null:"ADC_TWO_VERSION_UPGRADE_COMMITTED")== (rollback?78:0),
+                    "native upgrade returns exact terminal result");
+                var selected=rollback?before:after;
+                using var evidence=JsonDocument.Parse(File.ReadAllBytes(upgradeReceipt));
+                Must(evidence.RootElement.GetProperty("phase").GetInt32()==(int)(rollback?AdcUpgradeCoordinator.Phase.RolledBack:AdcUpgradeCoordinator.Phase.Committed)&&
+                    evidence.RootElement.GetProperty("evidence").GetProperty("source").GetString()==(rollback?previousSource:targetSource),
+                    "actual release-bound terminal upgrade receipt");
+                var history=new AdcDeploymentJournal(journalDir).Read();
+                Must(history?.Transaction==tx&&history.Sequence==sequence&&history.Evidence?.Snapshot==selected.Identity&&
+                    history.Phase==(rollback?Phase.RolledBack:Phase.Committed),"native upgrade reconciles deployment history");
+                using var fence=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(journalDir,"adc-fence-"+tx+".json")));
+                Must(fence.RootElement.GetProperty("released").GetBoolean()&&fence.RootElement.GetProperty("epoch").GetInt64()>0,
+                    "original Raft fence released only after verified native upgrade");
+                Must(Read(config).Identity==selected.Identity&&Identity(Engine.Gateway)!=oldGateway&&Identity(Engine.L4)!=oldL4,
+                    "actual native processes restarted and exact managed bytes selected");
+                var gatewayTerminalIdentity=Identity(Engine.Gateway);var l4TerminalIdentity=Identity(Engine.L4);
+                var bytes=File.ReadAllBytes(upgradeReceipt);
+                Must(InvokeUpgrade("recover-upgrade",rollback?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED")==0&&
+                    Identity(Engine.Gateway)==gatewayTerminalIdentity&&Identity(Engine.L4)==l4TerminalIdentity&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
+                    "native upgrade terminal recovery is read-only and idempotent");
+                var initialBoot=evidence.RootElement.GetProperty("dispatchBootIdentity").GetString();
+                Must(initialBoot==AdcBootConfiguration.CurrentBootIdentity(),"native dispatch records actual OS boot identity");
+                Must(InvokeUpgrade("verify-upgrade-reboot")==78&&InvokeUpgrade("recover-upgrade-after-reboot")==78&&
+                    Identity(Engine.Gateway)==gatewayTerminalIdentity&&Identity(Engine.L4)==l4TerminalIdentity&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
+                    "same native boot cannot certify post-reboot recovery or readiness");
+                Console.WriteLine("ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS");
+                Console.WriteLine("ADC_NATIVE_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
+                return;
+            }
+            if(migration)
+            {
+                var archiveDirectory=Path.Combine(journalDir,"adc-migration-"+tx);
+                Must(Operator("migrate-state")==78&&!Directory.Exists(archiveDirectory)&&
+                    Identity(Engine.Gateway)==oldGateway&&Identity(Engine.L4)==oldL4&&Read(config).Identity==before.Identity,
+                    "unprepared migration refuses without service or active configuration mutation");
+                Must(Operator("prepare-migration")==0,"licensed preparation publishes exact rollback archive");
+                var prepared=Path.Combine(archiveDirectory,"prepared.json");
+                var archive=Path.Combine(archiveDirectory,tx+"-"+sequence.ToString(System.Globalization.CultureInfo.InvariantCulture)+".json");
+                var preparedBytes=File.ReadAllBytes(prepared);
+                var archiveBytes=File.ReadAllBytes(archive);
+                Must(Operator("prepare-migration")==0&&File.ReadAllBytes(prepared).SequenceEqual(preparedBytes)&&
+                    File.ReadAllBytes(archive).SequenceEqual(archiveBytes),
+                    "migration preparation replay preserves original durable archive");
+                File.WriteAllBytes(archive,new byte[]{0});
+                try
+                {
+                    Must(Operator("migrate-state")==78&&Identity(Engine.Gateway)==oldGateway&&
+                        Identity(Engine.L4)==oldL4&&Read(config).Identity==before.Identity,
+                        "tampered migration archive refuses before dispatch");
+                }
+                finally{File.WriteAllBytes(archive,archiveBytes);}
+            }
+            var exit=Operator(migration?"migrate-state":"deploy");
             var terminal=new AdcDeploymentJournal(journalDir).Read();
             Console.WriteLine("ADC_OPERATOR_RESULT "+exit+" JOURNAL_PHASE "+(terminal?.Phase.ToString()??"absent"));
             Must(exit==(operation=="rollback"?78:0),"licensed shipping operator reported correct deployment result");
@@ -244,8 +574,88 @@ internal static class AdcNativeDualEngineAcceptance
             Must(Read(config).Identity==target.Identity&&Identity(Engine.Gateway)!=oldGateway&&Identity(Engine.L4)!=oldL4,
                 "licensed services restarted and all four active files verified");
             var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
-            Must(Operator("recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
+            Must(Operator(migration?"recover-migration":"recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
                 "shipping terminal recovery is idempotent without service mutation");
+            if(separate)
+            {
+                var expectedProof=operation=="rollback"?"verify-runtime-before":"verify-runtime-after";
+                var wrongProof=operation=="rollback"?"verify-runtime-after":"verify-runtime-before";
+                var journalBytes=File.ReadAllBytes(receiptPath);
+                int ReleaseBoundProof(string command)
+                {
+                    var side=command=="verify-runtime-before"?"before":"after";
+                    var policyDigest=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
+                    var windows=OperatingSystem.IsWindows();
+                    string RequireEnv(string name)=>Environment.GetEnvironmentVariable(name)
+                        ??throw new InvalidOperationException("Missing release authority fixture input.");
+                    string source;
+                    ProcessStartInfo info;
+                    if(windows)
+                    {
+                        var setup=RequireEnv("GC_ADC_SIGNED_SETUP");
+                        Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup)))==RequireEnv("GC_ADC_SIGNED_SETUP_SHA256"),"signed Setup digest unchanged");
+                        source=RequireEnv("GC_ADC_FINALIZER_SOURCE");
+                        info=new ProcessStartInfo(setup);
+                        foreach(var arg in new[]{"verify-runtime",side,policyPath,policyDigest})info.ArgumentList.Add(arg);
+                    }
+                    else
+                    {
+                        var release=Path.Combine(adcRoot,"controller","installer-authority");
+                        source=File.ReadAllText(Path.Combine(commercial,"source.commit")).Trim();
+                        var verifierPin=File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant();
+                        var trustPin=File.ReadAllText(Path.Combine(commercial,"release.sha256")).Trim().ToUpperInvariant();
+                        info=new ProcessStartInfo("/bin/bash");
+                        foreach(var arg in new[]{"-p",Path.GetFullPath("ops/adc/complete-commercial-linux.sh"),source,
+                            Path.Combine(release,"verifier"),verifierPin,Path.Combine(release,"trust.json"),trustPin,policyPath,policyDigest,side})
+                            info.ArgumentList.Add(arg);
+                    }
+                    info.UseShellExecute=false;info.RedirectStandardOutput=true;info.RedirectStandardError=true;
+                    using var child=Process.Start(info)??throw new InvalidOperationException("Runtime verifier unavailable.");
+                    var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
+                    if(!child.WaitForExit(300000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Runtime verifier timed out.");}
+                    var observed=output.GetAwaiter().GetResult();_=error.GetAwaiter().GetResult();
+                    var marker=(windows?"ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED ":"ADC_LINUX_SIGNED_RUNTIME_VERIFIED ")+source+" "+side;
+                    Must(observed.Split('\n').Any(line=>line.Trim()==marker)==(child.ExitCode==0),"release-bound runtime marker agrees with result");
+                    return child.ExitCode;
+                }
+                // Both wrappers exercise independent release inventory checks
+                // before and after the shipping authenticated runtime gate.
+                Must(ReleaseBoundProof(expectedProof)==0,"licensed release-bound runtime proof confirms the terminal snapshot");
+                if(before.Identity!=after.Identity)
+                    Must(ReleaseBoundProof(wrongProof)==78,"licensed runtime proof rejects the opposite snapshot");
+                Must(Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&Read(config).Identity==target.Identity&&
+                    File.ReadAllBytes(receiptPath).SequenceEqual(journalBytes),
+                    "runtime proof is read-only and leaves terminal fence evidence unchanged");
+                Console.WriteLine("ADC_LICENSED_EXACT_RUNTIME_PROOF_PASS");
+            }
+            if(separate&&OperatingSystem.IsLinux()&&operation=="commit"&&sequence==6)
+            {
+                // The shared UDP service group is live at this checkpoint.
+                // Inspect via shipping licensed authority; no privileged raw
+                // file reads, fabricated rows, or Gateway access to L4 state.
+                var ready=false;
+                for(var attempt=0;attempt<3&&!ready;attempt++)
+                {
+                    Must(Operator("health")==0&&healthJson is not null,"licensed health inspection executed");
+                    using var health=JsonDocument.Parse(healthJson!);
+                    var report=health.RootElement;
+                    Must(report.GetProperty("gatewayAuthenticatedReady").GetBoolean()&&
+                         report.GetProperty("l4ProcessId").GetInt32()==l.Pid&&
+                         report.GetProperty("gatewayProcessId").GetInt32()==g.Pid&&
+                         report.GetProperty("configSha256").GetString()==Convert.ToHexString(SHA256.HashData(target.L4Bytes())),
+                        "health evidence binds both live processes and exact approved configuration");
+                    ready=report.GetProperty("members").EnumerateArray().Any(row=>
+                        row.GetProperty("protocol").GetString()=="UDP"&&
+                        row.GetProperty("listener").GetString()=="udp"&&
+                        row.GetProperty("status").GetString()=="healthy"&&
+                        row.GetProperty("observedUtc").ValueKind==JsonValueKind.String);
+                    if(!ready)Thread.Sleep(2000);
+                }
+                Must(ready&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&Read(config).Identity==target.Identity,
+                    "shared UDP probe evidence observed without service or configuration mutation");
+                Console.WriteLine("ADC_LICENSED_CONTROLLER_HEALTH_PASS");
+            }
+            if(migration)Console.WriteLine("ADC_LICENSED_CUSTOMER_MIGRATION_"+operation.ToUpperInvariant()+"_PASS");
             Console.WriteLine("ADC_NATIVE_DUAL_"+operation.ToUpperInvariant()+"_PASS");
             return;
         }

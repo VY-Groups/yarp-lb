@@ -2729,6 +2729,73 @@ app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateL
     });
 }).RequireAuthorization(policy => policy.RequireRole("Administrator", "Operator"));
 
+// A sanitized controller snapshot is read-only and has a short freshness
+// bound. The Gateway never reads the private L4 state, nor launches an
+// elevated controller from an HTTP request.
+app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx,IProxyStateLookup lookup) =>
+{
+    ctx.Response.Headers.CacheControl="no-store";
+    if(!adcManaged||isolatedListeners?.UnifiedPlan is not { } plan||!isolatedListeners.OnAdmin(ctx))
+        return Results.Ok(new{available=false,reason="Managed ADC runtime required."});
+    try
+    {
+        using var doc=JsonDocument.Parse(AdcProvisionedActiveStorage.ReadSharedHealth());
+        var row=doc.RootElement;
+        var observed=row.GetProperty("observedUtc").GetDateTimeOffset();
+        var now=DateTimeOffset.UtcNow;
+        var configBytes=File.ReadAllBytes(configPath);
+        var loaded=deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,configBytes);
+        if(row.GetProperty("schema").GetInt32()!=1||loaded is null||
+            row.GetProperty("gatewayConfigSha256").GetString()!=loaded||
+            row.GetProperty("planSha256").GetString()!=plan.Fingerprint()||
+            row.GetProperty("gatewayProcessId").GetInt32()!=Environment.ProcessId||
+            observed>now.AddSeconds(1)||observed<now.AddSeconds(-30)||
+            !row.GetProperty("gatewayAuthenticatedReady").GetBoolean())
+            return Results.Ok(new{available=false,reason="Controller health snapshot is stale or no longer matches this Gateway."});
+
+        // Join the actual in-memory L7 states to the approved shared group
+        // endpoints. Never infer HTTP health from a successful UDP/TCP probe.
+        var proxy=ParseConfigSnapshot(configBytes)["ReverseProxy"] as JsonObject
+            ??throw new InvalidDataException("Missing active reverse proxy.");
+        var bindings=proxy[FleetAdcContract.CrossEngineStorageKey] as JsonObject??new JsonObject();
+        var clusters=lookup.GetClusters().ToDictionary(c=>c.ClusterId,StringComparer.Ordinal);
+        var shared=new List<object>();
+        foreach(var member in row.GetProperty("members").EnumerateArray())
+        {
+            var listener=member.GetProperty("listener").GetString();
+            var protocol=member.GetProperty("protocol").GetString();
+            if(listener is null||bindings[listener] is not JsonObject binding||
+                binding["Protocol"]?.GetValue<string>()!=protocol)continue;
+            var clusterId=binding["Cluster"]!.GetValue<string>();
+            var group=binding["ServiceGroup"]!.GetValue<string>();
+            var host=member.GetProperty("host").GetString();
+            var port=member.GetProperty("port").GetInt32();
+            var configured=proxy["Clusters"]?[clusterId]?["Destinations"] as JsonObject;
+            var matches=configured?.Where(d=>Uri.TryCreate(d.Value?["Address"]?.GetValue<string>(),
+                UriKind.Absolute,out var endpoint)&&endpoint.Host==host&&endpoint.Port==port).ToArray();
+            var destinationId=matches is {Length:1}?matches[0].Key:null;
+            var active="Unknown";var passive="Unknown";
+            if(destinationId is not null&&clusters.TryGetValue(clusterId,out var cluster)&&
+                cluster.Destinations.TryGetValue(destinationId,out var destination))
+            {
+                active=destination.Health.Active.ToString();
+                passive=destination.Health.Passive.ToString();
+            }
+            shared.Add(new{listener,protocol,clusterId,serviceGroup=group,destinationId,host,port,
+                l4Status=member.GetProperty("status").GetString(),l4ObservedUtc=member.GetProperty("observedUtc").Clone(),
+                l7ActiveHealth=active,l7PassiveHealth=passive});
+        }
+        if(!File.ReadAllBytes(configPath).AsSpan().SequenceEqual(configBytes)||
+            deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,configBytes)!=loaded)
+            return Results.Ok(new{available=false,reason="Gateway configuration changed during health inspection."});
+        return Results.Ok(new{available=true,snapshot=row.Clone(),sharedMembers=shared,l7ObservedUtc=DateTimeOffset.UtcNow});
+    }
+    catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or
+        InvalidOperationException or JsonException or ArgumentException or KeyNotFoundException or FormatException or
+        System.Security.SecurityException)
+    {return Results.Ok(new{available=false,reason="Verified controller health snapshot unavailable."});}
+}).RequireAuthorization();
+
 // Parse and hash one immutable file snapshot. Preserve the text reader's
 // BOM handling for pre-existing operator-managed configuration files.
 static JsonObject ParseConfigSnapshot(byte[] bytes)
@@ -2750,8 +2817,60 @@ app.MapGet("/admin/api/state", () =>
         monitorProfiles = proxy[MonitorProfileRegistry.StorageKey] ?? new JsonObject(),
         realServers = proxy[RealServerCatalog.StorageKey] ?? new JsonObject(),
         serviceGroups = proxy[ServiceGroupCatalog.StorageKey] ?? new JsonObject(),
+        crossEngineBindings = proxy[FleetAdcContract.CrossEngineStorageKey] ?? new JsonObject(),
         mode = "Authenticated local management", telemetry = "Local HTTP counters only; no backend or fleet metrics", revision = Convert.ToHexString(SHA256.HashData(snapshot)) });
 }).RequireAuthorization();
+
+// Read-only export for the coordinated signed ADC workflow. This endpoint
+// never signs, applies, probes remote endpoints or creates a local routing
+// approval. The exported object is not a deployment authorization.
+app.MapPost("/admin/api/specialist/cross-engine-draft", (JsonObject request) =>
+{
+    try
+    {
+        if (!adcManaged || isolatedListeners?.UnifiedPlan is not AdcListenerPlan plan)
+            return Results.Conflict(new { error = "A managed ADC with a provisioned unified listener plan is required." });
+        if (request.Count != 3 || request["revision"] is not JsonValue revisionValue ||
+            !revisionValue.TryGetValue<string>(out var revision) || !FleetRolloutJournal.IsDigest(revision) ||
+            request["payload"] is not JsonObject payload || request["l4"] is not JsonObject l4 ||
+            payload.Count != 7 ||
+            new[]{"routes","clusters","disabled","monitorProfiles","realServers","serviceGroups",FleetAdcContract.CrossEnginePayloadKey}
+                .Any(key=>payload[key] is not JsonObject))
+            return Results.BadRequest(new { error = "Expected exact revision, all seven object sections, and an L4 snapshot." });
+        var snapshot = File.ReadAllBytes(configPath);
+        if (revision != Convert.ToHexString(SHA256.HashData(snapshot)))
+            return Results.Conflict(new { error = "Configuration changed; reload before exporting." });
+        var current = ParseConfigSnapshot(snapshot)["ReverseProxy"] as JsonObject ?? new JsonObject();
+        if (!FleetAdcContract.TryBuildApproved(payload,current,out var proxy,out var error))
+            return Results.BadRequest(new { error = error ?? "Invalid shared object draft." });
+        if (FleetAdcContract.Validate(current,proxy) is not null)
+            return Results.BadRequest(new { error = "The baseline needs explicit reviewed catalog initialization before reversible deployment." });
+        if (GatewayChangeValidation.Validate(payload,current,id=>isolatedListeners.HasVirtualService(id)) is { } routingError)
+            return Results.BadRequest(new { error = routingError });
+        // This UI supports loopback transport drafts only. Non-loopback
+        // changes require the independently approved native host policy.
+        if (!EngineConfigContract.Validate("l4",l4,false))
+            return Results.BadRequest(new { error = "Invalid or non-loopback L4 draft." });
+        plan.RequireL4(l4);
+        if (FleetAdcContract.ValidateCrossEngine(proxy,l4) is { } bindingError)
+            return Results.BadRequest(new { error = bindingError });
+        if (!File.ReadAllBytes(configPath).AsSpan().SequenceEqual(snapshot))
+            return Results.Conflict(new { error = "Configuration changed while validating the draft." });
+        var candidate = new JsonObject
+        {
+            ["schemaVersion"]=1,["baselineGatewaySha256"]=revision,
+            ["listenerPlanSha256"]=plan.Fingerprint(),["reverseProxy"]=proxy,["l4"]=l4.DeepClone()
+        };
+        var json=candidate.ToJsonString(new JsonSerializerOptions{WriteIndented=true})+"\n";
+        var bytes=Encoding.UTF8.GetBytes(json);
+        if(bytes.Length>524288)return Results.BadRequest(new {error="Draft exceeds export size limit."});
+        return Results.Ok(new {json,sha256=Convert.ToHexString(SHA256.HashData(bytes)),byteLength=bytes.Length,
+            status="unsigned-draft-only",deploymentReady=false});
+    }
+    catch(Exception ex) when(ex is InvalidOperationException or InvalidDataException or ArgumentException or FormatException or JsonException)
+    { return Results.BadRequest(new {error="Invalid cross-engine draft or listener plan."}); }
+}).WithMetadata(new RequestSizeLimitAttribute(524288))
+  .RequireAuthorization(policy=>policy.RequireRole("Administrator","Operator"));
 
 app.MapGet("/admin/api/virtual-servers", () => Results.Ok(new {
     isolated = isolatedListeners is not null,
@@ -2888,6 +3007,11 @@ async Task<(IResult? Denied, string? Backup)> CommitRoutingBytes(HttpContext ctx
 {
     if(adcManaged)
         return(Results.Conflict(new {error="Managed ADC configuration is controller-owned. Submit a signed coordinated deployment instead."}),null);
+    // A standalone Gateway writer cannot independently prove the matching
+    // transport snapshot. Prevent all local writes/restores of linked state.
+    if(ParseConfigSnapshot(before)["ReverseProxy"]?[FleetAdcContract.CrossEngineStorageKey] is JsonObject {Count:>0} ||
+       ParseConfigSnapshot(proposed)["ReverseProxy"]?[FleetAdcContract.CrossEngineStorageKey] is JsonObject {Count:>0})
+        return(Results.Conflict(new {error="Cross-engine bindings require signed coordinated deployment."}),null);
     var denied = await ConfirmStateMutation(ctx, configPath, before, proposed, operation, true);
     if (denied is not null) return (denied, null);
     try { await loginGate.WaitAsync(ctx.RequestAborted); }

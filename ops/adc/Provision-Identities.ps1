@@ -3,7 +3,9 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 [CmdletBinding()]
-param()
+param(
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$CommercialSourceCommit
+)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:ProgramData 'GatewayCoreADC'
 $install = Join-Path $env:ProgramFiles 'GatewayCore\ADC'
@@ -102,6 +104,9 @@ foreach ($name in $names) {
 }
 foreach ($file in @($gateway,$l4)) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Verified engine payload must already be installed' }
+}
+if ($PSBoundParameters.ContainsKey('CommercialSourceCommit')) {
+    throw 'Commercial provisioning is disabled until a trusted installer verifies the complete package'
 }
 $created = @()
 try {

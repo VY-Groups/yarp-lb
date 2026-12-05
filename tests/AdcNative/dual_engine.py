@@ -3,6 +3,7 @@ Both real engines, signed four-file coordinator, authenticated management,
 and exact HTTP/3/TCP/UDP. Commercial Linux acceptance also runs with distinct
 provisioned service identities and a controller-only Raft credential.
 """
+import contextlib
 import hashlib
 import http.server
 import http.cookiejar
@@ -15,6 +16,8 @@ import shutil
 import socket
 import ssl
 import subprocess
+import sys
+import re
 import tempfile
 import threading
 import time
@@ -34,9 +37,13 @@ if not dotnet or not openssl: raise RuntimeError("fixture tool missing")
 controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll"
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
-if commercial and windows:raise RuntimeError("licensed quorum fixture is Linux-only")
-gateway=pathlib.Path(commercial)/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
-l4=pathlib.Path(commercial)/"l4" if commercial else repo/"artifacts/adc-native/l4"
+upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
+if upgrade_target and (not commercial or not separate or (windows and os.environ.get("GC_ADC_WINDOWS_TWO_VERSION")!="true")):raise RuntimeError("Explicit licensed two-source fixture required")
+licensed_windows=bool(windows and commercial and separate and os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
+if commercial and windows and not licensed_windows:raise RuntimeError("Explicit commissioned Windows activation fixture required")
+installed=(pathlib.Path(os.environ["ProgramFiles"])/"GatewayCore/ADC") if windows else pathlib.Path("/opt/gatewaycore/adc")
+gateway=(installed if separate else pathlib.Path(commercial))/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
+l4=(installed if separate else pathlib.Path(commercial))/"l4" if commercial else repo/"artifacts/adc-native/l4"
 for binary in (controller,gateway/("GatewayCoreYarp.exe" if windows else "GatewayCoreYarp.dll"),l4/("L4Proxy.exe" if windows else "L4Proxy.dll")):
     if not binary.is_file():raise RuntimeError("Required shipping build artifact missing: "+str(binary))
 names=["GatewayCoreYarp","GatewayCoreL4"] if windows else ["gatewaycore-yarp.service","gatewaycore-l4.service"]
@@ -49,7 +56,11 @@ def absent(name):
     if windows:
         return run(["sc.exe","query",name],False).returncode==1060
     return run(["systemctl","show",name,"--property=LoadState","--value"],False).stdout.strip()=="not-found"
-if not all(absent(n) for n in names): raise SystemExit("REFUSED: existing native service")
+if licensed_windows:
+    if any(absent(n) or "STOPPED" not in run(["sc.exe","query",n],False).stdout for n in names):
+        raise RuntimeError("Expected commissioned stopped Windows services")
+else:
+    if not all(absent(n) for n in names): raise SystemExit("REFUSED: existing native service")
 def native(operation,name):
     return run(["sc.exe",operation,name] if windows else ["systemctl",operation,name],False)
 def stopped(name):
@@ -109,7 +120,24 @@ class Backend(http.server.BaseHTTPRequestHandler):
         self.send_response(200);self.send_header("Content-Length",str(len(body)));self.end_headers();self.wfile.write(body)
     def log_message(self,*args):pass
 
-with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as tcp_backend, bound(socket.SOCK_DGRAM) as udp_backend, http.server.ThreadingHTTPServer(("127.0.0.1",0),Backend) as backend:
+@contextlib.contextmanager
+def shared_http_udp_origin():
+    # Real HTTP and UDP origins at the same IPv4 endpoint. Use two native
+    # sockets rather than changing either engine's protocol acceptance.
+    for _ in range(32):
+        with http.server.ThreadingHTTPServer(("127.0.0.1",0),Backend) as server, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as datagram:
+            if windows:datagram.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+            try:datagram.bind(("127.0.0.1",server.server_port))
+            except OSError:continue
+            yield server,datagram
+            return
+    raise RuntimeError("Unable to reserve a shared HTTP/UDP origin")
+
+# The Windows TEMP environment can contain an 8.3 short-name alias.
+# The independently pinned installer deliberately rejects noncanonical
+# paths. Use the already accepted protected commissioning workspace.
+fixture_parent=str(pathlib.Path(commercial).resolve(strict=True)) if licensed_windows else None
+with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) as temp, bound() as tcp_backend, shared_http_udp_origin() as (backend,udp_backend), contextlib.ExitStack() as resources:
     root=pathlib.Path(temp)
     state=(root/"operator"/"ControlPlane" if separate else pathlib.Path(os.environ["ProgramData"])/"GatewayCoreYarp"/"ControlPlane") if windows else root/"state"
     if state.exists() or (windows and state.parent.exists()):raise SystemExit("REFUSED: existing state")
@@ -118,6 +146,34 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         run([dotnet,controller,"--disposable-dual-engine","init",state,"0"])
         initialized=True
         cfg=state/"config";candidate=state/"candidate";sec=state/"secrets"
+        if commercial and separate:
+            # Reuse the independently tested authenticated STARTTLS relay.
+            # Install only this disposable CA on the hosted VM, before either
+            # managed process starts. No TLS/revocation validation bypass.
+            sys.path.insert(0,str(repo/"tests/E2E"))
+            from real_smtp_otp import local_smtp, MAIL_USER, MAIL_PASSWORD, plaintext_mail
+            mailport=reserve()
+            mailbox,mail_ca=resources.enter_context(local_smtp(root,mailport))
+            if windows:
+                # Only the disposable CA goes in machine trust, which is
+                # available to the independently registered SCM account.
+                der=ssl.PEM_cert_to_DER_cert(mail_ca.read_text())
+                thumbprint=hashlib.sha1(der,usedforsecurity=False).hexdigest().upper()
+                cer=root/"smtp-ca.cer";cer.write_bytes(der)
+                certutil=pathlib.Path(os.environ["SystemRoot"])/"System32/certutil.exe"
+                run([certutil,"-f","-addstore","Root",cer])
+                resources.callback(lambda:run([certutil,"-delstore","Root",thumbprint]))
+            else:
+                trust_anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-adc-"+secrets.token_hex(8)+".crt")
+                if trust_anchor.exists() or trust_anchor.is_symlink():
+                    raise RuntimeError("Unexpected existing fixture CA")
+                def remove_mail_trust():
+                    trust_anchor.unlink(missing_ok=True)
+                    run(["/usr/sbin/update-ca-certificates"],timeout=90)
+                resources.callback(remove_mail_trust)
+                with trust_anchor.open("xb") as out:out.write(mail_ca.read_bytes())
+                trust_anchor.chmod(0o644)
+                run(["/usr/sbin/update-ca-certificates"],timeout=90)
         threading.Thread(target=echo_tcp,args=(tcp_backend,),daemon=True).start()
         threading.Thread(target=echo_udp,args=(udp_backend,),daemon=True).start()
         threading.Thread(target=backend.serve_forever,daemon=True).start()
@@ -175,6 +231,10 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                    "Clusters":{"backend":{"Destinations":{"a":{"Address":f"http://127.0.0.1:{backend.server_port}/"}},
                      "HealthCheck":{"Active":{"Enabled":True,"Interval":"00:00:01","Timeout":"00:00:01",
                                 "Policy":"ConsecutiveFailures","Path":"/api/identity"}}}}}
+            # Explicit empty catalogs make both forward and reverse
+            # transitions reviewable; omission must never erase objects.
+            for key in ("AdminRealServers","AdminMonitorProfiles","AdminServiceGroups","AdminCrossEngineBindings"):
+                proxy[key]={}
             write(directory/"appsettings.json",{"Logging":{"LogLevel":{"Default":"Warning"}},"FixtureMarker":marker,"ReverseProxy":proxy})
             write(directory/"l4.json",{"Tcp":[{"Name":"tcp","ListenHost":"127.0.0.1","ListenPort":t,
                   "Backends":[{"Host":"127.0.0.1","Port":tcp_backend.getsockname()[1]}]}],
@@ -186,7 +246,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         engine_secrets=sec
         if separate:
             commissioned=pathlib.Path(os.environ["ProgramData"])/"GatewayCoreADC" if windows else pathlib.Path("/var/lib/gatewaycore-adc")
-            if windows:
+            if windows and not licensed_windows:
                 app_root=pathlib.Path(os.environ["ProgramFiles"])/"GatewayCore"/"ADC"
                 if app_root.exists():raise RuntimeError("Existing engine payload root")
                 app_root.mkdir(parents=True)
@@ -202,7 +262,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 run([pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe",
                      "-NoProfile","-NonInteractive","-File",repo/"ops/adc/Provision-Identities.ps1"],env=legacy_env)
                 created.extend(names)
-            else:
+            elif not windows:
                 # The licensed quorum harness commissions the controller and
                 # both role identities before dispatching this native fixture.
                 # Ordinary independent-identity acceptance commissions here.
@@ -223,15 +283,79 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             source=commissioned/"controller/import"
             import_names=("manifest.json","appsettings.json","listeners.json","l4.json","traffic.pfx","traffic.password","management.pfx","management.password","ca.crt")
             if not windows:import_names+=("dp.pfx","dp.password")
-            for name in import_names:
-                shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
-                if not windows:(source/name).chmod(0o600)
-            write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest().upper() for name in import_names})
-            run([dotnet,controller,"--adc-import-bootstrap",hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()])
+            if commercial:
+                # Commercial acceptance must stage the complete bootstrap inventory
+                # via the same authenticated installer operation as a customer.
+                # Keep the source outside commissioned state, with private ancestry.
+                external=pathlib.Path(resources.enter_context(tempfile.TemporaryDirectory(
+                    prefix="adc-bootstrap-",dir=fixture_parent if windows else "/root")))
+                if not windows:external.chmod(0o700)
+                for name in import_names:
+                    shutil.copyfile((cfg if name.endswith(".json") else sec)/name,external/name)
+                    if not windows:(external/name).chmod(0o600)
+                def digest(path):return hashlib.sha256(path.read_bytes()).hexdigest().upper()
+                write(external/"import.json",{name:digest(external/name) for name in import_names})
+                if licensed_windows:
+                    setup=pathlib.Path(os.environ["GC_ADC_SIGNED_SETUP"])
+                    if digest(setup)!=os.environ["GC_ADC_SIGNED_SETUP_SHA256"]:
+                        raise RuntimeError("Signed setup digest changed")
+                    stage_prefix=[setup,"stage"]
+                    stage_marker="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage"
+                else:
+                    release_fixture=pathlib.Path(commercial)
+                    verifier=external/"verifier"
+                    trust=external/"release-trust.json"
+                    shutil.copyfile(release_fixture/"verifier/GatewayCore.ReleasePackageVerifier",verifier)
+                    verifier.chmod(0o700)
+                    shutil.copyfile(release_fixture/"release/release-trust.json",trust)
+                    trust.chmod(0o600)
+                    source_pin=(release_fixture/"source.commit").read_text().strip()
+                    verifier_pin=(release_fixture/"verifier.sha256").read_text().strip().upper()
+                    trust_pin=(release_fixture/"release.sha256").read_text().strip().upper()
+                    if digest(verifier)!=verifier_pin or digest(trust)!=trust_pin:
+                        raise RuntimeError("Independent bootstrap release pins differ")
+                    stage_prefix=["/usr/bin/python3","-I",repo/"ops/adc/stage-commercial-linux.py",
+                                  source_pin,verifier,verifier_pin,trust,trust_pin]
+                    stage_marker="ADC_LINUX_PROTECTED_EXTERNAL_STAGING_PASS "
+                def stage_bootstrap(name,pin,ok):
+                    result=run([*stage_prefix,name,external/name,pin],False,timeout=300)
+                    if result.returncode!=(0 if ok else 78):
+                        raise RuntimeError("Unexpected protected bootstrap staging result")
+                    expected=stage_marker if windows else stage_marker+name
+                    if ok and result.stdout.strip()!=expected:
+                        raise RuntimeError("Protected bootstrap staging evidence absent")
+                for name in (*import_names,"import.json"):
+                    pin=digest(external/name)
+                    stage_bootstrap(name,"0"*64,False)
+                    if (source/name).exists():raise RuntimeError("Wrong digest published bootstrap input")
+                    stage_bootstrap(name,pin,True)
+                    if digest(source/name)!=pin:raise RuntimeError("Staged bootstrap digest differs")
+                stage_bootstrap("import.json",digest(external/"import.json"),False)
+                if digest(source/"import.json")!=digest(external/"import.json"):
+                    raise RuntimeError("Repeated bootstrap staging changed inventory")
+                print("ADC_SIGNED_PROTECTED_BOOTSTRAP_STAGING_PASS",flush=True)
+            else:
+                for name in import_names:
+                    shutil.copyfile((cfg if name.endswith(".json") else sec)/name,source/name)
+                    if not windows:(source/name).chmod(0o600)
+                write(source/"import.json",{name:hashlib.sha256((source/name).read_bytes()).hexdigest().upper() for name in import_names})
+            import_pin=hashlib.sha256((source/"import.json").read_bytes()).hexdigest().upper()
+            if licensed_windows:
+                setup=pathlib.Path(os.environ["GC_ADC_SIGNED_SETUP"])
+                if hashlib.sha256(setup.read_bytes()).hexdigest().upper()!=os.environ["GC_ADC_SIGNED_SETUP_SHA256"]:
+                    raise RuntimeError("Signed setup digest changed")
+                rejected=run([setup,"authority","bootstrap-import","0"*64],False,timeout=300)
+                if rejected.returncode!=78 or (commissioned/"shared/manifest.json").exists():
+                    raise RuntimeError("Wrong bootstrap pin changed active configuration")
+                result=run([setup,"authority","bootstrap-import",import_pin],timeout=300)
+                if "ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE bootstrap-import" not in result.stdout:
+                    raise RuntimeError("Signed setup bootstrap import evidence absent")
+            else:
+                run([dotnet,controller,"--adc-import-bootstrap",import_pin])
             active={"manifest.json":commissioned/"shared/manifest.json",
                     "appsettings.json":role/"config/appsettings.json","listeners.json":role/"config/listeners.json",
                     "l4.json":commissioned/("l4" if windows else "gateway-l4")/"config/l4.json"}
-            if not windows:
+            if not windows and not commercial:
                 # Serve only root-owned, non-writable engine payloads.
                 app_root=pathlib.Path("/opt/gatewaycore-adc-ci")
                 if app_root.exists():raise RuntimeError("Existing engine payload root")
@@ -250,7 +374,14 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         if separate:gw_env["GATEWAYCORE_ADC_MANAGED_RUNTIME"]="1"
         l4_env=dict(common)
         managed_scope=None
-        if commercial:
+        if licensed_windows:
+            managed_scope=json.loads((commissioned/"controller/quorum/quorum.json").read_text())["scope"]
+            if managed_scope!=os.environ["GC_ADC_WINDOWS_SCOPE"]:raise RuntimeError("Commissioned Windows scope differs")
+            l4_store=commissioned/"l4/state/commercial-license"
+            gw_env["GATEWAYCORE_ADC_LICENSE_SCOPE"]=managed_scope
+            l4_env.update({"GATEWAYCORE_ADC_MANAGED_RUNTIME":"1","GATEWAYCORE_ADC_LICENSE_SCOPE":managed_scope,
+                           "GATEWAYCORE_ENGINE_LICENSE_DIR":str(l4_store)})
+        elif commercial:
             # Copy only the pinned client inventory and credentials into
             # the root-owned fixture directory; keep runner-owned originals
             # and private production credential validation unchanged.
@@ -262,7 +393,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             quorum=state/"quorum-client-config.json"
             write(quorum,q)
             if quorum.stat().st_mode & 0o077:
-                raise RuntimeError("Quorum configuration is not private")
+                raise RuntimeError("Quorum client configuration is not private")
             os.environ["GC_ADC_QUORUM_CONFIG"]=str(quorum)
             commercial_root=pathlib.Path(commercial)
             agent=commercial_root/"agent/GatewayCoreGatewayAgent.dll"
@@ -323,10 +454,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 # Reject unsupported fixture paths instead of emitting quotes.
                 if not app.is_absolute() or any(c.isspace() or c in '%"\\' for c in str(app)):
                     raise RuntimeError("unsupported systemd working directory")
-                unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in (dotnet,app/(exe+".dll"),*args))+"\n"
-                # Render an explicit unit schema from public filesystem paths.
-                # Never serialize the environment dictionary, read credential
-                # contents, or place a credential value in the service unit.
+                executable=(app/exe,*args) if upgrade_target else (dotnet,app/(exe+".dll"),*args)
+                unit+="WorkingDirectory="+str(app)+"\nExecStart="+" ".join(quote(x) for x in executable)+"\n"
                 def public_path(value):
                     value=pathlib.Path(value)
                     if not value.is_absolute():
@@ -373,9 +502,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 # Boot-policy acceptance requires persistent, installable units.
                 # Only the independently commissioned disposable fixture uses them.
                 if separate:unit+="[Install]\nWantedBy=multi-user.target\n"
-                path=pathlib.Path("/etc/systemd/system" if separate else "/run/systemd/system")/name
-                # The fixture runs as root with umask 077. Do not broaden
-                # filesystem permissions after exclusive creation.
+                path=pathlib.Path("/usr/lib/systemd/system" if upgrade_target else "/etc/systemd/system" if separate else "/run/systemd/system")/name
+                # Exclusive creation under umask 077; never publish a peer-readable unit.
                 with path.open("x",encoding="utf-8") as stream:stream.write(unit)
                 path.chmod(0o600);created.append(name)
                 run(["systemd-analyze","verify",str(path)])
@@ -401,11 +529,61 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                     raise RuntimeError("Managed Gateway did not reject a shared-group role configuration")
             finally:
                 os.chown(config_path,original.st_uid,original.st_gid)
-        for name in reversed(names):
-            r=native("start",name)
-            if r.returncode:
-                if not windows:print(run(["systemctl","status","--no-pager",name],False).stdout,flush=True)
-                raise RuntimeError(r.stdout+r.stderr)
+        licensed_initial=bool(commercial and separate)
+        approved_input=None
+        if licensed_initial:
+            # Approve the exact public privacy revision from this source
+            # before services start. Confirm it against the live API later.
+            raw=(repo/"control-center/ManagementPrivacyPolicy.cs").read_text().split('private const string RawText = """\n',1)[1].split('\n        """;',1)[0]
+            if any(line and not line.startswith("        ") for line in raw.splitlines()):
+                raise RuntimeError("Unexpected policy literal indentation")
+            notice="\n".join(line[8:] if line else "" for line in raw.split("\n"))
+            approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
+                            "email":"native-ci@example.invalid","privacyVersion":hashlib.sha256(notice.encode()).hexdigest().upper()}
+            wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
+            files(candidate,tcp,vip,"signed-initial-activation")
+            rewrite(candidate)
+            # CI-only copy of independently built release authority. Keep
+            # these files in the existing private controller directory, not
+            # the service-role directories or the signed engine package.
+            release_fixture=pathlib.Path(commercial)
+            if licensed_windows:
+                finalizer_env=dict(os.environ)
+            else:
+                authority=commissioned/"controller/installer-authority"
+                authority.mkdir(mode=0o700)
+                for src,dest,mode in ((release_fixture/"verifier/GatewayCore.ReleasePackageVerifier",authority/"verifier",0o700),
+                                      (release_fixture/"release/release-trust.json",authority/"trust.json",0o600)):
+                    shutil.copyfile(src,dest)
+                    dest.chmod(mode)
+                source_pin=(release_fixture/"source.commit").read_text().strip()
+                verifier_pin=(release_fixture/"verifier.sha256").read_text().strip().upper()
+                trust_pin=(release_fixture/"release.sha256").read_text().strip().upper()
+                for file,pin in ((authority/"verifier",verifier_pin),(authority/"trust.json",trust_pin)):
+                    if hashlib.sha256(file.read_bytes()).hexdigest().upper()!=pin:
+                        raise RuntimeError("Independent finalizer release pin mismatch")
+                finalizer_env=dict(os.environ,GC_ADC_FINALIZER=str(repo/"ops/adc/complete-commercial-linux.sh"),
+                    GC_ADC_FINALIZER_SOURCE=source_pin,GC_ADC_FINALIZER_VERIFIER=str(authority/"verifier"),
+                    GC_ADC_FINALIZER_VERIFIER_PIN=verifier_pin,GC_ADC_FINALIZER_TRUST=str(authority/"trust.json"),
+                    GC_ADC_FINALIZER_TRUST_PIN=trust_pin)
+            def activate(op,seq,approved):
+                r=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine",op,str(state),str(seq)],
+                                 input=json.dumps(approved),capture_output=True,text=True,timeout=420,env=finalizer_env)
+                if approved["password"] in r.stdout or approved["password"] in r.stderr:
+                    raise RuntimeError("Activation leaked approved input")
+                print(r.stdout,flush=True)
+                if r.returncode or "ADC_NATIVE_"+op.upper().replace("-","_")+"_PASS" not in r.stdout:
+                    raise RuntimeError("Signed activation acceptance failed: "+r.stderr[-4000:])
+            activate("activation-rollback",101,dict(approved_input,privacyVersion=wrong_version))
+            if not all(stopped(name) for name in names):
+                raise RuntimeError("Signed refusal did not restore stopped services")
+            activate("activation-commit",102,approved_input)
+        else:
+            for name in reversed(names):
+                r=native("start",name)
+                if r.returncode:
+                    if not windows:print(run(["systemctl","status","--no-pager",name],False).stdout,flush=True)
+                    raise RuntimeError(r.stdout+r.stderr)
         base=f"http://127.0.0.1:{http_port}"
         context=ssl.create_default_context(cafile=str(sec/"ca.crt"))
         context.load_cert_chain(str(sec/"client.crt"),str(sec/"client.key"))
@@ -417,12 +595,34 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         try:
             wait(http_ready,"actual gateway health")
         except RuntimeError:
-            # Keep diagnostics restricted to native state, not credentials
-            # or the raw unit environment.
+            # Report native state only, not credentials or unit environment.
             for name in names:
                 args=["sc.exe","queryex",name] if windows else ["systemctl","show",name,"--property=ActiveState,SubState,Result,ExecMainCode,ExecMainStatus,MainPID,NRestarts"]
                 print(name+" startup state: "+run(args,False).stdout,flush=True)
             raise
+        if licensed_initial:
+            evidence=commissioned/("l4" if windows else "gateway-l4")/"state/l4-health.json"
+            def probe_evidence():
+                report=json.loads(evidence.read_bytes())
+                if report["configSha256"]!=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper():
+                    return False
+                if report["schema"]!=1 or report["running"] is not True or report["processId"]<=0:
+                    return False
+                members={(x["protocol"],x["listener"]):x for x in report["members"]}
+                tcp_member=members[("TCP","tcp")]
+                udp_member=members[("UDP","udp")]
+                if tcp_member["status"]!="healthy" or not tcp_member["observedUtc"]:
+                    return False
+                if udp_member["status"]!="not-configured" or udp_member["observedUtc"] is not None:
+                    raise RuntimeError("Unprobed UDP member falsely reported as healthy")
+                if not windows:
+                    if evidence.stat().st_mode&0o777!=0o600:
+                        raise RuntimeError("L4 diagnostic evidence is not private")
+                    if run(["runuser","-u","gateway-gateway","--","test","-r",evidence],False).returncode!=1:
+                        raise RuntimeError("Gateway principal can read L4 private evidence or access check failed")
+                return True
+            wait(probe_evidence,"actual L4 probe evidence")
+            print("ADC_LICENSED_L4_PROBE_EVIDENCE_PASS",flush=True)
         admin_base=f"https://[::1]:{admin}"
         def admin_call(method,path,data=None,csrf=None):
             headers={"Accept":"application/json"}
@@ -439,10 +639,14 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         # Exercise the shipping initial-session class on the live pinned
         # management listener, not a simulated login or a pre-minted cookie.
         initial_session=admin_call("GET","/admin/api/session")
-        if initial_session["initialized"]:
-            raise RuntimeError("Expected fresh management state")
-        approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
-                        "email":"native-ci@example.invalid","privacyVersion":initial_session["privacyVersion"]}
+        if licensed_initial:
+            if not initial_session["initialized"] or initial_session["privacyVersion"]!=approved_input["privacyVersion"]:
+                raise RuntimeError("Signed stopped-baseline activation did not establish approved administrator")
+        else:
+            if initial_session["initialized"]:
+                raise RuntimeError("Expected fresh management state")
+            approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
+                            "email":"native-ci@example.invalid","privacyVersion":initial_session["privacyVersion"]}
         def initial_management(scenario,approved):
             result=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine","initial-management",
                                    str(state),str(scenario)],input=json.dumps(approved),capture_output=True,
@@ -457,7 +661,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
         initial_management(0,dict(approved_input,privacyVersion=wrong_version))
         initial_management(3,approved_input)
-        if admin_call("GET","/admin/api/session")["initialized"]:
+        if admin_call("GET","/admin/api/session")["initialized"]!=licensed_initial:
             raise RuntimeError("Unapproved management input mutated account state")
         initial_management(1,approved_input)
         if not admin_call("GET","/admin/api/session")["initialized"]:
@@ -470,7 +674,6 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                           "password":approved_input["password"],"provider":"local"})
         if not result.get("authenticated"):
             raise RuntimeError("Baseline management login refused")
-        del approved_input
         print("ADC_NATIVE_INITIAL_MANAGEMENT_BOOTSTRAP_LOGIN_REFUSALS_PASS",flush=True)
         session=admin_call("GET","/admin/api/session")
         # A new login must not inherit another session's acknowledgement.
@@ -499,6 +702,134 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
         if len(accounts)!=1 or accounts[0]["username"]!="native_ci_admin" or accounts[0]["role"]!="Administrator":
             raise RuntimeError("Initial bootstrap/login changed administrator inventory")
         print("ADC_NATIVE_CSRF_PRIVACY_SINGLE_ADMIN_PASS",flush=True)
+        if licensed_initial:
+            # Enable a verified real mail relay through the authenticated
+            # product API, not by replacing private state or faking a challenge.
+            mail={"enabled":False,"host":"127.0.0.1","port":mailport,
+                  "from":"noreply@example.invalid","username":MAIL_USER,
+                  "password":MAIL_PASSWORD,"startTls":True}
+            admin_call("POST","/admin/api/mail",mail,accepted["csrf"])
+            if not admin_call("POST","/admin/api/mail/test",{},accepted["csrf"]).get("tested"):
+                raise RuntimeError("Actual SMTP delivery test did not pass")
+            if len(mailbox.messages)!=1 or mailbox.auth_calls<1:
+                raise RuntimeError("Actual authenticated relay evidence missing")
+            # The delivery proof binds the already encrypted saved password.
+            # Resending plaintext encrypts it again and invalidates that proof.
+            mail["password"]=""
+            mail["enabled"]=True
+            admin_call("POST","/admin/api/mail",mail,accepted["csrf"])
+            if not admin_call("GET","/admin/api/mail")["enabled"]:
+                raise RuntimeError("Interactive OTP was not enabled")
+            # The initial-install fixture explicitly restored manual startup
+            # after proving the committed boot receipt. Stop both processes
+            # to establish a genuine signed stopped-baseline retry.
+            before_otp={name:f.read_bytes() for name,f in active.items()}
+            users_file=engine_state/"admin-users.json"
+            original_users=users_file.read_bytes()
+            for name in names:
+                if native("stop",name).returncode:
+                    raise RuntimeError("Unable to establish OTP stopped baseline")
+            for name in names:wait(lambda:stopped(name),"OTP stopped baseline")
+            delivered=len(mailbox.messages)
+            activate("activation-rollback",103,approved_input)
+            if len(mailbox.messages)<=delivered:
+                raise RuntimeError("Installer refused without actual delivered OTP challenge")
+            if not all(stopped(name) for name in names):
+                raise RuntimeError("Interactive OTP refusal left a service running")
+            if any(active[name].read_bytes()!=data for name,data in before_otp.items()) or users_file.read_bytes()!=original_users:
+                raise RuntimeError("OTP refusal altered approved configuration or administrator inventory")
+            # Resume only the disposable fixture for remaining native
+            # deployment tests. Authenticate with the real delivered OTP,
+            # then restore its original disabled-OTP test configuration.
+            jar.clear()
+            for name in reversed(names):
+                if native("start",name).returncode:
+                    raise RuntimeError("Disposable fixture restart failed")
+            wait(http_ready,"Gateway after OTP refusal")
+            wait(admin_listener_ready,"management after OTP refusal")
+            if admin_call("GET","/admin/api/session")["authenticated"]:
+                raise RuntimeError("Unauthenticated client has installer session")
+            delivered=len(mailbox.messages)
+            challenge=admin_call("POST","/admin/api/login",{"username":approved_input["username"],
+                "password":approved_input["password"],"provider":"local"})
+            if not challenge.get("otpRequired") or challenge.get("authenticated") or len(mailbox.messages)!=delivered+1:
+                raise RuntimeError("Actual interactive challenge missing")
+            if any(c.name in ("GatewayCoreYarpAdmin","GatewayCorePrivacy") for c in jar):
+                raise RuntimeError("Challenge issued authentication cookies before OTP")
+            codes=re.findall(r"\b[0-9]{6}\b",plaintext_mail(mailbox.messages[-1]))
+            if len(codes)!=1:raise RuntimeError("Unexpected disposable OTP message format")
+            if not admin_call("POST","/admin/api/login/verify",{"challengeId":challenge["challengeId"],"code":codes[0]}).get("authenticated"):
+                raise RuntimeError("Actual OTP verification refused")
+            session=admin_call("GET","/admin/api/session")
+            admin_call("POST","/admin/api/privacy/accept",{"version":session["privacyVersion"]},session["csrf"])
+            session=admin_call("GET","/admin/api/session")
+            mail["enabled"]=False
+            admin_call("POST","/admin/api/mail",mail,session["csrf"])
+            if admin_call("GET","/admin/api/mail")["enabled"]:
+                raise RuntimeError("Disposable relay state not restored")
+            print("ADC_LICENSED_SIGNED_INSTALL_INTERACTIVE_OTP_ROLLBACK_PASS",flush=True)
+        if licensed_windows and not upgrade_target:
+            # A real enterprise policy requiring interactive federation
+            # must reject this existing non-recovery administrator before
+            # issuing any session. No token is minted or IdP contacted for
+            # the local-login refusal; shared revocation Redis is optional
+            # for this test and is not replaced by a fake authority.
+            import winreg
+            oidc=engine_secrets/"disposable-oidc.json"
+            client_secret=engine_secrets/"disposable-oidc-client.secret"
+            if oidc.exists() or client_secret.exists():
+                raise RuntimeError("Unexpected existing SSO fixture inputs")
+            audit_file=engine_state/"admin-audit.jsonl"
+            def denied_count():
+                return sum(1 for line in audit_file.read_text(encoding="utf-8").splitlines()
+                           if json.loads(line).get("action")=="ENTERPRISE_LOCAL_LOGIN_DENIED")
+            before_denied=denied_count()
+            approved_bytes={name:f.read_bytes() for name,f in active.items()}
+            before_users=users_file.read_bytes()
+            for name in names:
+                if native("stop",name).returncode:raise RuntimeError("SSO stopped baseline unavailable")
+            for name in names:wait(lambda n=name:stopped(n),"SSO stopped baseline "+name)
+            service_key=r"SYSTEM\CurrentControlSet\Services\GatewayCoreYarp"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,service_key,0,winreg.KEY_QUERY_VALUE|winreg.KEY_SET_VALUE) as key:
+                previous,kind=winreg.QueryValueEx(key,"Environment")
+                if kind!=winreg.REG_MULTI_SZ or any(v.startswith("GATEWAY_OIDC_") for v in previous):
+                    raise RuntimeError("Unexpected existing SSO service configuration")
+                try:
+                    with client_secret.open("x",encoding="utf-8") as output:output.write(secrets.token_hex(32))
+                    with oidc.open("x",encoding="utf-8") as output:
+                        json.dump({"Issuer":"https://idp.example.invalid","ClientId":"adc-disposable",
+                                   "ClientSecretFile":str(client_secret),"ManagementOrigin":admin_base,
+                                   "RequiredAcr":"urn:fixture:mfa","RequiredAmr":"fido2",
+                                   "BreakGlassUsername":"recovery_admin",
+                                   "Accounts":[{"Subject":"native-ci-subject","Username":approved_input["username"],
+                                                "Group":"adc-admins","Role":"Administrator"}]},output)
+                    for path in (oidc,client_secret):
+                        run([pathlib.Path(os.environ["SystemRoot"])/"System32/icacls.exe",path,"/setowner","*S-1-5-32-544"])
+                    desired=previous+["GATEWAY_OIDC_CONFIG_FILE="+str(oidc)]
+                    winreg.SetValueEx(key,"Environment",0,winreg.REG_MULTI_SZ,desired)
+                    if winreg.QueryValueEx(key,"Environment")[0]!=desired:
+                        raise RuntimeError("SSO service definition readback differs")
+                    # The signed transaction pins the new exact native
+                    # definition and must reach actual authenticated readiness,
+                    # then record rollback when the local login is refused.
+                    activate("activation-rollback",104,approved_input)
+                    if denied_count()<=before_denied:
+                        raise RuntimeError("Installer refusal did not reach actual enterprise local-login denial")
+                    if not all(stopped(name) for name in names):
+                        raise RuntimeError("SSO refusal left a service running")
+                    if any(active[n].read_bytes()!=v for n,v in approved_bytes.items()) or users_file.read_bytes()!=before_users:
+                        raise RuntimeError("SSO refusal changed approved files or administrator inventory")
+                    print("ADC_WINDOWS_SIGNED_INSTALL_ENTERPRISE_SSO_ROLLBACK_PASS",flush=True)
+                finally:
+                    if not all(stopped(name) for name in names):
+                        raise RuntimeError("SSO fixture stopped state unconfirmed; preserve protected inputs")
+                    winreg.SetValueEx(key,"Environment",0,winreg.REG_MULTI_SZ,previous)
+                    if winreg.QueryValueEx(key,"Environment")[0]!=previous:
+                        raise RuntimeError("SSO fixture definition restoration failed")
+                    oidc.unlink(missing_ok=True);client_secret.unlink(missing_ok=True)
+            print("ADC_WINDOWS_SIGNED_NATIVE_RAFT_ACTIVATION_PASS",flush=True)
+            raise SystemExit(0)
+        del approved_input
         cookies={c.name:c.value for c in jar}
         write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
         def readiness():
@@ -510,6 +841,81 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             print(r.stdout,flush=True)
             if r.returncode or ("ADC_NATIVE_DUAL_"+op.upper()+"_PASS") not in r.stdout:
                 raise RuntimeError("native transaction failed: "+r.stderr[-10000:])
+        def run_two_version_upgrade():
+            # A second separately compiled source, signed by the disposable
+            # release authority. Never relabel one installed binary as another.
+            target=pathlib.Path(upgrade_target)
+            previous=(pathlib.Path(commercial)/"source.commit").read_text().strip()
+            selected=(target/"source.commit").read_text().strip()
+            if previous==selected:raise RuntimeError("Distinct built source revisions required")
+            for role,exe in (("gateway","GatewayCoreYarp"),("l4","L4Proxy")):
+                if hashlib.sha256((installed/role/(exe+".dll")).read_bytes()).digest()==hashlib.sha256(((target/"payload" if windows else target)/role/(exe+".dll")).read_bytes()).digest():
+                    raise RuntimeError("Distinct compiled engine assemblies required")
+            worker=target/"payload" if windows else root/"upgrade-worker"
+            if not windows:
+                worker.mkdir(mode=0o700)
+                for role in ("gateway","l4"):shutil.copytree(target/role,worker/role)
+            for child in worker.rglob("*"):
+                if child.is_symlink():raise RuntimeError("Linked detached worker")
+                if not windows:child.chmod(0o700 if child.is_dir() or child.name in ("GatewayCoreYarp","L4Proxy") else 0o600)
+            authority=commissioned/"controller/installer-authority"
+            verifier=pathlib.Path(os.environ["GC_ADC_FINALIZER_VERIFIER"]) if windows else authority/"verifier"
+            trust=pathlib.Path(os.environ["GC_ADC_FINALIZER_TRUST"]) if windows else authority/"trust.json"
+            trust_pin=hashlib.sha256(trust.read_bytes()).hexdigest().upper()
+            if trust_pin!=(pathlib.Path(commercial)/"release.sha256").read_text().strip().upper() or hashlib.sha256(verifier.read_bytes()).hexdigest().upper()!=(pathlib.Path(commercial)/"verifier.sha256").read_text().strip().upper():
+                raise RuntimeError("Independent upgrade authority digest mismatch")
+            verify_env={"PATH":"/usr/bin:/bin","HOME":"/root","DOTNET_BUNDLE_EXTRACT_BASE_DIR":str(authority/"bundle")}
+            if windows:
+                setup=pathlib.Path(os.environ["GC_ADC_UPGRADE_SETUP"])
+                if hashlib.sha256(setup.read_bytes()).hexdigest().upper()!=os.environ["GC_ADC_UPGRADE_SETUP_SHA256"]:raise RuntimeError("Target signed Setup pin differs")
+                result=run([setup,"upgrade-stage",worker],timeout=300)
+                marker="ADC_WINDOWS_EXCHANGE_PREPARED "+selected
+            else:
+                result=run([verifier,"prepare-linux-exchange",worker,selected,trust,trust_pin],timeout=180,env=verify_env)
+                marker="ADC_LINUX_EXCHANGE_PREPARED "+selected
+            if result.stdout.strip()!=marker:raise RuntimeError("Missing signed target staging evidence")
+            upgrade_env=dict(os.environ,GC_ADC_UPGRADE_WORKER=str(worker),GC_ADC_UPGRADE_TARGET_SOURCE=selected)
+            def native_upgrade(operation,sequence):
+                result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=2100,env=upgrade_env)
+                print(result.stdout,flush=True)
+                if "ADC_NATIVE_TWO_VERSION_"+("ROLLBACK" if operation=="upgrade-rollback" else "COMMIT")+"_PASS" not in result.stdout:
+                    raise RuntimeError("Native two-source terminal acceptance missing")
+            original={name:f.read_bytes() for name,f in active.items()}
+            with bound() as blocker:
+                blocker.listen()
+                files(candidate,blocker.getsockname()[1],unique(),"upgrade-failure")
+                rewrite(candidate)
+                native_upgrade("upgrade-rollback",105 if windows else 10)
+            if any(active[name].read_bytes()!=data for name,data in original.items()):
+                raise RuntimeError("Native upgrade rollback changed configuration bytes")
+            wait(readiness,"authenticated prior release after real upgrade failure")
+            files(candidate,unique(),unique(),"upgrade-success")
+            rewrite(candidate)
+            native_upgrade("upgrade-commit",106 if windows else 11)
+            wait(readiness,"authenticated target release after real upgrade")
+            # Reuse normal deployment operator on the upgraded source and
+            # require the sequence/snapshot reconciled by upgrade.
+            original={name:f.read_bytes() for name,f in active.items()}
+            os.environ["GC_ADC_COMMERCIAL_ROOT"]=str(target)
+            if windows:
+                os.environ["GC_ADC_SIGNED_SETUP"]=os.environ["GC_ADC_UPGRADE_SETUP"]
+                os.environ["GC_ADC_SIGNED_SETUP_SHA256"]=os.environ["GC_ADC_UPGRADE_SETUP_SHA256"]
+                os.environ["GC_ADC_FINALIZER_SOURCE"]=selected
+            (target/"verifier.sha256").write_text((pathlib.Path(commercial)/"verifier.sha256").read_text())
+            (target/"release.sha256").write_text((pathlib.Path(commercial)/"release.sha256").read_text())
+            for name,data in original.items():(candidate/name).write_bytes(data)
+            obj=json.loads(original["appsettings.json"])
+            # Update an existing destination without assuming its generated ID.
+            destination=next(iter(obj["ReverseProxy"]["Clusters"]["backend"]["Destinations"].values()))
+            destination.setdefault("Metadata",{})["Weight"]="2"
+            write(candidate/"appsettings.json",obj)
+            invoke("commit",107 if windows else 12)
+            wait(readiness,"ordinary deployment after reconciled native upgrade")
+            print("ADC_LICENSED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
+            if windows:print("ADC_WINDOWS_SIGNED_SETUP_TWO_VERSION_ACCEPTANCE_PASS",flush=True)
+        if windows and upgrade_target:
+            run_two_version_upgrade()
+            raise SystemExit(0)
         original={name:f.read_bytes() for name,f in active.items()}
         def prepare(t,v,marker):
             files(candidate,t,v,marker)
@@ -533,6 +939,181 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             if active[f.name].read_bytes()!=f.read_bytes():raise RuntimeError("commit bytes differ: "+f.name)
         wait(readiness,"authenticated readiness after commit")
         print("PASS: actual SCM/systemd dual-engine signed transaction, automatic rollback and positive HTTP/3",flush=True)
+        # Backend/object-only updates must travel through exactly the same
+        # signed coordinator, four-file backup and real socket readiness.
+        original={name:f.read_bytes() for name,f in active.items()}
+        def object_candidate(bad_port=None):
+            for name,data in original.items():(candidate/name).write_bytes(data)
+            gateway_obj=json.loads(original["appsettings.json"])
+            gateway_obj["ReverseProxy"]["Clusters"]["backend"]["Destinations"]["a"]["Metadata"]={"Weight":"2"}
+            l4_obj=json.loads(original["l4.json"])
+            l4_obj["Tcp"][0]["Backends"][0]["Weight"]=2
+            if bad_port is not None:l4_obj["Tcp"][0]["Backends"][0]["Port"]=bad_port
+            write(candidate/"appsettings.json",gateway_obj)
+            write(candidate/"l4.json",l4_obj)
+        with bound() as unavailable:
+            object_candidate(unavailable.getsockname()[1])
+            invoke("rollback",4);verify_restored()
+        object_candidate()
+        invoke("commit",5)
+        for f in candidate.iterdir():
+            if active[f.name].read_bytes()!=f.read_bytes():
+                raise RuntimeError("Same-socket commit bytes differ: "+f.name)
+        for name in ("manifest.json","listeners.json"):
+            if active[name].read_bytes()!=original[name]:
+                raise RuntimeError("Same-socket deployment altered listener definition")
+        wait(readiness,"authenticated readiness after same-socket backend update")
+        print("ADC_NATIVE_SAME_SOCKET_BACKEND_UPDATE_ROLLBACK_PASS",flush=True)
+        # Real lifecycle of a reusable object across the live HTTP route
+        # and UDP virtual server. Both use the paired origin above; the
+        # independent TCP and HTTP/3 readiness probes remain mandatory.
+        unlinked={name:f.read_bytes() for name,f in active.items()}
+        def shared_candidate(weight,port):
+            for name,data in unlinked.items():(candidate/name).write_bytes(data)
+            gateway_doc=json.loads(unlinked["appsettings.json"])
+            proxy=gateway_doc["ReverseProxy"]
+            cluster=proxy["Clusters"]["backend"]
+            origin=f"http://127.0.0.1:{port}/"
+            cluster["Destinations"]["a"]={"Address":origin,
+                "Metadata":{"Weight":str(weight),"TrafficRole":"primary"}}
+            cluster["LoadBalancingPolicy"]="WeightedRoundRobin"
+            cluster["Metadata"]={"ADC.ServiceGroupTemplate":"shared"}
+            # Preserve the real enabled HTTP health check as a reusable
+            # profile. Authenticated readiness explicitly requires at
+            # least one active healthy destination, not just HTTP traffic.
+            proxy["AdminMonitorProfiles"]={"shared-http-health":{
+                "Active":cluster["HealthCheck"]["Active"],"Metadata":{}}}
+            proxy["AdminRealServers"]={"a":{"Address":origin,"Description":"Shared HTTP/UDP origin"}}
+            proxy["AdminServiceGroups"]={"shared":{"Policy":"WeightedRoundRobin",
+                "MonitorProfile":"shared-http-health","Members":{"a":{"Weight":str(weight),"TrafficRole":"primary"}}}}
+            proxy["AdminCrossEngineBindings"]={"udp":{"Cluster":"backend","ServiceGroup":"shared","Protocol":"UDP"}}
+            l4_doc=json.loads(unlinked["l4.json"])
+            l4_doc["Udp"][0]["BalancingPolicy"]="WeightedRoundRobin"
+            l4_doc["Udp"][0]["UdpProbePayload"]="adc-health"
+            l4_doc["Udp"][0]["UdpProbeExpectedResponse"]="adc-health"
+            l4_doc["Udp"][0]["Backends"]=[{"Host":"127.0.0.1","Port":port,"Weight":weight}]
+            write(candidate/"appsettings.json",gateway_doc)
+            write(candidate/"l4.json",l4_doc)
+        def verify_object_commit(label):
+            for f in candidate.iterdir():
+                if active[f.name].read_bytes()!=f.read_bytes():
+                    raise RuntimeError(label+" exact active byte mismatch: "+f.name)
+            for name in ("manifest.json","listeners.json"):
+                if active[name].read_bytes()!=unlinked[name]:
+                    raise RuntimeError(label+" changed listener identity")
+            wait(readiness,label+" authenticated readiness")
+        shared_candidate(2,backend.server_port)
+        if separate:
+            before_export={name:f.read_bytes() for name,f in active.items()}
+            state_view=admin_call("GET","/admin/api/state")
+            if state_view.get("crossEngineBindings")!={}:
+                raise RuntimeError("Unexpected baseline shared binding catalog")
+            draft_proxy=json.loads((candidate/"appsettings.json").read_bytes())["ReverseProxy"]
+            draft_l4=json.loads((candidate/"l4.json").read_bytes())
+            payload={"routes":draft_proxy["Routes"],"clusters":draft_proxy["Clusters"],
+                "disabled":draft_proxy.get("AdminDisabledDestinations",{}),
+                "monitorProfiles":draft_proxy["AdminMonitorProfiles"],"realServers":draft_proxy["AdminRealServers"],
+                "serviceGroups":draft_proxy["AdminServiceGroups"],"crossEngineBindings":draft_proxy["AdminCrossEngineBindings"]}
+            request={"revision":state_view["revision"],"payload":payload,"l4":draft_l4}
+            csrf=admin_call("GET","/admin/api/session")["csrf"]
+            def export_refusal(body,token,status):
+                try:admin_call("POST","/admin/api/specialist/cross-engine-draft",body,token)
+                except urllib.error.HTTPError as exc:
+                    if exc.code!=status:raise RuntimeError("Unexpected shared draft refusal status: "+str(exc.code)) from None
+                    exc.close()
+                else:raise RuntimeError("Unapproved shared draft accepted")
+                for name,data in before_export.items():
+                    if active[name].read_bytes()!=data:raise RuntimeError("Refused draft changed live bytes")
+            export_refusal(request,None,403)
+            export_refusal(dict(request,revision="0"*64),csrf,409)
+            divergent=json.loads(json.dumps(request))
+            divergent["l4"]["Udp"][0]["Backends"][0]["Weight"]=99
+            export_refusal(divergent,csrf,400)
+            exported=admin_call("POST","/admin/api/specialist/cross-engine-draft",request,csrf)
+            encoded=exported["json"].encode()
+            parsed=json.loads(encoded)
+            if (exported["status"]!="unsigned-draft-only" or exported["deploymentReady"] is not False or
+                exported["byteLength"]!=len(encoded) or exported["sha256"]!=hashlib.sha256(encoded).hexdigest().upper() or
+                parsed["baselineGatewaySha256"]!=state_view["revision"] or parsed["l4"]!=draft_l4 or
+                parsed["reverseProxy"]["AdminCrossEngineBindings"]!=payload["crossEngineBindings"] or
+                parsed["reverseProxy"]["AdminMonitorProfiles"]!=payload["monitorProfiles"]):
+                raise RuntimeError("Shared draft export differs from reviewed configuration")
+            for name,data in before_export.items():
+                if active[name].read_bytes()!=data:raise RuntimeError("Draft export changed live bytes")
+            print("ADC_AUTHENTICATED_SHARED_DRAFT_EXPORT_PASS",flush=True)
+        invoke("commit",6);verify_object_commit("shared object creation")
+        if separate and admin_call("GET","/admin/api/state")["crossEngineBindings"]!={"udp":{"Cluster":"backend","ServiceGroup":"shared","Protocol":"UDP"}}:
+            raise RuntimeError("Active shared binding inventory differs")
+        if licensed_initial:
+            def shared_probe_evidence():
+                report=json.loads(evidence.read_bytes())
+                if report["configSha256"]!=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper() or not report["running"]:
+                    return False
+                return any(x["protocol"]=="UDP" and x["listener"]=="udp" and x["port"]==backend.server_port and
+                           x["status"]=="healthy" and x["observedUtc"] for x in report["members"])
+            wait(shared_probe_evidence,"actual shared UDP probe evidence")
+            print("ADC_LICENSED_SHARED_UDP_PROBE_EVIDENCE_PASS",flush=True)
+            view=admin_call("GET","/admin/api/adc-runtime-health")
+            if view.get("available") is not True:
+                raise RuntimeError("Authenticated controller health publication unavailable")
+            snapshot=view["snapshot"]
+            if (snapshot["gatewayConfigSha256"]!=hashlib.sha256(active["appsettings.json"].read_bytes()).hexdigest().upper() or
+                snapshot["configSha256"]!=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper() or
+                not snapshot["gatewayAuthenticatedReady"] or not any(x["protocol"]=="UDP" and x["listener"]=="udp" and
+                    x["port"]==backend.server_port and x["status"]=="healthy" for x in snapshot["members"])):
+                raise RuntimeError("Dashboard health publication differs from verified live shared configuration")
+            # A valid client TLS certificate alone is not an administrator session.
+            unauthenticated=urllib.request.build_opener(urllib.request.ProxyHandler({}),urllib.request.HTTPSHandler(context=context))
+            try:
+                with unauthenticated.open(admin_base+"/admin/api/adc-runtime-health",timeout=10):
+                    raise RuntimeError("Unauthenticated controller health disclosed")
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (401,403):raise RuntimeError("Unexpected health authorization refusal") from None
+                exc.close()
+            linked=[x for x in view["sharedMembers"] if x["listener"]=="udp" and x["protocol"]=="UDP"]
+            if (len(linked)!=1 or linked[0]["clusterId"]!="backend" or linked[0]["serviceGroup"]!="shared" or
+                linked[0]["port"]!=backend.server_port or linked[0]["l4Status"]!="healthy" or
+                not linked[0]["destinationId"] or linked[0]["l7ActiveHealth"] not in ("Healthy","Unhealthy","Unknown") or
+                linked[0]["l7PassiveHealth"] not in ("Healthy","Unhealthy","Unknown")):
+                raise RuntimeError("Cross-engine health join failed to bind shared endpoint and actual YARP health")
+            runtime=admin_call("GET","/admin/api/runtime/destinations")
+            live=next(d for c in runtime["clusters"] if c["clusterId"]==linked[0]["clusterId"]
+                      for d in c["destinations"] if d["destinationId"]==linked[0]["destinationId"])
+            if linked[0]["l7ActiveHealth"]!=live["activeHealth"] or linked[0]["l7PassiveHealth"]!=live["passiveHealth"]:
+                raise RuntimeError("Joined L7 evidence differs from actual local YARP state")
+            print("ADC_AUTHENTICATED_CONTROLLER_HEALTH_DASHBOARD_PASS",flush=True)
+        print("ADC_NATIVE_SHARED_OBJECT_CREATE_PASS",flush=True)
+        shared_candidate(3,backend.server_port)
+        invoke("commit",7);verify_object_commit("shared object update")
+        if licensed_initial and admin_call("GET","/admin/api/adc-runtime-health").get("available") is not False:
+            raise RuntimeError("Dashboard accepted prior configuration health evidence")
+        print("ADC_NATIVE_SHARED_OBJECT_UPDATE_PASS",flush=True)
+        original={name:f.read_bytes() for name,f in active.items()}
+        # A syntactically valid, synchronized but unavailable shared origin
+        # must reach deployment and then restore the prior linked catalog.
+        # Hold both transports to ensure no other process can respond.
+        @contextlib.contextmanager
+        def unavailable_shared_origin():
+            # Bind both transports before running the actual failure case.
+            # A TCP-only ephemeral port can be excluded or occupied for UDP
+            # on Windows. Retry allocation, never the deployment assertion.
+            for _ in range(32):
+                with bound() as unavailable:
+                    try:no_echo=bound(socket.SOCK_DGRAM,port=unavailable.getsockname()[1])
+                    except OSError:continue
+                    with no_echo:
+                        yield unavailable.getsockname()[1]
+                        return
+            raise RuntimeError("Unable to reserve an unavailable dual-transport origin")
+        with unavailable_shared_origin() as unavailable_port:
+            shared_candidate(4,unavailable_port)
+            invoke("rollback",8);verify_restored()
+        print("ADC_NATIVE_SHARED_OBJECT_ROLLBACK_PASS",flush=True)
+        for name,data in unlinked.items():(candidate/name).write_bytes(data)
+        invoke("commit",9);verify_object_commit("shared object unlink/delete")
+        for name,data in unlinked.items():
+            if active[name].read_bytes()!=data:raise RuntimeError("Shared object deletion failed exact baseline restoration")
+        print("ADC_NATIVE_SHARED_OBJECT_DELETE_PASS",flush=True)
         if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if separate:
             boot_state=state/"journal"/"boot-interrupted"
@@ -547,8 +1128,16 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
                 raise RuntimeError("Native boot transaction not proven")
             wait(readiness,"authenticated readiness after automatic startup transaction")
             print("ADC_NATIVE_BOOT_INTERRUPTION_AND_TRANSACTION_PASS",flush=True)
+        if upgrade_target:run_two_version_upgrade()
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
+        if licensed_windows:
+            # Outer signed-role fixture owns these registrations; leave them
+            # stopped and disabled for its exact cleanup, not deleted here.
+            for name in names:native("stop",name)
+            for name in names:
+                wait(lambda n=name:stopped(n),"licensed Windows cleanup "+name)
+                run(["sc.exe","config",name,"start=","disabled"])
         for name in created:
             native("stop",name)
         for name in created:
@@ -557,7 +1146,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-") as temp, bound() as 
             else:
                 run(["journalctl","--no-pager","-u",name,"-n","40"],False)
                 if separate:run(["systemctl","disable",name])
-                (pathlib.Path("/etc/systemd/system" if separate else "/run/systemd/system")/name).unlink()
+                if upgrade_target:
+                    run(["systemctl","unmask",name])
+                (pathlib.Path("/usr/lib/systemd/system" if upgrade_target else "/etc/systemd/system" if separate else "/run/systemd/system")/name).unlink()
         if created and not windows:run(["systemctl","daemon-reload"])
         if initialized and windows:shutil.rmtree(state.parent)
         # Provisioning is confined to a fresh hosted VM; never remove the
