@@ -2852,6 +2852,18 @@ app.MapPost("/admin/api/virtual-servers/native-preflight", (JsonObject? request)
 }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(589824))
     .RequireAuthorization(p => p.RequireRole("Administrator", "Operator"));
 
+// Read-only exact runtime fingerprint for independently approved host provisioning.
+// Never return credentials, backend details, or an authorization to activate.
+app.MapGet("/admin/api/virtual-servers/persistence-fingerprint/{id}", (string id, HttpContext ctx, IProxyStateLookup runtime) =>
+{
+    ctx.Response.Headers.CacheControl = "no-store";
+    var cluster = runtime.GetClusters().FirstOrDefault(c => c.ClusterId == id);
+    if (cluster is null || !DistributedHttpPersistence.Reviewed(cluster.Model.Config))
+        return Results.NotFound();
+    return Results.Ok(new { clusterId = id, clusterSha256 = DistributedHttpPersistence.ClusterDigest(cluster.Model.Config),
+        mode = "observation-only", requiresIndependentHostApproval = true });
+}).RequireAuthorization(p => p.RequireRole("Administrator", "Operator"));
+
 app.MapGet("/admin/api/audit", async () =>
     Results.Ok(await localAudit.ReadRecentAsync())).RequireAuthorization();
 
@@ -4097,19 +4109,20 @@ app.MapReverseProxy(proxyPipeline =>
         }
         await next();
     });
-    if (distributedHttpPersistence is not null)
-        proxyPipeline.Use(async (context, next) =>
+    proxyPipeline.Use(async (context, next) =>
+    {
+        var snapshot = context.GetReverseProxyFeature().Cluster.Config;
+        var configured = distributedHttpPersistence?.Applies(snapshot) == true;
+        if ((configured || DistributedHttpPersistence.Required(snapshot)) &&
+            (!configured || !await distributedHttpPersistence!.SelectAsync(context)))
         {
-            if (distributedHttpPersistence.Applies(context.GetReverseProxyFeature().Cluster.Config) &&
-                !await distributedHttpPersistence.SelectAsync(context))
-            {
-                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
-                context.Response.Headers.CacheControl = "no-store";
-                GatewayOpenTelemetry.MarkLocalRejection(context, "distributed_persistence_unavailable");
-                return;
-            }
-            await next();
-        });
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            context.Response.Headers.CacheControl = "no-store";
+            GatewayOpenTelemetry.MarkLocalRejection(context, "distributed_persistence_unavailable");
+            return;
+        }
+        await next();
+    });
     proxyPipeline.UseSessionAffinity();
     proxyPipeline.Use(async (context,next) =>
     {
