@@ -206,7 +206,8 @@ internal sealed class AdcDeploymentJournal
             i.PreviousSource==i.TargetSource||
             new[]{i.PreviousSource,i.TargetSource}.Any(s=>s is not {Length:40}||s.Any(c=>c is not (>= 'a' and <= 'f' or >= '0' and <= '9'))))
             throw new InvalidDataException("Exact release-bound terminal upgrade evidence required.");
-        var state=new State(3,i.Transaction,i.Sequence,committed?Phase.Committed:Phase.RolledBack,
+        var schema=i.Before.GatewayListenerSettingsSha256 is not null&&i.After.GatewayListenerSettingsSha256 is not null?3:2;
+        var state=new State(schema,i.Transaction,i.Sequence,committed?Phase.Committed:Phase.RolledBack,
             i.Before,i.After,new(observed.Configuration,true,true));
         Validate(state);
         return state;
