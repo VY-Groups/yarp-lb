@@ -528,7 +528,7 @@ internal static class AdcNativeDualEngineAcceptance
                 var initialBoot=evidence.RootElement.GetProperty("dispatchBootIdentity").GetString();
                 Must(initialBoot==AdcBootConfiguration.CurrentBootIdentity(),"native dispatch records actual OS boot identity");
                 Must(InvokeUpgrade("verify-upgrade-reboot")==78&&InvokeUpgrade("recover-upgrade-after-reboot")==78&&
-                    Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
+                    Identity(Engine.Gateway)==gatewayTerminalIdentity&&Identity(Engine.L4)==l4TerminalIdentity&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
                     "same native boot cannot certify post-reboot recovery or readiness");
                 Console.WriteLine("ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS");
                 Console.WriteLine("ADC_NATIVE_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
