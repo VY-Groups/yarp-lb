@@ -123,9 +123,9 @@ class Origin(BaseHTTPRequestHandler):
         try:
             self.send_response(200)
             self.send_header("Content-Type", "text/plain")
-            if self.path.startswith("/affinity-test/"):
+            if self.path.startswith(("/affinity-test/","/advanced-affinity-test/")):
                 self.send_header("X-Affinity-Fixture-Origin",str(self.server.server_address[1]))
-                if self.path.startswith("/affinity-test/advanced-header"):
+                if self.path.startswith("/advanced-affinity-test/advanced-header"):
                     self.send_header("X-Affinity-Fixture-Leaked","yes" if self.headers.get("X-GatewayCore-Affinity-advanced-header") else "no")
                     self.send_header("X-GatewayCore-Affinity-advanced-header","untrusted-origin-token")
             self.send_header("Content-Length", str(len(body)))
@@ -837,11 +837,11 @@ def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin
                 "Metadata":metadata,
                 "SessionAffinity":{"Enabled":True,"Policy":policy,"AffinityKeyName":key,
                                    "FailurePolicy":"Return503Error"}}
-            p["routes"][name]={"ClusterId":name,"Match":{"Path":"/affinity-test/"+name}}
+            p["routes"][name]={"ClusterId":name,"Match":{"Path":"/advanced-affinity-test/"+name}}
         submit(p)
         try:
             def ready(name,headers=None,query=""):
-                path="/affinity-test/"+name+query
+                path="/advanced-affinity-test/"+name+query
                 # The broad default route can return an origin 200 before
                 # the reviewed route snapshot is installed. Require the
                 # profile-specific plaintext refusal before testing HTTPS.
@@ -855,7 +855,7 @@ def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin
                       "active advanced profile forwards HTTPS: "+name)
                 return response
             header_key=modes[0][3]
-            url=https_base+"/affinity-test/advanced-header"
+            url=https_base+"/advanced-affinity-test/advanced-header"
             first=ready("advanced-header")
             credential=first.headers.get(header_key)
             chosen=first.headers.get("X-Affinity-Fixture-Origin")
@@ -874,7 +874,7 @@ def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin
                   and header_key not in repeated.headers,
                   "valid credential is pinned, stripped upstream, and not renewed or forged")
             check(client.get(url,headers={header_key:"tampered"}).status_code==503,"tampered protected header refused")
-            check(client.get(base+"/affinity-test/advanced-header",headers={header_key:credential}).status_code==403,
+            check(client.get(base+"/advanced-affinity-test/advanced-header",headers={header_key:credential}).status_code==403,
                   "advanced header policy refuses plaintext")
             for name,headers,query in (("advanced-source",{},""),
                     ("advanced-key",{"X-GatewayCore-Route-Key":"alpha"},""),
@@ -882,12 +882,12 @@ def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin
                 response=ready(name,headers,query)
                 selected=response.headers.get("X-Affinity-Fixture-Origin")
                 for _ in range(12):
-                    response=client.get(https_base+"/affinity-test/"+name+query,headers=headers)
+                    response=client.get(https_base+"/advanced-affinity-test/"+name+query,headers=headers)
                     check(response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin")==selected,
                           name+" stable real origin selection")
-            check(client.get(https_base+"/affinity-test/advanced-key",headers={"X-GatewayCore-Route-Key":"bad key"}).status_code==503,
+            check(client.get(https_base+"/advanced-affinity-test/advanced-key",headers={"X-GatewayCore-Route-Key":"bad key"}).status_code==503,
                   "malformed header route key refused")
-            check(client.get(https_base+"/affinity-test/advanced-query?gc_route_key=a&gc_route_key=b").status_code==503,
+            check(client.get(https_base+"/advanced-affinity-test/advanced-query?gc_route_key=a&gc_route_key=b").status_code==503,
                   "duplicate URL route key refused")
             # Force the initially pinned backend to drain; existing credentials
             # must fail closed until a separately approved redistribution policy.
