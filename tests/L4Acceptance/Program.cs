@@ -316,7 +316,9 @@ try
     await ValidateAdmission();
     await ValidateTcpFailureBoundaries();
     await ValidateNoReplay();
+    ValidateSourceHashPrimitive();
     await ValidateWeightedRandom();
+    await ValidateWeightedRandom(sourceHash:true);
     // Verify active health rejects down nodes rather than repeatedly relying on connect exceptions.
     tcpA.Stop();
     await Task.Delay(2600);
@@ -553,14 +555,34 @@ async Task<string> UdpRoundTrip(UdpClient c,string message)
     var result=await c.ReceiveAsync(timeout.Token);
     return Encoding.UTF8.GetString(result.Buffer);
 }
+void ValidateSourceHashPrimitive()
+{
+    var endpoints = new[] { new IPEndPoint(IPAddress.Loopback, 19111),
+        new IPEndPoint(IPAddress.Loopback, 19112), new IPEndPoint(IPAddress.Loopback, 19113) };
+    int Weight(IPEndPoint e) => e.Port == 19111 ? 3 : 1;
+    var counts = new int[3];
+    for (var i=0; i<2048; i++)
+    {
+        var source = new IPAddress(new byte[] {10, 23, (byte)(i>>8), (byte)i});
+        var rank = L4SourceHash.Rank(source, endpoints, e=>e, Weight);
+        var reversed = L4SourceHash.Rank(source, endpoints.Reverse().ToArray(), e=>e, Weight);
+        var surviving = L4SourceHash.Rank(source, endpoints.Take(2).ToArray(), e=>e, Weight);
+        if (!rank.SequenceEqual(reversed) || !rank.Where(e=>e.Port!=19113).SequenceEqual(surviving))
+            throw new InvalidOperationException("Source hash reordered or remapped a surviving ranked backend");
+        counts[rank[0].Port-19111]++;
+    }
+    Assert(counts[0] >= 1080 && counts[0] <= 1380 && counts[1] >= 320 && counts[2] >= 320,
+        "weighted source hash distribution, stable order and minimal remapping across 2048 source addresses");
+}
+
 // A separate actual process keeps the existing 20-listener bound intact.
-async Task ValidateWeightedRandom()
+async Task ValidateWeightedRandom(bool sourceHash = false)
 {
     const int tcpPort = 19034, udpPort = 19035, tcpDrain = 19036, udpDrain = 19037;
     object Listener(string name, int port, int backendPort, bool drain) => new
     {
         Name = name, ListenHost = "127.0.0.1", ListenPort = port,
-        BalancingPolicy = "WeightedRandom",
+        BalancingPolicy = sourceHash ? "SourceIpHash" : "WeightedRandom",
         Backends = new[]
         {
             new { Host = "127.0.0.1", Port = backendPort, Weight = drain ? 100 : 3, DrainNewConnections = drain },
@@ -621,7 +643,7 @@ async Task ValidateWeightedRandom()
     try
     {
         await ready.Task.WaitAsync(TimeSpan.FromSeconds(15));
-        const int samples = 256;
+        var samples = sourceHash ? 32 : 256;
         var tcp = new char[samples]; var udp = new char[samples];
         for (var i = 0; i < samples; i++)
         {
@@ -637,7 +659,20 @@ async Task ValidateWeightedRandom()
         }
         // 3:1 expected. Broad 60–90% interval avoids a fragile exact-ratio
         // assertion for randomness while detecting uniform or single-target selection.
-        foreach (var sequence in new[] {tcp, udp})
+        if (sourceHash)
+        {
+            char Expected(int backendPort)
+            {
+                var endpoints = new[] { new IPEndPoint(IPAddress.Loopback, backendPort),
+                    new IPEndPoint(IPAddress.Loopback, backendPort+1) };
+                var chosen = L4SourceHash.Rank(IPAddress.Loopback, endpoints, e => e,
+                    e => e.Port == backendPort ? 3 : 1)[0];
+                return chosen.Port == backendPort ? 'A' : 'B';
+            }
+            Assert(tcp.All(c => c == Expected(19111)), "new TCP connections from same socket peer IP choose the exact hash backend");
+            Assert(udp.All(c => c == Expected(19121)), "new UDP source ports from same IP choose the exact hash backend");
+        }
+        else foreach (var sequence in new[] {tcp, udp})
         {
             var count = sequence.Count(c => c == 'A');
             Assert(count >= 154 && count <= 230, "weighted random observed 3:1 distribution");
@@ -656,7 +691,7 @@ async Task ValidateWeightedRandom()
                 "weighted random UDP excludes high-weight drained backend");
         }
         Assert(!child.HasExited, "weighted random native process remains running");
-        Console.WriteLine("ADC_L4_WEIGHTED_RANDOM_REAL_SOCKET_PASS");
+        Console.WriteLine(sourceHash ? "ADC_L4_SOURCE_HASH_REAL_SOCKET_PASS" : "ADC_L4_WEIGHTED_RANDOM_REAL_SOCKET_PASS");
     }
     finally
     {

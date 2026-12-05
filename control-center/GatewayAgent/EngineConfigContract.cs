@@ -208,7 +208,7 @@ public static class EngineConfigContract
                 !Num(listener["ListenPort"],1025,65535) ||
                 (!IPAddress.IsLoopback(address) && (!allowPublicBind || !publicOptIn)) ||
                 (listener.TryGetPropertyValue("BalancingPolicy", out var balancing) &&
-                 (!Str(balancing, out var policy) || policy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "WeightedLeastConnections") ||
+                 (!Str(balancing, out var policy) || policy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections") ||
                   (ReferenceEquals(section, udp) && policy == "WeightedLeastConnections"))) ||
                 (listener.TryGetPropertyValue("TcpMaxConnections", out var tcpLimit) &&
                  !Num(tcpLimit,1,4096)) ||
@@ -224,13 +224,17 @@ public static class EngineConfigContract
                  !Bool(listener["SendProxyProtocolV1"])) ||
                 listener["Backends"] is not JsonArray backends || backends.Count is < 1 or > 16)
                 return false;
+            var hashEndpoints = new HashSet<IPEndPoint>();
+            var sourceHash = Str(listener["BalancingPolicy"], out var selectedPolicy) && selectedPolicy == "SourceIpHash";
             foreach(var b in backends)
             {
-                if (b is not JsonObject backend || !Ip(backend["Host"],out _) ||
+                if (b is not JsonObject backend || !Ip(backend["Host"],out var backendIp) ||
                     !Num(backend["Port"],1,65535) ||
                     (backend.TryGetPropertyValue("Weight", out var weight) && !Num(weight,1,100)) ||
                     (backend["DrainNewConnections"] is not null &&
                      !Bool(backend["DrainNewConnections"]))) return false;
+                if (sourceHash && !hashEndpoints.Add(new IPEndPoint(backendIp, backend["Port"]!.GetValue<int>())))
+                    return false;
             }
         }
         return true;
