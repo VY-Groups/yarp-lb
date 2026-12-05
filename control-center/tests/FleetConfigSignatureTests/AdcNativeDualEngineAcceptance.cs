@@ -520,10 +520,10 @@ internal static class AdcNativeDualEngineAcceptance
                     "original Raft fence released only after verified native upgrade");
                 Must(Read(config).Identity==selected.Identity&&Identity(Engine.Gateway)!=oldGateway&&Identity(Engine.L4)!=oldL4,
                     "actual native processes restarted and exact managed bytes selected");
-                var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
+                var gatewayTerminalIdentity=Identity(Engine.Gateway);var l4TerminalIdentity=Identity(Engine.L4);
                 var bytes=File.ReadAllBytes(upgradeReceipt);
                 Must(InvokeUpgrade("recover-upgrade",rollback?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED")==0&&
-                    Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
+                    Identity(Engine.Gateway)==gatewayTerminalIdentity&&Identity(Engine.L4)==l4TerminalIdentity&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
                     "native upgrade terminal recovery is read-only and idempotent");
                 var initialBoot=evidence.RootElement.GetProperty("dispatchBootIdentity").GetString();
                 Must(initialBoot==AdcBootConfiguration.CurrentBootIdentity(),"native dispatch records actual OS boot identity");
