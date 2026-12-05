@@ -229,7 +229,7 @@ public static class EngineConfigContract
             var primaryBackup = selectedPolicy == "PrimaryBackup";
             var latencyPolicy = selectedPolicy is "FastestResponse" or "Adaptive";
             var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup" or "FastestResponse" or "Adaptive" ||
-                backends.Any(b=>b is JsonObject item && Num(item["MaxActiveFlows"],1,4096));
+                backends.Any(b=>b is JsonObject backendRow && Num(backendRow["MaxActiveFlows"],1,4096));
             if (listener.TryGetPropertyValue("SlowStartSeconds", out var slowStart) &&
                 !Num(slowStart,0,latencyPolicy ? 600 : 0)) return false;
             if ((primaryBackup || latencyPolicy) && ReferenceEquals(section, udp) &&
