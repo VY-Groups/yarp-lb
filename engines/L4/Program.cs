@@ -33,7 +33,8 @@ if (args.Length != 1 || !File.Exists(args[0]))
 using var stop = new CancellationTokenSource();
 await using var windowsService = await WindowsL4ServiceHost.StartIfServiceAsync(stop);
 var configurationBytes = File.ReadAllBytes(args[0]);
-var config = JsonSerializer.Deserialize<L4Config>(configurationBytes, new JsonSerializerOptions
+using var configurationReader = new StreamReader(new MemoryStream(configurationBytes));
+var config = JsonSerializer.Deserialize<L4Config>(configurationReader.ReadToEnd(), new JsonSerializerOptions
 {
     PropertyNameCaseInsensitive = true
 }) ?? throw new InvalidDataException("Missing L4 config");
