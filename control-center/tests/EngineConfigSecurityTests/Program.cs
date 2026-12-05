@@ -222,6 +222,23 @@ var dns=JsonNode.Parse("""
 """)!.AsObject();
 Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is valid");
 {
+    var shared = l4.DeepClone().AsObject();
+    var listener = shared["Tcp"]![0]!.AsObject();
+    listener["RequireSharedPersistence"] = true;
+    Must(!EngineConfigContract.Validate("l4",shared,false),"required native shared persistence cannot use default balancing");
+    listener["BalancingPolicy"]="SourceIpHash";
+    Must(EngineConfigContract.Validate("l4",shared,false),"required native TCP shared profile accepted");
+    listener["RequireSharedPersistence"]="true";
+    Must(!EngineConfigContract.Validate("l4",shared,false),"required native marker must be boolean");
+    listener["RequireSharedPersistence"]=true;
+    shared["Udp"]=new JsonArray(listener.DeepClone());
+    shared["Tcp"]=new JsonArray();
+    Must(!EngineConfigContract.Validate("l4",shared,false),"required native UDP profile requires application probes");
+    shared["Udp"]![0]!["UdpProbePayload"]="probe";
+    shared["Udp"]![0]!["UdpProbeExpectedResponse"]="ok";
+    Must(EngineConfigContract.Validate("l4",shared,false),"required native UDP profile with probes accepted");
+}
+{
     var weightedConfig = l4.DeepClone().AsObject();
     var weightedListener = weightedConfig["Tcp"]![0]!.AsObject();
     weightedListener["BalancingPolicy"] = "WeightedLeastConnections";
