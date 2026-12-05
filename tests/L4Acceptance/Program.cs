@@ -909,18 +909,24 @@ async Task ValidatePriorityFailover()
     finally
     {
         lifetime.Cancel();
-        foreach(var priorityClient in priorityClients)priorityClient.Dispose();
-        if(child is not null)
+        // Drain cancelled backend receivers before destroying the proxy's
+        // ephemeral UDP sockets. Late ICMP responses on Windows can otherwise
+        // fault a fixture after all application assertions have passed.
+        try { await Task.WhenAll(udpWorkers); }
+        finally
         {
-            if(!child.HasExited)child.Kill(entireProcessTree:true);
-            await child.WaitForExitAsync();
-            if(output is not null)Console.WriteLine("Priority L4 stdout: "+await output);
-            if(error is not null)Console.WriteLine("Priority L4 stderr: "+await error);
-            child.Dispose();
+            foreach(var priorityClient in priorityClients)priorityClient.Dispose();
+            if(child is not null)
+            {
+                if(!child.HasExited)child.Kill(entireProcessTree:true);
+                await child.WaitForExitAsync();
+                if(output is not null)Console.WriteLine("Priority L4 stdout: "+await output);
+                if(error is not null)Console.WriteLine("Priority L4 stderr: "+await error);
+                child.Dispose();
+            }
+            for(var i=0;i<3;i++)await StopTcp(i);
+            foreach(var backend in udpBackends)backend.Dispose();
         }
-        for(var i=0;i<3;i++)await StopTcp(i);
-        foreach(var backend in udpBackends)backend.Dispose();
-        await Task.WhenAll(udpWorkers);
     }
 }
 
@@ -1258,6 +1264,8 @@ static async Task UdpEcho(UdpClient listener,string id,CancellationToken token,A
     }
     catch(OperationCanceledException){}
     catch(ObjectDisposedException){}
+    catch(SocketException ex) when(token.IsCancellationRequested && OperatingSystem.IsWindows() &&
+        ex.SocketErrorCode==SocketError.ConnectionReset) { } // teardown only; active failures still propagate
 }
 static async Task ProxyProtocolBackend(TcpListener listener, CancellationToken token)
 {
