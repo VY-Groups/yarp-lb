@@ -320,6 +320,7 @@ try
     await ValidateWeightedRandom();
     await ValidateWeightedRandom(sourceHash:true);
     await ValidatePriorityFailover();
+    await L4LatencyAcceptance.RunAsync(dll, scratch, stop.Token);
     // Verify active health rejects down nodes rather than repeatedly relying on connect exceptions.
     tcpA.Stop();
     await Task.Delay(2600);
