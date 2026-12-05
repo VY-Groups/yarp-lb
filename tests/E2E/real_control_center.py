@@ -841,12 +841,19 @@ def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin
         submit(p)
         try:
             def ready(name,headers=None,query=""):
-                url=https_base+"/affinity-test/"+name+query
+                path="/affinity-test/"+name+query
+                # The broad default route can return an origin 200 before
+                # the reviewed route snapshot is installed. Require the
+                # profile-specific plaintext refusal before testing HTTPS.
                 for _ in range(100):
-                    response=client.get(url,headers=headers)
-                    if response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin"):return response
+                    response=client.get(base+path,headers=headers)
+                    if response.status_code==403 and "X-Affinity-Fixture-Origin" not in response.headers:break
                     time.sleep(.2)
-                raise AssertionError("advanced profile did not become ready: "+name)
+                else:raise AssertionError("advanced profile not active: "+name)
+                response=client.get(https_base+path,headers=headers)
+                check(response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin"),
+                      "active advanced profile forwards HTTPS: "+name)
+                return response
             header_key=modes[0][3]
             url=https_base+"/affinity-test/advanced-header"
             first=ready("advanced-header")

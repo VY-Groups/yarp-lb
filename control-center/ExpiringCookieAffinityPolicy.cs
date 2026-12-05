@@ -75,14 +75,14 @@ public sealed class ExpiringCookieAffinityPolicy(ExpiringAffinityTokens tokens, 
 
 
 // The expiring header is purpose-separated from cookies; never authentication.
-public sealed class ExpiringHeaderAffinityPolicy(ExpiringAffinityTokens tokens,TimeProvider clock) : ISessionAffinityPolicy
+public sealed class ExpiringHeaderAffinityPolicy(ExpiringAffinityTokens tokens) : ISessionAffinityPolicy
 {
-    private static readonly object Affinitized=new(),Issued=new();
+    private static readonly object Affinitized=new();
     public string Name => SecureAffinityDraft.HeaderPolicy;
-    private static bool Lifetime(ClusterState cluster,out TimeSpan age)
+    private static bool Lifetime(ClusterConfig cluster,out TimeSpan age)
     {
         age=default;
-        var metadata=cluster.Model.Config.Metadata;
+        var metadata=cluster.Metadata;
         if(metadata is null||!metadata.TryGetValue(SecureAffinityDraft.LifetimeKey,out var raw)||
             !SecureAffinityDraft.TryLifetime(raw,out var minutes))return false;
         age=TimeSpan.FromMinutes(minutes);
@@ -91,7 +91,7 @@ public sealed class ExpiringHeaderAffinityPolicy(ExpiringAffinityTokens tokens,T
     public AffinityResult FindAffinitizedDestinations(HttpContext context,ClusterState cluster,
         SessionAffinityConfig config,IReadOnlyList<DestinationState> destinations)
     {
-        if(!context.Request.IsHttps||!Lifetime(cluster,out var age))
+        if(!context.Request.IsHttps||!Lifetime(context.GetReverseProxyFeature().Cluster.Config,out var age))
             return new(null,AffinityStatus.AffinityKeyExtractionFailed);
         if(!context.Request.Headers.TryGetValue(config.AffinityKeyName,out var values))
             return new(null,AffinityStatus.AffinityKeyNotSet);
@@ -107,24 +107,26 @@ public sealed class ExpiringHeaderAffinityPolicy(ExpiringAffinityTokens tokens,T
         return new(null,AffinityStatus.DestinationNotFound);
     }
     public void AffinitizeResponse(HttpContext context,ClusterState cluster,SessionAffinityConfig config,
-        DestinationState destination)
+        DestinationState destination) { } // Final response ownership is handled by PrepareResponse.
+
+    public static void PrepareResponse(HttpContext context,ClusterConfig snapshot,
+        ExpiringAffinityTokens tokens,TimeProvider clock)
     {
-        if(!context.Request.IsHttps||context.RequestAborted.IsCancellationRequested||
-            context.Items.ContainsKey(Affinitized)||TrafficLifecycle.IsDraining(destination)||
-            !Lifetime(cluster,out var age))return;
-        context.Items[Issued]=tokens.Issue(cluster.ClusterId,config.AffinityKeyName,age,
-            destination.DestinationId,clock.GetUtcNow().Add(age));
-    }
-    public static void PrepareResponse(HttpContext context,string key)
-    {
-        // Runs after upstream response headers are copied.
+        // The forwarding middleware sets ProxiedDestination before sending
+        // the request. Resolve only that actual destination at header commit;
+        // do not depend on a route transform's registration/reload timing.
+        var feature=context.GetReverseProxyFeature();
+        var key=snapshot.SessionAffinity!.AffinityKeyName;
         context.Response.OnStarting(()=>{
             foreach(var name in context.Response.Headers.Keys.Where(SecureAffinityDraft.ReservedHeader).ToArray())
                 context.Response.Headers.Remove(name);
-            if(context.Items.TryGetValue(Issued,out var value)&&value is string token&&
-                context.Response.StatusCode is >= 200 and < 400)
-                context.Response.Headers[key]=token;
             context.Response.Headers["Cache-Control"]="no-store";
+            if(context.Request.IsHttps&&!context.RequestAborted.IsCancellationRequested&&
+                !context.Items.ContainsKey(Affinitized)&&context.Response.StatusCode is >= 200 and < 400 &&
+                feature.ProxiedDestination is { } selected&&!TrafficLifecycle.IsDraining(selected)&&
+                context.Features.Get<Yarp.ReverseProxy.Forwarder.IForwarderErrorFeature>() is null&&
+                Lifetime(snapshot,out var age))
+                context.Response.Headers[key]=tokens.Issue(snapshot.ClusterId,key,age,selected.DestinationId,clock.GetUtcNow().Add(age));
             return Task.CompletedTask;
         });
     }
@@ -148,7 +150,7 @@ public sealed class StatelessKeyAffinityPolicy : ISessionAffinityPolicy
     public AffinityResult FindAffinitizedDestinations(HttpContext context,ClusterState cluster,
         SessionAffinityConfig config,IReadOnlyList<DestinationState> destinations)
     {
-        var metadata=cluster.Model.Config.Metadata;
+        var metadata=context.GetReverseProxyFeature().Cluster.Config.Metadata;
         if(metadata is null||!metadata.TryGetValue(SecureAffinityDraft.Marker,out var mode))
             return new(null,AffinityStatus.AffinityKeyExtractionFailed);
         var key=Extract(context,mode);
