@@ -286,8 +286,8 @@ try
                     if (response.IsSuccessStatusCode)
                     {
                         var body = await response.Content.ReadAsStringAsync(probeFaultCancel.Token);
-                        ok = body.Contains("\\"node\\":\\"A\\"") ||
-                             body.Contains("\\"node\\":\\"B\\"");
+                        ok = body.Contains("\"node\":\"A\"") ||
+                             body.Contains("\"node\":\"B\"");
                     }
                 }
                 catch (OperationCanceledException) when (probeFaultCancel.IsCancellationRequested)
