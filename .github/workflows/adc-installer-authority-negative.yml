@@ -1,0 +1,23 @@
+name: ADC authenticated installer authority refusal
+on:
+  pull_request:
+    paths:
+      - 'ops/adc/**'
+      - 'tests/AdcNative/installer_authority_negative.*'
+      - '.github/workflows/adc-installer-authority-negative.yml'
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT bash tests/AdcNative/installer_authority_negative.sh
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - shell: powershell
+        run: .\tests\AdcNative\installer_authority_negative.ps1
