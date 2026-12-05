@@ -250,6 +250,17 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP weighted random accepted");
     weightedConfig["Udp"]![0]!["Backends"]![0]!["Weight"] = 0;
     Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP weighted random rejects zero weight");
+    weightedConfig["Udp"]![0]!["Backends"]![0]!["Weight"] = 1;
+    weightedConfig["Udp"]![0]!["BalancingPolicy"] = "SourceIpHash";
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP source hash accepted");
+    var hashListener = weightedConfig["Udp"]![0]!.AsObject();
+    var hashBackends = hashListener["Backends"]!.AsArray();
+    hashBackends.Add(hashBackends[0]!.DeepClone());
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "duplicate source hash endpoints rejected");
+    hashBackends.RemoveAt(hashBackends.Count-1);
+    weightedConfig["Tcp"] = new JsonArray(hashListener.DeepClone());
+    weightedConfig["Udp"] = new JsonArray();
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed TCP source hash accepted");
 }
 
 Must(EngineConfigContract.Validate("gslb",dns,false), "loopback GSLB candidate is valid");

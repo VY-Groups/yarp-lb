@@ -56,12 +56,15 @@ foreach (var listener in listeners)
         ((listener.UdpProbePayload is null) != (listener.UdpProbeExpectedResponse is null)) ||
         (listener.UdpProbePayload is { } probePayload && Encoding.UTF8.GetByteCount(probePayload) is < 1 or > 512) ||
         (listener.UdpProbeExpectedResponse is { } probeResponse && Encoding.UTF8.GetByteCount(probeResponse) is < 1 or > 512) ||
-        listener.BalancingPolicy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "WeightedLeastConnections") ||
+        listener.BalancingPolicy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections") ||
         (config.Udp.Contains(listener) && listener.BalancingPolicy == "WeightedLeastConnections") ||
         listener.Backends.Any(b => b.Weight is < 1 or > 100 || b.Port is < 1 or > 65535 ||
             !IPAddress.TryParse(b.Host, out var ip) ||
             ip.AddressFamily != AddressFamily.InterNetwork))
         throw new InvalidDataException($"Invalid listener {listener.Name}; addresses must be IPv4 literals and public binds require explicit opt-in.");
+    if (listener.BalancingPolicy == "SourceIpHash" &&
+        listener.Backends.Select(b => new IPEndPoint(IPAddress.Parse(b.Host), b.Port)).Distinct().Count() != listener.Backends.Length)
+        throw new InvalidDataException("SourceIpHash requires distinct backend endpoints.");
 }
 var plan = AdcListenerPlan.ReadFromEnvironment();
 if (plan is not null)
@@ -241,7 +244,10 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
         var healthy = available.Where(t => Volatile.Read(ref t.Healthy) == 1).ToArray();
         var candidates = healthy.Length > 0 ? healthy : available;
         // Try another target only during CONNECT, before any application payload is sent.
-        var ordered = OrderTcpCandidates(candidates, cfg.BalancingPolicy, chosen);
+        var ordered = cfg.BalancingPolicy == "SourceIpHash"
+            ? L4SourceHash.Rank(((IPEndPoint)downstream.Client.RemoteEndPoint!).Address, candidates,
+                t => new IPEndPoint(IPAddress.Parse(t.Backend.Host), t.Backend.Port), t => t.Backend.Weight)
+            : OrderTcpCandidates(candidates, cfg.BalancingPolicy, chosen);
         for (var i = 0; i < ordered.Length; i++)
         {
             if (stopToken.IsCancellationRequested) return;
@@ -420,7 +426,10 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
                 var index = cfg.BalancingPolicy is "WeightedRoundRobin" or "WeightedRandom"
                     ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), ticket, cfg.BalancingPolicy == "WeightedRandom")
                     : (int)((ulong)ticket % (ulong)candidates.Length);
-                var selected = candidates[index].Backend;
+                var selected = cfg.BalancingPolicy == "SourceIpHash"
+                    ? L4SourceHash.Rank(remote.Address, candidates,
+                        t => new IPEndPoint(IPAddress.Parse(t.Backend.Host), t.Backend.Port), t => t.Backend.Weight)[0].Backend
+                    : candidates[index].Backend;
                 var peer = new UdpClient(AddressFamily.InterNetwork);
                 peer.Connect(IPAddress.Parse(selected.Host), selected.Port);
                 session = new UdpSession(peer, remote, now);
