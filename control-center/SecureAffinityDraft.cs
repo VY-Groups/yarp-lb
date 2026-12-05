@@ -5,6 +5,9 @@ using System.Text.Json.Nodes;
 public static class SecureAffinityDraft
 {
     public const string Marker = "ADC.Persistence.Profile";
+    public const string SharedRequired = "ADC.Persistence.SharedRequired";
+    public static bool ValidShared(string? value, string? mode, string? policy, bool enabled, string? failure) =>
+        value == "true" && mode == SourceIp && policy == KeyPolicy && enabled && failure == "Return503Error";
     public const string SecureCookie = "SecureCookie";
     public static string KeyName(string id) => "__Host-GatewayCore-" + id;
     public const string SecureHeader = "SecureHeader", SourceIp = "SourceIp", HeaderKey = "HeaderKey", QueryKey = "QueryKey";
@@ -48,6 +51,10 @@ public static class SecureAffinityDraft
             var mode=cluster["Metadata"]?[Marker]?.ToString();
             var selectedPolicy=affinity?["Policy"]?.ToString();
             var lifetime=cluster["Metadata"]?[LifetimeKey]?.ToString();
+            if(cluster["Metadata"] is JsonObject metadata && metadata.TryGetPropertyValue(SharedRequired,out var shared) &&
+                (shared is not JsonValue v || !v.TryGetValue<string>(out var rawShared) ||
+                 !ValidShared(rawShared,mode,selectedPolicy,enabled,affinity?["FailurePolicy"]?.ToString())))
+                return "Shared persistence requires the reviewed SourceIp profile and Return503Error.";
             if(Advanced(mode)||AdvancedPolicy(selectedPolicy)||ReservedHeader(key)||lifetime is not null)
             {
                 if(!ValidAdvanced(id,mode,selectedPolicy,enabled,key,affinity?["FailurePolicy"]?.ToString(),
