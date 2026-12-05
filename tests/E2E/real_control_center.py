@@ -125,6 +125,7 @@ class Origin(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             if self.path.startswith(("/affinity-test/","/advanced-affinity-test/")):
                 self.send_header("X-Affinity-Fixture-Origin",str(self.server.server_address[1]))
+                self.send_header("X-Affinity-Fixture-Route-Key","yes" if self.headers.get("X-GatewayCore-Route-Key") else "no")
                 if self.path.startswith("/advanced-affinity-test/advanced-header"):
                     self.send_header("X-Affinity-Fixture-Leaked","yes" if self.headers.get("X-GatewayCore-Affinity-advanced-header") else "no")
                     self.send_header("X-GatewayCore-Affinity-advanced-header","untrusted-origin-token")
@@ -883,8 +884,9 @@ def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin
                 selected=response.headers.get("X-Affinity-Fixture-Origin")
                 for _ in range(12):
                     response=client.get(https_base+"/advanced-affinity-test/"+name+query,headers=headers)
-                    check(response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin")==selected,
-                          name+" stable real origin selection")
+                    check(response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin")==selected
+                          and (name!="advanced-key" or response.headers.get("X-Affinity-Fixture-Route-Key")=="no"),
+                          name+" stable real origin selection; routing control header is consumed")
             check(client.get(https_base+"/advanced-affinity-test/advanced-key",headers={"X-GatewayCore-Route-Key":"bad key"}).status_code==503,
                   "malformed header route key refused")
             check(client.get(https_base+"/advanced-affinity-test/advanced-query?gc_route_key=a&gc_route_key=b").status_code==503,
