@@ -22,18 +22,33 @@ ZONE = "wire.integration.test"
 
 
 def reserve_dual_transport_port():
-    """Choose a local port available for both UDP and TCP."""
-    for _ in range(32):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
-            tcp.bind(("127.0.0.1", 0))
-            port = tcp.getsockname()[1]
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+    """Choose a local port available for both UDP and TCP.
+
+    Windows can maintain different excluded/dynamic port ranges for the two
+    transports. Alternate which transport asks the OS for an ephemeral port,
+    then bind the other transport to it. A few retries also tolerate short
+    periods of runner socket pressure without turning a resource collision
+    into a DNS acceptance failure.
+    """
+    last_error = None
+    for attempt in range(256):
+        first_type, second_type = (
+            (socket.SOCK_STREAM, socket.SOCK_DGRAM)
+            if attempt % 2 == 0
+            else (socket.SOCK_DGRAM, socket.SOCK_STREAM)
+        )
+        with socket.socket(socket.AF_INET, first_type) as first:
+            first.bind(("127.0.0.1", 0))
+            port = first.getsockname()[1]
+            with socket.socket(socket.AF_INET, second_type) as second:
                 try:
-                    udp.bind(("127.0.0.1", port))
+                    second.bind(("127.0.0.1", port))
                     return port
-                except OSError:
-                    continue
-    raise RuntimeError("No disposable UDP/TCP loopback port available")
+                except OSError as error:
+                    last_error = error
+    raise RuntimeError(
+        "No disposable UDP/TCP loopback port available after 256 attempts"
+    ) from last_error
 
 
 def run():
