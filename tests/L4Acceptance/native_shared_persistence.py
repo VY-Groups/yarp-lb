@@ -82,7 +82,13 @@ def tcp_connection(peer, p):
 
 def tcp_exchange(sock, marker):
     sock.sendall(b"x")
-    return sock.recv(2) == marker + b"x"
+    received = bytearray()
+    while len(received) < 2:
+        part = sock.recv(2-len(received))
+        if not part:
+            break
+        received.extend(part)
+    return bytes(received) == marker + b"x"
 
 def tcp_once(peer, p, marker):
     with tcp_connection(peer, p) as sock:
@@ -239,7 +245,7 @@ def main():
             check(tcp_exchange(existing_tcp,b"A"), "Existing TCP interrupted by Redis partition")
             check(udp_exchange(existing_udp,b"A"), "Existing UDP relay interrupted by Redis partition")
             eventually(lambda: tcp_refused(tcp_peer,b_tcp))
-            check(udp_refused(udp_peer,b_udp), "New UDP session bypassed unavailable authority")
+            check(udp_refused("127.0.0.250",b_udp), "New UDP session bypassed unavailable authority")
             redis = redis_start()
             eventually(lambda: tcp_once(tcp_peer,b_tcp,b"A"), 20)
             eventually(lambda: udp_once(udp_peer,b_udp,b"A"), 20)
