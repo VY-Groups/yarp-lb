@@ -233,6 +233,11 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
         Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "invalid signed L4 weight rejected");
     }
     weightedListener["Backends"]![0]!["Weight"] = 1;
+    weightedListener["BalancingPolicy"] = "WeightedRandom";
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed TCP weighted random schema accepted");
+    weightedListener["Backends"]![0]!["Weight"] = 101;
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "invalid signed weighted random weight rejected");
+    weightedListener["Backends"]![0]!["Weight"] = 1;
     weightedListener["BalancingPolicy"] = "UnknownPolicy";
     Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "unknown L4 policy rejected");
     weightedListener["BalancingPolicy"] = "WeightedLeastConnections";
@@ -241,6 +246,10 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "TCP least connections cannot be applied to UDP");
     weightedConfig["Udp"]![0]!["BalancingPolicy"] = "WeightedRoundRobin";
     Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP weighted rotation accepted");
+    weightedConfig["Udp"]![0]!["BalancingPolicy"] = "WeightedRandom";
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP weighted random accepted");
+    weightedConfig["Udp"]![0]!["Backends"]![0]!["Weight"] = 0;
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP weighted random rejects zero weight");
 }
 
 Must(EngineConfigContract.Validate("gslb",dns,false), "loopback GSLB candidate is valid");

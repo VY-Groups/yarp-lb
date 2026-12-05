@@ -66,7 +66,7 @@ Windows acceptance now starts a shipping L4 process in its own console process g
 
 ## Capacity-aware L4 selection
 
-Listener `BalancingPolicy` defaults to `RoundRobin`. `WeightedRoundRobin` is supported for new TCP connections and UDP sessions; backend `Weight` defaults to 1, allowed 1–100. `WeightedLeastConnections` is TCP-only and selects the lowest projected (connecting + established + 1)/weight, with local per-listener counters. Established streams and UDP sessions never migrate. Existing connect-only fallback and health behavior are preserved; no application-byte replay. Signed staging validates the same policy and weight bounds. This change requires fresh real-socket CI and does not implement dynamic listener reconfiguration or fleet-wide counts.
+Listener `BalancingPolicy` defaults to `RoundRobin`. `WeightedRoundRobin` and opt-in `WeightedRandom` are supported for new TCP connections and UDP sessions; backend `Weight` defaults to 1, allowed 1–100. Weighted random draws an unbiased integer ticket over the eligible weight sum; it does not change existing connection/session identity or the connect-only fallback contract. Fresh Windows/Linux real-socket distribution, sticky UDP and drain tests are required. `WeightedLeastConnections` is TCP-only and selects the lowest projected (connecting + established + 1)/weight, with local per-listener counters. Established streams and UDP sessions never migrate. Existing connect-only fallback and health behavior are preserved; no application-byte replay. Signed staging validates the same policy and weight bounds. This change requires fresh real-socket CI and does not implement dynamic listener reconfiguration or fleet-wide counts.
 
 ## Shutdown admission probe race
 
