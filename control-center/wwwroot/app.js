@@ -230,7 +230,7 @@ function adcServiceMap() {
         const group = Object.prototype.hasOwnProperty.call(data.clusters, groupId) ? data.clusters[groupId] : null;
         const groupMembers = members.filter(d => d.cid === groupId);
         const servers = groupMembers.map(d => `<li><strong>${esc(d.did)}</strong><span class="mono">${esc(d.address)}</span><span class="chip">${d.enabled ? esc(d.trafficState) : 'Disabled'} · weight ${esc(d.weight)} · ${esc(d.trafficRole)}</span>${canEdit ? `<div class="adc-map-actions">${actionBtn('Edit member', 'dest-edit', d.cid + '::' + d.did)} ${d.enabled ? actionBtn(d.trafficState === 'draining' ? 'Resume member (draft)' : 'Drain member (draft)', 'dest-drain', d.cid + '::' + d.did) : ''} ${actionBtn(d.enabled ? 'Disable member (draft)' : 'Enable member (draft)', 'dest-toggle', d.cid + '::' + d.did)}</div>` : ''}</li>`).join('');
-        services.push(`<article class="adc-service" data-adc-row><div><strong>${esc(id)}</strong><div class="subtle">${esc((route.Match?.Hosts || []).join(', ') || 'Any host')}</div><div class="mono">${esc(route.Match?.Path || 'Any path')}</div><div class="subtle">Listener reference: ${esc(route.Metadata?.['ADC.VirtualServer.Id'] || 'Default listener')}</div>${canEdit ? `<div class="adc-map-actions">${actionBtn('Edit route', 'route-edit', id)} ${actionBtn('Bind listener', 'route-bind-socket', id)} ${actionBtn('Route policy', 'route-access', id)}</div>` : ''}</div><div><strong>${esc(groupId || 'Missing group')}</strong><div class="subtle">${group ? esc(group.LoadBalancingPolicy || 'Default') : 'Unresolved group reference'}</div><div class="subtle">${group ? groupMembers.length + ' configured members' : 'Resolve before approval'}</div>${group && canEdit ? `<div class="adc-map-actions">${actionBtn('Edit group', 'cluster-edit', groupId)} ${actionBtn('Health monitor', 'monitor-edit', groupId)} ${actionBtn('Persistence', 'persistence-edit', groupId)}</div>` : ''}</div><div><ul class="adc-members">${servers || '<li>No configured destinations</li>'}</ul></div></article>`);
+        services.push(`<article class="adc-service" data-adc-row><div><strong>${esc(id)}</strong><div class="subtle">${esc((route.Match?.Hosts || []).join(', ') || 'Any host')}</div><div class="mono">${esc(route.Match?.Path || 'Any path')}</div><div class="subtle">Listener reference: ${esc(route.Metadata?.['ADC.VirtualServer.Id'] || 'Default listener')}</div>${canEdit ? `<div class="adc-map-actions">${actionBtn('Edit route', 'route-edit', id)} ${actionBtn('Bind listener', 'route-bind-socket', id)} ${actionBtn('Route policy', 'route-access', id)}</div>` : ''}</div><div><strong>${esc(groupId || 'Missing group')}</strong><div class="subtle">${group ? esc(group.LoadBalancingPolicy || 'Default') : 'Unresolved group reference'}</div><div class="subtle">${group ? groupMembers.length + ' configured members' : 'Resolve before approval'}</div>${group?.Metadata?.['ADC.Persistence.Profile'] ? `<div class="subtle">Persistence: ${esc(group.Metadata['ADC.Persistence.Profile'])}</div>` : ''}${group && canEdit ? `<div class="adc-map-actions">${actionBtn('Edit group', 'cluster-edit', groupId)} ${actionBtn('Health monitor', 'monitor-edit', groupId)} ${actionBtn('Persistence', 'persistence-edit', groupId)}</div>` : ''}</div><div><ul class="adc-members">${servers || '<li>No configured destinations</li>'}</ul></div></article>`);
     }
     const unused = keys(data.clusters).filter(id => !referenced.has(id));
     const unusedRows = unused.map(id => `<li data-adc-row><strong>${esc(id)}</strong> · ${esc(data.clusters[id].LoadBalancingPolicy || 'Default')} · ${members.filter(d => d.cid === id).length} configured members${canEdit ? actionBtn('Edit unreferenced group', 'cluster-edit', id) : ''}</li>`).join('');
@@ -763,29 +763,47 @@ function editSecurePersistence(id) {
         return;
     const cluster = data.clusters[id];
     const affinity = cluster.SessionAffinity || {};
-    const enabled = cluster.Metadata?.['ADC.Persistence.Profile'] === 'SecureCookie';
+    const modes = ['off', 'SecureCookie', 'SecureHeader', 'SourceIp', 'HeaderKey', 'QueryKey'];
+    const current = cluster.Metadata?.['ADC.Persistence.Profile'];
     const parseMinutes = (value) => {
         const m = /^(?:(\d+)\.)?(\d{2}):(\d{2}):00$/.exec(value);
         return m ? String(Number(m[1] || 0) * 1440 + Number(m[2]) * 60 + Number(m[3])) : '30';
     };
-    modal('HTTPS session persistence', 'Native encrypted affinity cookie. Requires HTTPS; not authentication. Expiry is enforced by the gateway and browser. Select explicit failover behavior. This replaces the existing affinity configuration when applied.', [
-        { name: 'mode', label: 'Persistence mode', value: enabled ? 'SecureCookie' : 'off', options: ['off', 'SecureCookie'] },
-        { name: 'failure', label: 'When selected destination is unavailable', value: affinity.FailurePolicy === 'Return503Error' ? 'Return503Error' : 'Redistribute', options: ['Redistribute', 'Return503Error'] },
-        { name: 'minutes', label: 'Cookie lifetime (1–1440 minutes)', value: parseMinutes(String(affinity.Cookie?.MaxAge || '00:30:00')) },
-        { name: 'sameSite', label: 'SameSite policy', value: affinity.Cookie?.SameSite === 'Strict' ? 'Strict' : 'Lax', options: ['Lax', 'Strict'] }
+    const minutes = current === 'SecureHeader' ? String(cluster.Metadata?.['ADC.Persistence.LifetimeMinutes'] || '30') : parseMinutes(String(affinity.Cookie?.MaxAge || '00:30:00'));
+    modal('HTTPS session persistence', 'Choose secure cookie or protected response header for expiring affinity. Source IP, header key and URL parameter use stateless weighted hashing without expiration. Never place passwords, authentication tokens or personal identifiers in routing keys. Header key: X-GatewayCore-Route-Key; URL parameter: gc_route_key. HTTPS is required. Changes replace existing affinity only in the draft and require independent approval. Shared key-ring deployment is a separate prerequisite for cross-node credential recovery.', [
+        { name: 'mode', label: 'Persistence mode', value: modes.includes(current) ? current : 'off', options: modes },
+        { name: 'failure', label: 'When selected destination is unavailable or key is invalid', value: affinity.FailurePolicy === 'Return503Error' ? 'Return503Error' : 'Redistribute', options: ['Redistribute', 'Return503Error'] },
+        { name: 'minutes', label: 'Credential lifetime (1–1440 minutes; cookie or protected header only)', value: minutes },
+        { name: 'sameSite', label: 'SameSite policy (cookie only)', value: affinity.Cookie?.SameSite === 'Strict' ? 'Strict' : 'Lax', options: ['Lax', 'Strict'] }
     ], v => {
-        if (!['off', 'SecureCookie'].includes(v.mode) || !['Redistribute', 'Return503Error'].includes(v.failure) || !['Lax', 'Strict'].includes(v.sameSite) || !/^\d{1,4}$/.test(v.minutes) || Number(v.minutes) < 1 || Number(v.minutes) > 1440)
-            throw Error('Invalid persistence policy or cookie lifetime.');
+        if (!modes.includes(v.mode) || !['Redistribute', 'Return503Error'].includes(v.failure))
+            throw Error('Invalid persistence mode or failure policy.');
+        const expiring = v.mode === 'SecureCookie' || v.mode === 'SecureHeader';
+        if (expiring && (!/^\d{1,4}$/.test(v.minutes) || Number(v.minutes) < 1 || Number(v.minutes) > 1440))
+            throw Error('Credential lifetime must be 1–1440 minutes.');
+        if (v.mode === 'SecureCookie' && !['Lax', 'Strict'].includes(v.sameSite))
+            throw Error('Invalid SameSite policy.');
         const metadata = { ...(cluster.Metadata || {}) };
+        delete metadata['ADC.Persistence.Profile'];
+        delete metadata['ADC.Persistence.LifetimeMinutes'];
         if (v.mode === 'off') {
-            delete metadata['ADC.Persistence.Profile'];
             cluster.SessionAffinity = { Enabled: false };
         }
         else {
-            const total = Number(v.minutes);
-            const age = (total === 1440 ? '1.' : '') + String(Math.floor(total % 1440 / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0') + ':00';
-            metadata['ADC.Persistence.Profile'] = 'SecureCookie';
-            cluster.SessionAffinity = { Enabled: true, Policy: 'GatewayCoreExpiringCookie', FailurePolicy: v.failure, AffinityKeyName: '__Host-GatewayCore-' + id, Cookie: { Path: '/', HttpOnly: true, SecurePolicy: 'Always', SameSite: v.sameSite, MaxAge: age } };
+            metadata['ADC.Persistence.Profile'] = v.mode;
+            if (v.mode === 'SecureCookie') {
+                const total = Number(v.minutes);
+                const age = (total === 1440 ? '1.' : '') + String(Math.floor(total % 1440 / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0') + ':00';
+                cluster.SessionAffinity = { Enabled: true, Policy: 'GatewayCoreExpiringCookie', FailurePolicy: v.failure, AffinityKeyName: '__Host-GatewayCore-' + id, Cookie: { Path: '/', HttpOnly: true, SecurePolicy: 'Always', SameSite: v.sameSite, MaxAge: age } };
+            }
+            else if (v.mode === 'SecureHeader') {
+                metadata['ADC.Persistence.LifetimeMinutes'] = String(Number(v.minutes));
+                cluster.SessionAffinity = { Enabled: true, Policy: 'GatewayCoreExpiringHeader', FailurePolicy: v.failure, AffinityKeyName: 'X-GatewayCore-Affinity-' + id };
+            }
+            else {
+                const routingKeys = { SourceIp: 'GatewayCorePeerIp', HeaderKey: 'X-GatewayCore-Route-Key', QueryKey: 'gc_route_key' };
+                cluster.SessionAffinity = { Enabled: true, Policy: 'GatewayCoreKeyHash', FailurePolicy: v.failure, AffinityKeyName: routingKeys[v.mode] };
+            }
         }
         cluster.Metadata = metadata;
         edit();
