@@ -226,13 +226,18 @@ public static class EngineConfigContract
                 return false;
             var hashEndpoints = new HashSet<IPEndPoint>();
             Str(listener["BalancingPolicy"], out var selectedPolicy);
+            var sharedRequired = false;
+            if (listener.TryGetPropertyValue("RequireSharedPersistence",out var sharedValue) &&
+                (sharedValue is not JsonValue sharedFlag || !sharedFlag.TryGetValue<bool>(out sharedRequired)))
+                return false;
+            if (sharedRequired && selectedPolicy != "SourceIpHash") return false;
             var primaryBackup = selectedPolicy == "PrimaryBackup";
             var latencyPolicy = selectedPolicy is "FastestResponse" or "Adaptive";
             var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup" or "FastestResponse" or "Adaptive" ||
                 backends.Any(b=>b is JsonObject backendRow && Num(backendRow["MaxActiveFlows"],1,4096));
             if (listener.TryGetPropertyValue("SlowStartSeconds", out var slowStart) &&
                 !Num(slowStart,0,latencyPolicy ? 600 : 0)) return false;
-            if ((primaryBackup || latencyPolicy) && ReferenceEquals(section, udp) &&
+            if ((primaryBackup || latencyPolicy || sharedRequired) && ReferenceEquals(section, udp) &&
                 (!Str(listener["UdpProbePayload"], out var request) ||
                  !Str(listener["UdpProbeExpectedResponse"], out var response) ||
                  System.Text.Encoding.UTF8.GetByteCount(request) > 512 ||
