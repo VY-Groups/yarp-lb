@@ -2812,6 +2812,22 @@ app.MapPost("/admin/api/virtual-servers/native-preflight", (JsonObject? request)
             ?? throw new InvalidDataException("Missing candidate manifest."));
         if (!EngineConfigContract.Validate("l4", configuration, true))
             return Results.BadRequest(new { error = "Native configuration violates the signed L4 schema." });
+        // The agent validator enforces required probes for latency/priority
+        // policies; validate optional UDP probes for the other modes as well.
+        foreach (var item in configuration["Udp"]!.AsArray())
+        {
+            var listener = item!.AsObject();
+            var hasRequest = listener.TryGetPropertyValue("UdpProbePayload", out var payload);
+            var hasResponse = listener.TryGetPropertyValue("UdpProbeExpectedResponse", out var expected);
+            if (hasRequest != hasResponse ||
+                (hasRequest && (payload is not JsonValue p || !p.TryGetValue<string>(out var requestText) ||
+                    string.IsNullOrEmpty(requestText) || Encoding.UTF8.GetByteCount(requestText) > 512 ||
+                    expected is not JsonValue e || !e.TryGetValue<string>(out var responseText) ||
+                    string.IsNullOrEmpty(responseText) || Encoding.UTF8.GetByteCount(responseText) > 512)) ||
+                (listener.TryGetPropertyValue("UdpProbeIntervalSeconds", out var interval) &&
+                    (!hasRequest || interval is not JsonValue v || !v.TryGetValue<int>(out var seconds) || seconds is < 1 or > 60)))
+                return Results.BadRequest(new { error = "Invalid UDP application probe pair or interval." });
+        }
         plan.RequireL4(configuration);
         var snapshot = File.ReadAllBytes(configPath);
         var proxy = ParseConfigSnapshot(snapshot)["ReverseProxy"] as JsonObject;
