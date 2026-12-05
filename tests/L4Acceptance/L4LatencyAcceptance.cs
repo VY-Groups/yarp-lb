@@ -302,18 +302,21 @@ internal static class L4LatencyAcceptance
         finally
         {
             lifetime.Cancel();
-            foreach(var client in clients)client.Dispose();
-            if(child is not null)
+            try { await Task.WhenAll(udpTasks.OfType<Task>()); }
+            finally
             {
-                if(!child.HasExited)child.Kill(entireProcessTree:true);
-                await child.WaitForExitAsync();
-                if(output is not null)Console.WriteLine("Latency L4 stdout: "+await output);
-                if(errors is not null)Console.WriteLine("Latency L4 stderr: "+await errors);
-                child.Dispose();
+                foreach(var client in clients)client.Dispose();
+                if(child is not null)
+                {
+                    if(!child.HasExited)child.Kill(entireProcessTree:true);
+                    await child.WaitForExitAsync();
+                    if(output is not null)Console.WriteLine("Latency L4 stdout: "+await output);
+                    if(errors is not null)Console.WriteLine("Latency L4 stderr: "+await errors);
+                    child.Dispose();
+                }
+                for(var i=0;i<2;i++)await StopTcp(i);
+                foreach(var backend in udpBackends)backend?.Dispose();
             }
-            for(var i=0;i<2;i++)await StopTcp(i);
-            foreach(var backend in udpBackends)backend?.Dispose();
-            await Task.WhenAll(udpTasks.OfType<Task>());
         }
     }
 }
