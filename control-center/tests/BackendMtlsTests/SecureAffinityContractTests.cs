@@ -48,6 +48,20 @@ internal static class SecureAffinityContractTests
             advanced["Metadata"]![SecureAffinityDraft.LifetimeKey]="1441";
             Check(SecureAffinityContract.Validate(profile) is not null,"invalid or inapplicable lifetime refused");
         }
+        var required=JsonNode.Parse("""
+        {"app":{"Metadata":{"ADC.Persistence.Profile":"SourceIp","ADC.Persistence.SharedRequired":"true"},
+        "SessionAffinity":{"Enabled":true,"Policy":"GatewayCoreKeyHash","FailurePolicy":"Return503Error","AffinityKeyName":"GatewayCorePeerIp"}}}
+        """)!.AsObject();
+        Check(SecureAffinityContract.Validate(required) is null,"required shared source-IP profile accepted");
+        required["app"]!["SessionAffinity"]!["FailurePolicy"]="Redistribute";
+        Check(SecureAffinityContract.Validate(required) is not null,"required shared profile cannot redistribute");
+        required["app"]!["SessionAffinity"]!["FailurePolicy"]="Return503Error";
+        required["app"]!["Metadata"]![SecureAffinityDraft.SharedRequired]=true;
+        Check(SecureAffinityContract.Validate(required) is not null,"required marker must be exact string true");
+        required["app"]!["Metadata"]![SecureAffinityDraft.SharedRequired]="true";
+        required["app"]!["Metadata"]![SecureAffinityDraft.Marker]=SecureAffinityDraft.HeaderKey;
+        required["app"]!["SessionAffinity"]!["AffinityKeyName"]=SecureAffinityDraft.RoutingHeader;
+        Check(SecureAffinityContract.Validate(required) is not null,"required shared non-source profile refused");
         var context=new Microsoft.AspNetCore.Http.DefaultHttpContext();
         context.Request.Scheme="https";
         context.Connection.RemoteIpAddress=System.Net.IPAddress.Loopback;

@@ -76,7 +76,9 @@ internal sealed class L4SharedPersistence : IDisposable
 
     internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config)
     {
-        if (path is null && pin is null) return null;
+        var required = config.Tcp.Concat(config.Udp).Where(l => l.RequireSharedPersistence)
+            .Select(l => l.Name).ToHashSet(StringComparer.Ordinal);
+        if (path is null && pin is null && required.Count == 0) return null;
         if (path is null || !Digest(pin)) throw new InvalidDataException("Native shared persistence requires independent settings pin.");
         byte[]? bytes = null, key = null;
         ConnectionMultiplexer? redis = null;
@@ -92,6 +94,7 @@ internal sealed class L4SharedPersistence : IDisposable
             if (!Id(options.FleetScope) || options.ConfigurationSha256 != Convert.ToHexString(SHA256.HashData(configurationBytes)) ||
                 options.ListenerNames is not { Length: >= 1 and <= 20 } || options.ListenerNames.Any(n => !Id(n)) ||
                 options.ListenerNames.Distinct(StringComparer.Ordinal).Count() != options.ListenerNames.Length ||
+                !required.SetEquals(options.ListenerNames) ||
                 options.Capacity is < 1 or > 4096 || options.LifetimeSeconds is < 1 or > 86400 ||
                 string.IsNullOrEmpty(options.Redis) || string.IsNullOrEmpty(options.HmacKeyBase64)) throw new InvalidDataException();
             key = Convert.FromBase64String(options.HmacKeyBase64);

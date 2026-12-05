@@ -75,7 +75,9 @@ foreach (var listener in listeners)
     if (listener.SlowStartSeconds is < 0 or > 600 ||
         (listener.SlowStartSeconds != 0 && !L4LatencySample.Uses(listener.BalancingPolicy)))
         throw new InvalidDataException("SlowStartSeconds must be 0..600 and requires a latency policy.");
-    if ((listener.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(listener.BalancingPolicy)) &&
+    if (listener.RequireSharedPersistence && listener.BalancingPolicy != "SourceIpHash")
+        throw new InvalidDataException("Required shared persistence requires SourceIpHash.");
+    if ((listener.RequireSharedPersistence || listener.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(listener.BalancingPolicy)) &&
         config.Udp.Contains(listener) &&
         (string.IsNullOrWhiteSpace(listener.UdpProbePayload) || string.IsNullOrWhiteSpace(listener.UdpProbeExpectedResponse)))
         throw new InvalidDataException("UDP priority and latency policies require application probes.");
@@ -633,6 +635,7 @@ sealed record L4Config(bool AllowNonLoopbackListeners, L4Listener[] Tcp, L4Liste
 sealed record L4Listener(string Name, string ListenHost, int ListenPort, L4Backend[] Backends)
 {
     public string BalancingPolicy { get; init; } = "RoundRobin";
+    public bool RequireSharedPersistence { get; init; }
     public int SlowStartSeconds { get; init; }
     public int TcpMaxConnections { get; init; } = 1024;
     public int UdpMaxSessions { get; init; } = 1024;
