@@ -32,7 +32,9 @@ if (args.Length != 1 || !File.Exists(args[0]))
 }
 using var stop = new CancellationTokenSource();
 await using var windowsService = await WindowsL4ServiceHost.StartIfServiceAsync(stop);
-var config = JsonSerializer.Deserialize<L4Config>(File.ReadAllText(args[0]), new JsonSerializerOptions
+var configurationBytes = File.ReadAllBytes(args[0]);
+using var configurationReader = new StreamReader(new MemoryStream(configurationBytes));
+var config = JsonSerializer.Deserialize<L4Config>(configurationReader.ReadToEnd(), new JsonSerializerOptions
 {
     PropertyNameCaseInsensitive = true
 }) ?? throw new InvalidDataException("Missing L4 config");
@@ -82,6 +84,9 @@ var plan = AdcListenerPlan.ReadFromEnvironment();
 if (plan is not null)
     plan.RequireExact(config.Tcp.Select(x => new AdcListenerPlan.Entry(x.Name,x.ListenHost,x.ListenPort,"TCP"))
         .Concat(config.Udp.Select(x => new AdcListenerPlan.Entry(x.Name,x.ListenHost,x.ListenPort,"UDP"))), true);
+using var sharedPersistence = L4SharedPersistence.FromFile(
+    Environment.GetEnvironmentVariable("GATEWAY_L4_PERSISTENCE_FILE"),
+    Environment.GetEnvironmentVariable("GATEWAY_L4_PERSISTENCE_SHA256"), configurationBytes, config);
 // Bind every socket before starting any forwarding loop. A failed bind disposes
 // all earlier reservations and never publishes partial engine readiness.
 using var reserved = new L4SocketReservations();
@@ -166,7 +171,7 @@ async Task RunTcp(L4Listener cfg, TcpListener listener, CancellationToken token)
     int admitted = 0;
     long rejected = 0;
     var targets = cfg.Backends.Select(b => new TcpTarget(b)
-        { Healthy = cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
+        { Healthy = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
     async Task ForwardAdmitted(TcpClient client, long chosen)
     {
         try { await ProxyTcp(client, cfg, targets, chosen, token, forceTcpStop.Token); }
@@ -265,7 +270,7 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
         // PrimaryBackup is deliberately strict: an unverified or all-down
         // priority pool cannot bypass health admission. Other policies retain
         // their existing availability-first fallback.
-        var candidates = cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? healthy :
+        var candidates = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? healthy :
             healthy.Length > 0 ? healthy : available;
         candidates=candidates.Where(t=>L4FlowCapacity.HasCapacity(ref t.ActiveConnections,t.Backend.MaxActiveFlows)).ToArray();
         if (candidates.Length == 0) return;
@@ -281,6 +286,13 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
             ? L4SourceHash.Rank(((IPEndPoint)downstream.Client.RemoteEndPoint!).Address, candidates,
                 t => new IPEndPoint(IPAddress.Parse(t.Backend.Host), t.Backend.Port), t => t.Backend.Weight)
             : OrderTcpCandidates(candidates, cfg.BalancingPolicy, chosen);
+        if (sharedPersistence?.Applies(cfg) == true)
+        {
+            var binding = await sharedPersistence.SelectAsync(cfg, ((IPEndPoint)downstream.Client.RemoteEndPoint!).Address,
+                ordered, t => t.Backend, stopToken);
+            if (binding is null) return;
+            ordered = new[] { binding }; // No alternate connect for a live shared binding.
+        }
         for (var i = 0; i < ordered.Length; i++)
         {
             if (stopToken.IsCancellationRequested) return;
@@ -288,6 +300,7 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
             if(!engineLicense.Allows("l4"))return;
 #endif
             var selected = ordered[i];
+            if (sharedPersistence?.Applies(cfg) == true && Volatile.Read(ref selected.Healthy) != 1) return;
             if (L4LatencySample.Uses(cfg.BalancingPolicy) &&
                 !selected.Latency.TryScore(Environment.TickCount64, cfg.ProbeIntervalSeconds, cfg.SlowStartSeconds,
                     selected.Backend.Weight, Volatile.Read(ref selected.ActiveConnections),
@@ -407,7 +420,7 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
     Console.WriteLine($"L4_UDP_READY {cfg.Name} {cfg.ListenHost}:{cfg.ListenPort}");
     var sessions = new Dictionary<string, UdpSession>();
     var targets = cfg.Backends.Select(b => new UdpTarget(b)
-        { Healthy = cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
+        { Healthy = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
     long cursor = -1;
     var buffer = new byte[65_535];
     var idleMs = cfg.UdpIdleTimeoutSeconds * 1000L;
@@ -463,7 +476,7 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
             var healthyBackends = eligibleBackends.Where(t => Volatile.Read(ref t.Healthy) == 1).ToArray();
             // Keep the same availability-first contract as TCP: if every probe fails,
             // try configured non-draining targets rather than creating a probe-only outage.
-            var candidates = (cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy)
+            var candidates = (sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy)
                 ? healthyBackends : healthyBackends.Length > 0 ? healthyBackends : eligibleBackends)
                 .Where(t=>L4FlowCapacity.HasCapacity(ref t.ActiveSessions,t.Backend.MaxActiveFlows)).ToArray();
             if(cfg.BalancingPolicy=="PrimaryBackup")
@@ -487,6 +500,16 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
                     ? L4SourceHash.Rank(remote.Address, candidates,
                         t => new IPEndPoint(IPAddress.Parse(t.Backend.Host), t.Backend.Port), t => t.Backend.Weight)[0]
                     : candidates[index];
+                if (sharedPersistence?.Applies(cfg) == true)
+                {
+                    var binding = await sharedPersistence.SelectAsync(cfg, remote.Address, new[] { selected }.Concat(candidates.Where(t => !ReferenceEquals(t, selected))).ToArray(), t => t.Backend, ct);
+                    if (binding is null || Volatile.Read(ref binding.Healthy) != 1) { receive = Receive(); continue; }
+#if GATEWAYCORE_COMMERCIAL
+                    if (!engineLicense.Allows("l4")) { receive = Receive(); continue; }
+#endif
+                    selected = binding;
+                    now = Environment.TickCount64;
+                }
                 if (L4LatencySample.Uses(cfg.BalancingPolicy) &&
                     !selected.Latency.TryScore(Environment.TickCount64, cfg.UdpProbeIntervalSeconds,
                         cfg.SlowStartSeconds, selected.Backend.Weight, Volatile.Read(ref selected.ActiveSessions),
