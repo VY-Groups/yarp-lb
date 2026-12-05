@@ -92,7 +92,7 @@ class Node:
                                     for name,p in affinity_destinations.items()}}
                 proxy["Routes"][cluster]={"ClusterId":cluster,"Match":{"Path":"/"+cluster}}
         private_write(self.root/"config"/"appsettings.json",json.dumps(config).encode())
-    def start(self):
+    def start(self,extra_env=None):
         env={k:v for k,v in os.environ.items() if not k.startswith(("YARP_","GATEWAY_","ASPNETCORE_"))}
         env.update(ASPNETCORE_ENVIRONMENT="Production",ASPNETCORE_URLS="http://127.0.0.1:"+str(self.port),
             YARP_CONTROL_PLANE_DIR=str(self.root),
@@ -103,6 +103,7 @@ class Node:
             env["ASPNETCORE_URLS"]+=";https://127.0.0.1:"+str(self.tls_port)
             env["ASPNETCORE_Kestrel__Certificates__Default__Path"]=str(self.tls[0])
             env["ASPNETCORE_Kestrel__Certificates__Default__Password"]="disposable-cutover-tls-only"
+        if extra_env is not None: env.update(extra_env)
         self.process=subprocess.Popen(["dotnet",str(self.product)],cwd=self.product.parent,
             env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         deadline=time.monotonic()+30
