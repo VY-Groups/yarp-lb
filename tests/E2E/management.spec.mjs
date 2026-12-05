@@ -416,6 +416,27 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await expect(page.locator('#f-mode')).toHaveValue('SecureCookie');
     await expect(page.locator('#f-minutes')).toHaveValue('30');
     await expect(page.locator('#f-failure')).toHaveValue('Return503Error');
+    await page.locator('#f-mode').selectOption('SecureHeader');
+    await page.locator('#f-minutes').fill('0');
+    await page.locator('#confirm').click();
+    await expect(page.locator('#modal')).toBeVisible();
+    await page.locator('#f-minutes').fill('45');
+    await page.locator('#confirm').click();
+    await page.locator('[data-action="persistence-edit"][data-id="browser-template-pool"]').click();
+    await expect(page.locator('#f-mode')).toHaveValue('SecureHeader');
+    await expect(page.locator('#f-minutes')).toHaveValue('45');
+    for (const profile of ['SourceIp', 'HeaderKey', 'QueryKey']) {
+        await page.locator('#f-mode').selectOption(profile);
+        await page.locator('#f-minutes').fill('1441');
+        await page.locator('#confirm').click();
+        await page.locator('[data-action="persistence-edit"][data-id="browser-template-pool"]').click();
+        await expect(page.locator('#f-mode')).toHaveValue(profile);
+        await expect(page.locator('#f-failure')).toHaveValue('Return503Error');
+    }
+    await page.locator('#f-mode').selectOption('off');
+    await page.locator('#confirm').click();
+    await page.locator('[data-action="persistence-edit"][data-id="browser-template-pool"]').click();
+    await expect(page.locator('#f-mode')).toHaveValue('off');
     await page.locator('#editor button[value="cancel"]').click();
     await openNav('backends');
     await page.locator('[data-action="dest-edit"][data-id="browser-template-pool::browser-real-server"]').click();
