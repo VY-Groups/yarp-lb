@@ -2798,6 +2798,44 @@ app.MapPost("/admin/api/virtual-servers/preflight", (AdcListenerPlan.Document? c
 }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(65536))
     .RequireAuthorization(p => p.RequireRole("Administrator", "Operator"));
 
+// Native candidate only: no file writes, signature issuance, deployment or probes.
+app.MapPost("/admin/api/virtual-servers/native-preflight", (JsonObject? request) =>
+{
+    try
+    {
+        if (request is null || request.Count != 2 || request["plan"] is not JsonObject manifest ||
+            request["configuration"] is not JsonObject configuration)
+            return Results.BadRequest(new { error = "Candidate plan and native configuration required." });
+        var plan = AdcListenerPlan.Create(manifest.Deserialize<AdcListenerPlan.Document>(
+            new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
+            ?? throw new InvalidDataException("Missing candidate manifest."));
+        if (!EngineConfigContract.Validate("l4", configuration, true))
+            return Results.BadRequest(new { error = "Native configuration violates the signed L4 schema." });
+        plan.RequireL4(configuration);
+        var snapshot = File.ReadAllBytes(configPath);
+        var proxy = ParseConfigSnapshot(snapshot)["ReverseProxy"] as JsonObject;
+        var references = new List<string>();
+        if (proxy?["Routes"] is JsonObject routes)
+            foreach (var route in routes)
+                if (route.Value is JsonObject row && row["Metadata"] is JsonObject metadata &&
+                    metadata.ContainsKey(VirtualServiceBinding.Key))
+                {
+                    if (metadata[VirtualServiceBinding.Key] is not JsonValue value ||
+                        !value.TryGetValue<string>(out var id) || !VirtualServiceBinding.ValidId(id))
+                        return Results.Conflict(new { error = "Approved route has an invalid listener reference" });
+                    references.Add(id!);
+                }
+        var transition = plan.DescribeTransition(isolatedListeners?.UnifiedPlan, references);
+        return Results.Ok(new { valid = true, mode = "validation-only", runtimeBindingVerified = false,
+            requiresHostProvisioning = true, approvedRevision = Convert.ToHexString(SHA256.HashData(snapshot)),
+            transition, configurationSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(configuration.ToJsonString()))) });
+    }
+    catch (Exception ex) when (ex is InvalidDataException or JsonException or InvalidOperationException or ArgumentException)
+    { return Results.BadRequest(new { error = "Native candidate plan or configuration rejected." }); }
+}).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(589824))
+    .RequireAuthorization(p => p.RequireRole("Administrator", "Operator"));
+
 app.MapGet("/admin/api/audit", async () =>
     Results.Ok(await localAudit.ReadRecentAsync())).RequireAuthorization();
 
