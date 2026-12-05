@@ -132,7 +132,7 @@ def main():
                     "Destinations":{name:{"Address":"http://127.0.0.1:"+str(p)+"/"}
                         for name,(p,_) in destinations.items()}}
                 private_write(config_path,json.dumps(config).encode())
-                node.start()
+                node.start(diagnostic_log=work/(node.root.name+"-startup.log"))
                 traffic(node,expected=503)
                 body,_=request(node.port,"/work/ordinary")
                 check(body in (b"a",b"b"),"Unrelated cluster should remain available")
@@ -149,7 +149,7 @@ def main():
                 private_write(private,raw)
                 env={"GATEWAY_ADC_PERSISTENCE_FILE":str(private),"GATEWAY_ADC_PERSISTENCE_SHA256":sha(raw)}
                 envs.append(env)
-                node.start(env)
+                node.start(env,diagnostic_log=work/(node.root.name+"-startup.log"))
             selected=traffic(nodes[0])
             check(selected in (b"a",b"b") and traffic(nodes[1])==selected,"Shared HTTP origin not consistent")
             keys=cli("KEYS","gatewaycore:persistence:v1:*:expiry").splitlines()
@@ -157,7 +157,7 @@ def main():
             initial=int(cli("ZRANGE",keys[0],"0","0","WITHSCORES").splitlines()[1])
             traffic(nodes[1],"127.0.0.2",expected=503)
             nodes[1].stop()
-            nodes[1].start(envs[1])
+            nodes[1].start(envs[1],diagnostic_log=work/(nodes[1].root.name+"-startup.log"))
             check(traffic(nodes[1])==selected,"Shared binding lost after gateway restart")
             stop(redis)
             redis=None

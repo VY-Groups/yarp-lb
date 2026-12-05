@@ -92,7 +92,7 @@ class Node:
                                     for name,p in affinity_destinations.items()}}
                 proxy["Routes"][cluster]={"ClusterId":cluster,"Match":{"Path":"/"+cluster}}
         private_write(self.root/"config"/"appsettings.json",json.dumps(config).encode())
-    def start(self,extra_env=None):
+    def start(self,extra_env=None,diagnostic_log=None):
         env={k:v for k,v in os.environ.items() if not k.startswith(("YARP_","GATEWAY_","ASPNETCORE_"))}
         env.update(ASPNETCORE_ENVIRONMENT="Production",ASPNETCORE_URLS="http://127.0.0.1:"+str(self.port),
             YARP_CONTROL_PLANE_DIR=str(self.root),
@@ -104,17 +104,42 @@ class Node:
             env["ASPNETCORE_Kestrel__Certificates__Default__Path"]=str(self.tls[0])
             env["ASPNETCORE_Kestrel__Certificates__Default__Password"]="disposable-cutover-tls-only"
         if extra_env is not None: env.update(extra_env)
-        self.process=subprocess.Popen(["dotnet",str(self.product)],cwd=self.product.parent,
-            env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        command=["dotnet",str(self.product)]
+        if diagnostic_log is None:
+            self.process=subprocess.Popen(command,cwd=self.product.parent,env=env,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        else:
+            diagnostic_path=Path(diagnostic_log)
+            with diagnostic_path.open("ab") as output:
+                self.process=subprocess.Popen(command,cwd=self.product.parent,env=env,
+                    stdout=output,stderr=subprocess.STDOUT)
         deadline=time.monotonic()+30
         while time.monotonic()<deadline:
-            if self.process.poll() is not None: raise RuntimeError("shipping distributed gateway exited")
+            if self.process.poll() is not None:
+                detail=""
+                if diagnostic_log is not None:
+                    try:
+                        output=Path(diagnostic_log).read_text(errors="replace")
+                        for key,value in env.items():
+                            if value and any(marker in key.upper() for marker in
+                                    ("PASSWORD","SECRET","TOKEN","REDIS","HMAC","SHA","KEY","CREDENTIAL","PIN","CERT")):
+                                output=output.replace(str(value),"[REDACTED]")
+                        relevant=[line.strip() for line in output.splitlines()
+                                  if any(marker in line.lower() for marker in
+                                         ("exception","error","fatal","fail:","refused","invalidoperation"))]
+                        detail="; ".join(relevant[-6:])[-1600:]
+                    except (OSError,UnicodeError):
+                        pass
+                suffix=("; "+detail) if detail else ""
+                raise RuntimeError("shipping distributed gateway exited (code "+
+                                   str(self.process.returncode)+")"+suffix)
             try:
                 request(self.port,"/gateway/health")
                 return
             except (OSError,http.client.HTTPException,RuntimeError):
                 time.sleep(.1)
         raise RuntimeError("shipping distributed gateway failed readiness")
+
     def affinity_request(self,cluster,headers=None,expected=200):
         if self.tls is None:raise RuntimeError("trusted TLS fixture required")
         conn=http.client.HTTPSConnection("127.0.0.1",self.tls_port,timeout=8,
