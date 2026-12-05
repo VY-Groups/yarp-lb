@@ -230,7 +230,7 @@ async Task ProbeTcpTargets(L4Listener cfg, TcpTarget[] targets, CancellationToke
                 try
                 {
                     await client.ConnectAsync(IPAddress.Parse(target.Backend.Host), target.Backend.Port, timeout.Token);
-                    healthy = 1;
+                    healthy = timeout.IsCancellationRequested ? 0 : 1;
                 }
                 catch (Exception e) when (e is SocketException or OperationCanceledException) { }
                 if (L4LatencySample.Uses(cfg.BalancingPolicy))
@@ -537,9 +537,10 @@ static async Task ProbeUdpTargets(L4Listener cfg, UdpTarget[] targets, Cancellat
                     probe.Connect(IPAddress.Parse(target.Backend.Host), target.Backend.Port);
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
+                    probeStarted = Stopwatch.GetTimestamp();
                     await probe.SendAsync(payload, timeout.Token);
                     var response = await probe.ReceiveAsync(timeout.Token);
-                    healthy = response.Buffer.AsSpan().SequenceEqual(expected);
+                    healthy = !timeout.IsCancellationRequested && response.Buffer.AsSpan().SequenceEqual(expected);
                 }
                 catch (Exception ex) when (ex is SocketException or OperationCanceledException or ObjectDisposedException) { }
                 if (L4LatencySample.Uses(cfg.BalancingPolicy))
