@@ -20,6 +20,9 @@ public sealed class SecureAffinityContract : IProxyConfigFilter
         string? mode=null,lifetime=null;
         cluster.Metadata?.TryGetValue(Marker,out mode);
         cluster.Metadata?.TryGetValue(SecureAffinityDraft.LifetimeKey,out lifetime);
+        if(cluster.Metadata is { } metadata && metadata.TryGetValue(SecureAffinityDraft.SharedRequired,out var shared) &&
+            !SecureAffinityDraft.ValidShared(shared,mode,affinity?.Policy,affinity?.Enabled==true,affinity?.FailurePolicy))
+            throw new InvalidOperationException("Invalid required shared persistence profile.");
         if(SecureAffinityDraft.Advanced(mode)||SecureAffinityDraft.AdvancedPolicy(affinity?.Policy)||
             SecureAffinityDraft.ReservedHeader(key)||lifetime is not null)
         {
