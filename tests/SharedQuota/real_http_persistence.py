@@ -30,7 +30,7 @@ def pfx(root,name,traffic=False):
     extensions=["-addext","basicConstraints=critical,CA:FALSE",
         "-addext","keyUsage=critical,"+("digitalSignature,keyEncipherment" if traffic else "keyEncipherment")]
     if traffic: extensions+=["-addext","subjectAltName=IP:127.0.0.1"]
-    openssl("req","-x509","-newkey","rsa:3072","-nodes","-sha256"," -days","3",
+    openssl("req","-x509","-newkey","rsa:3072","-nodes","-sha256","-days","3",
         "-subj","/CN="+("127.0.0.1" if traffic else "Disposable HTTP persistence DP"),
         "-keyout",key,"-out",crt,*extensions)
     openssl("pkcs12","-export","-out",out,"-inkey",key,"-in",crt,"-passout","file:"+str(password))
