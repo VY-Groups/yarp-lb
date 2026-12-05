@@ -125,6 +125,9 @@ class Origin(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/plain")
             if self.path.startswith("/affinity-test/"):
                 self.send_header("X-Affinity-Fixture-Origin",str(self.server.server_address[1]))
+                if self.path.startswith("/affinity-test/advanced-header"):
+                    self.send_header("X-Affinity-Fixture-Leaked","yes" if self.headers.get("X-GatewayCore-Affinity-advanced-header") else "no")
+                    self.send_header("X-GatewayCore-Affinity-advanced-header","untrusted-origin-token")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             # Headers arrive immediately but the full response stream remains open.
@@ -807,6 +810,105 @@ def verify_secure_affinity(base, https_base, admin, operator, reviewer, origin_p
         p["clusters"].pop("affinity-pool")
         submit(p)
 
+def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin_port):
+    """Reviewed real HTTPS traffic: protected credentials and stateless key profiles."""
+    import httpx
+    def snapshot():
+        state=admin.request("GET","/admin/api/state")
+        return {key:state[key] for key in ("routes","clusters","disabled","revision")}
+    def submit(p):
+        pending=operator.request("POST","/admin/api/change-requests",
+            {"reason":"Advanced persistence acceptance","payload":p})
+        reviewer.request("POST",f"/admin/api/change-requests/{pending['id']}/decision",
+            {"decision":"approve","reason":"Independent persistence fixture review"})
+    modes=(
+        ("advanced-header","SecureHeader","GatewayCoreExpiringHeader","X-GatewayCore-Affinity-advanced-header"),
+        ("advanced-source","SourceIp","GatewayCoreKeyHash","GatewayCorePeerIp"),
+        ("advanced-key","HeaderKey","GatewayCoreKeyHash","X-GatewayCore-Route-Key"),
+        ("advanced-query","QueryKey","GatewayCoreKeyHash","gc_route_key"))
+    with backend() as second_port, httpx.Client(verify=False,timeout=8.0,trust_env=False) as client:
+        p=snapshot()
+        for name,mode,policy,key in modes:
+            metadata={"ADC.Persistence.Profile":mode}
+            if mode=="SecureHeader":metadata["ADC.Persistence.LifetimeMinutes"]="5"
+            p["clusters"][name]={"LoadBalancingPolicy":"RoundRobin",
+                "Destinations":{"first":{"Address":f"http://127.0.0.1:{origin_port}/"},
+                                "second":{"Address":f"http://127.0.0.1:{second_port}/"}},
+                "Metadata":metadata,
+                "SessionAffinity":{"Enabled":True,"Policy":policy,"AffinityKeyName":key,
+                                   "FailurePolicy":"Return503Error"}}
+            p["routes"][name]={"ClusterId":name,"Match":{"Path":"/affinity-test/"+name}}
+        submit(p)
+        try:
+            def ready(name,headers=None,query=""):
+                url=https_base+"/affinity-test/"+name+query
+                for _ in range(100):
+                    response=client.get(url,headers=headers)
+                    if response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin"):return response
+                    time.sleep(.2)
+                raise AssertionError("advanced profile did not become ready: "+name)
+            header_key=modes[0][3]
+            url=https_base+"/affinity-test/advanced-header"
+            first=ready("advanced-header")
+            credential=first.headers.get(header_key)
+            chosen=first.headers.get("X-Affinity-Fixture-Origin")
+            check(bool(credential) and credential!="untrusted-origin-token","gateway alone issues protected header")
+            check(first.headers.get("Cache-Control")=="no-store","header credential response is not cacheable")
+            repeated=client.get(url,headers={header_key:credential})
+            check(repeated.status_code==200 and repeated.headers.get("X-Affinity-Fixture-Origin")==chosen
+                  and repeated.headers.get("X-Affinity-Fixture-Leaked")=="no"
+                  and header_key not in repeated.headers,
+                  "valid credential is pinned, stripped upstream, and not renewed or forged")
+            check(client.get(url,headers={header_key:"tampered"}).status_code==503,"tampered protected header refused")
+            check(client.get(base+"/affinity-test/advanced-header",headers={header_key:credential}).status_code==403,
+                  "advanced header policy refuses plaintext")
+            for name,headers,query in (("advanced-source",{},""),
+                    ("advanced-key",{"X-GatewayCore-Route-Key":"alpha"},""),
+                    ("advanced-query",{},"?gc_route_key=alpha")):
+                response=ready(name,headers,query)
+                selected=response.headers.get("X-Affinity-Fixture-Origin")
+                for _ in range(12):
+                    response=client.get(https_base+"/affinity-test/"+name+query,headers=headers)
+                    check(response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin")==selected,
+                          name+" stable real origin selection")
+            check(client.get(https_base+"/affinity-test/advanced-key",headers={"X-GatewayCore-Route-Key":"bad key"}).status_code==503,
+                  "malformed header route key refused")
+            check(client.get(https_base+"/affinity-test/advanced-query?gc_route_key=a&gc_route_key=b").status_code==503,
+                  "duplicate URL route key refused")
+            # Force the initially pinned backend to drain; existing credentials
+            # must fail closed until a separately approved redistribution policy.
+            original="first" if chosen==str(origin_port) else "second"
+            survivor=str(second_port) if original=="first" else str(origin_port)
+            p=snapshot()
+            p["clusters"]["advanced-header"]["Destinations"][original]["Metadata"]={"TrafficState":"draining"}
+            submit(p)
+            for _ in range(100):
+                response=client.get(url,headers={header_key:credential})
+                if response.status_code==503:break
+                time.sleep(.2)
+            check(response.status_code==503 and "X-Affinity-Fixture-Origin" not in response.headers,
+                  "draining protected-header backend fails closed")
+            p=snapshot()
+            p["clusters"]["advanced-header"]["SessionAffinity"]["FailurePolicy"]="Redistribute"
+            submit(p)
+            for _ in range(100):
+                response=client.get(url,headers={header_key:credential})
+                if response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin")==survivor:break
+                time.sleep(.2)
+            replacement=response.headers.get(header_key)
+            check(response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin")==survivor
+                  and replacement and replacement!=credential,"redistribution issues replacement for surviving backend")
+            response=client.get(url,headers={header_key:replacement})
+            check(response.status_code==200 and response.headers.get("X-Affinity-Fixture-Origin")==survivor,
+                  "replacement header pins surviving backend")
+        finally:
+            p=snapshot()
+            for name,_,_,_ in modes:
+                p["routes"].pop(name,None)
+                p["clusters"].pop(name,None)
+            submit(p)
+    print("ADC_ADVANCED_PERSISTENCE_REAL_HTTPS_PASS")
+
 def verify_reusable_adc_catalogs(base, admin, operator, reviewer, origin_port):
     """Validate actual approved catalog storage, references and materialized traffic."""
     def payload():
@@ -1178,6 +1280,7 @@ def acceptance(base:str,https_base:str,origin_port:int):
     verify_real_server_catalog(base,admin,operator,reviewer,viewer,origin_port)
     verify_reusable_adc_catalogs(base,admin,operator,reviewer,origin_port)
     verify_secure_affinity(base,https_base,admin,operator,reviewer,origin_port)
+    verify_advanced_affinity(base,https_base,admin,operator,reviewer,origin_port)
     # Actual gateway compression negotiation after independent configuration approval.
     import httpx
     snapshot = admin.request("GET","/admin/api/state")
