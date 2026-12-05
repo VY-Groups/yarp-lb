@@ -559,7 +559,7 @@ builder.Services.AddSingleton<ExpiringAffinityTokens>();
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
     new ExpiringCookieAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(), TimeProvider.System));
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
-    new ExpiringHeaderAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>()));
+    new ExpiringHeaderAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(),TimeProvider.System));
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy,StatelessKeyAffinityPolicy>();
 builder.Services.AddSingleton<Microsoft.AspNetCore.Routing.MatcherPolicy>(new VirtualServiceMatcherPolicy(isolatedListeners));
 builder.Services.AddSingleton<Yarp.ReverseProxy.Configuration.IProxyConfigFilter>(new VirtualServiceRouteFilter(isolatedListeners));
@@ -4035,8 +4035,7 @@ app.MapReverseProxy(proxyPipeline =>
                 return;
             }
             if (affinity.Policy == SecureAffinityDraft.HeaderPolicy)
-                ExpiringHeaderAffinityPolicy.PrepareResponse(context,context.GetReverseProxyFeature().Cluster.Config,
-                    context.RequestServices.GetRequiredService<ExpiringAffinityTokens>(),TimeProvider.System);
+                ExpiringHeaderAffinityPolicy.PrepareResponse(context,context.GetReverseProxyFeature().Cluster.Config);
         }
         await next();
     });

@@ -859,6 +859,13 @@ def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin
             first=ready("advanced-header")
             credential=first.headers.get(header_key)
             chosen=first.headers.get("X-Affinity-Fixture-Origin")
+            if not credential or credential=="untrusted-origin-token":
+                print("ADVANCED_AFFINITY_DIAGNOSTIC "+json.dumps({
+                    "status":first.status_code,"credentialPresent":bool(credential),
+                    "untrustedOriginValue":credential=="untrusted-origin-token",
+                    "headerNames":sorted(first.headers.keys()),
+                    "noStore":first.headers.get("Cache-Control")=="no-store"
+                }),flush=True)
             check(bool(credential) and credential!="untrusted-origin-token","gateway alone issues protected header")
             check(first.headers.get("Cache-Control")=="no-store","header credential response is not cacheable")
             repeated=client.get(url,headers={header_key:credential})
