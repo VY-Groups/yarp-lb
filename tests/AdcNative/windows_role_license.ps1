@@ -133,7 +133,9 @@ try{
         }
         Must ($passed -eq (-not $expected)) 'Unexpected installer outcome'
     }
+    Write-Output 'ADC_WINDOWS_PROGRESS external-commission-negative-start'
     Commission ('0'*64) $trustPin $provisionPin 'Independent release authority digest mismatch'
+    Write-Output 'ADC_WINDOWS_PROGRESS external-commission-negative-complete'
     MustUncommissioned
     Commission $verifierPin ('0'*64) $provisionPin 'Independent release authority digest mismatch'
     MustUncommissioned
@@ -152,10 +154,14 @@ try{
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $archive=Join-Path $fixture 'signed-payload.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($payload,$archive,[IO.Compression.CompressionLevel]::Optimal,$false)
+    Write-Output 'ADC_WINDOWS_PROGRESS setup-publish-start'
     Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$sourceFile","-p:SignedPayloadArchive=$archive",'-o',$setupDir)
+    Write-Output 'ADC_WINDOWS_PROGRESS setup-publish-complete'
     $setup=Join-Path $setupDir 'GatewayCore-Commercial-Setup.exe'
     $unsignedSetupPin=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+    Write-Output 'ADC_WINDOWS_PROGRESS certificate-create-start'
     $signer=New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Disposable GatewayCore Setup '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
+    Write-Output 'ADC_WINDOWS_PROGRESS certificate-create-complete'
     $signerFile=Join-Path $fixture 'setup-signer.cer'
     try{
         Export-Certificate -Cert $signer -FilePath $signerFile | Out-Null
@@ -163,6 +169,7 @@ try{
         $sig=Set-AuthenticodeSignature -FilePath $setup -Certificate $signer -HashAlgorithm SHA256
         Must ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Setup signing failed'
         $verified=Get-AuthenticodeSignature -LiteralPath $setup
+        Write-Output 'ADC_WINDOWS_PROGRESS setup-signature-verified'
         Must ($verified.Status -eq 'Valid' -and $verified.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Setup signature verification failed'
         $env:GC_ADC_SIGNED_SETUP=$setup
         $env:GC_ADC_SIGNED_SETUP_SHA256=(Get-FileHash -LiteralPath $setup).Hash
@@ -177,10 +184,13 @@ try{
         RefuseProductionSignature ('0'*64) $publisherPin 'Independent Setup digest mismatch'
         RefuseProductionSignature $env:GC_ADC_SIGNED_SETUP_SHA256 ('0'*64) 'Independent publisher certificate mismatch'
         RefuseProductionSignature $env:GC_ADC_SIGNED_SETUP_SHA256 $publisherPin 'Production Setup requires trusted Authenticode timestamp'
+        Write-Output 'ADC_WINDOWS_PROGRESS production-signature-refusals-complete'
         # The source-bound handoff must inspect the embedded release without
         # commissioning a host. The test-only signature MUST still fail the
         # production timestamp gate before any handoff acceptance.
+        Write-Output 'ADC_WINDOWS_PROGRESS verify-release-start'
         $releaseOutput=@(& $setup verify-release)
+        Write-Output 'ADC_WINDOWS_PROGRESS verify-release-complete'
         Must ($LASTEXITCODE -eq 0 -and $releaseOutput.Count -eq 1 -and $releaseOutput[0] -ceq ('ADC_SETUP_EMBEDDED_RELEASE_VERIFIED '+$env:GITHUB_SHA+' '+$verifierPin+' '+$trustPin)) 'Embedded source and release authority verification failed'
         MustUncommissioned
         $receipt=Join-Path $fixture 'disposable-signing-receipt.json'
@@ -200,6 +210,7 @@ try{
         RefuseHandoff @{ApprovedReceiptSha256=('0'*64)} 'Independent signing receipt digest mismatch'
         RefuseHandoff @{ApprovedUnsignedSha256=('0'*64)} 'Signing receipt does not match independent approval'
         RefuseHandoff @{} 'Production Setup requires trusted Authenticode timestamp'
+        Write-Output 'ADC_WINDOWS_PROGRESS handoff-refusals-complete'
         Write-Output 'ADC_SOURCE_BOUND_RELEASE_HANDOFF_REFUSALS_PASS'
         Write-Output 'ADC_PRODUCTION_SETUP_SIGNATURE_REFUSALS_PASS'
         if($twoVersion){
@@ -220,7 +231,9 @@ try{
         $hidden=$payload+'-unavailable'
         Move-Item -LiteralPath $payload -Destination $hidden
         try{
+            Write-Output 'ADC_WINDOWS_PROGRESS embedded-setup-commission-start'
             $output=@(& $setup commission)
+            Write-Output 'ADC_WINDOWS_PROGRESS embedded-setup-commission-complete'
             Must ($LASTEXITCODE -eq 0 -and $output -ccontains ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$env:GITHUB_SHA)) 'Embedded signed Setup EXE commissioning failed'
         }finally{Move-Item -LiteralPath $hidden -Destination $payload}
         Write-Output 'ADC_AUTHENTICODE_SINGLE_FILE_SETUP_COMMISSION_PASS'
