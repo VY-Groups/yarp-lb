@@ -69,7 +69,7 @@ foreach (var listener in listeners)
         (listener.BalancingPolicy != "PrimaryBackup" && b.Priority != 0)))
         throw new InvalidDataException("Priority must be 0..15 and requires PrimaryBackup.");
     if (listener.BalancingPolicy == "PrimaryBackup" && config.Udp.Contains(listener) &&
-        (listener.UdpProbePayload is null || listener.UdpProbeExpectedResponse is null))
+        (string.IsNullOrWhiteSpace(listener.UdpProbePayload) || string.IsNullOrWhiteSpace(listener.UdpProbeExpectedResponse)))
         throw new InvalidDataException("UDP PrimaryBackup requires application probes.");
 }
 var plan = AdcListenerPlan.ReadFromEnvironment();

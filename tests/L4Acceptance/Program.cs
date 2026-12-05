@@ -716,6 +716,7 @@ async Task ValidatePriorityFailover()
     var tcpWorkers = new Task?[3];
     var udpHealth = new[] {1,1,1};
     var udpCounts = new long[3];
+    var priorityClients = new List<UdpClient>();
     using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
     var udpBackends = Enumerable.Range(0,3)
         .Select(i => new UdpClient(new IPEndPoint(IPAddress.Loopback,udpBase+i))).ToArray();
@@ -731,10 +732,10 @@ async Task ValidatePriorityFailover()
             {
                 try
                 {
-                    using var reader = new StreamReader(client.GetStream(), Encoding.UTF8, leaveOpen:true);
-                    using var writer = new StreamWriter(client.GetStream(), new UTF8Encoding(false), leaveOpen:true) { AutoFlush=true };
-                    while (await reader.ReadLineAsync(token) is { } line)
-                        await writer.WriteLineAsync((id+"|"+line).AsMemory(),token);
+                    using var backendReader = new StreamReader(client.GetStream(), Encoding.UTF8, leaveOpen:true);
+                    using var backendWriter = new StreamWriter(client.GetStream(), new UTF8Encoding(false), leaveOpen:true) { AutoFlush=true };
+                    while (await backendReader.ReadLineAsync(token) is { } line)
+                        await backendWriter.WriteLineAsync((id+"|"+line).AsMemory(),token);
                 }
                 catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException) { }
             }
@@ -820,64 +821,61 @@ async Task ValidatePriorityFailover()
         output=ReadOutput(); error=child.StandardError.ReadToEndAsync();
         async Task Health(int i,bool expected)
         {
-            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(12));
-            while(!deadline.IsCancellationRequested)
+            using var healthDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            while(!healthDeadline.IsCancellationRequested)
             {
                 if(child.HasExited)throw new InvalidOperationException("Priority engine exited");
                 if(observed.TryGetValue("L4_TCP_HEALTH:127.0.0.1:"+(tcpBase+i),out var tcpOk) && tcpOk==expected &&
                    observed.TryGetValue("L4_UDP_HEALTH:127.0.0.1:"+(udpBase+i),out var udpOk) && udpOk==expected)
                     return;
-                await Task.Delay(50,deadline.Token);
+                await Task.Delay(50,healthDeadline.Token);
             }
             throw new TimeoutException("Priority health transition missing");
         }
         async Task<string> NewUdp(string message)
         {
-            using var client=new UdpClient(AddressFamily.InterNetwork);
-            client.Connect(IPAddress.Loopback,udpPort);
-            return await UdpRoundTrip(client,message);
+            var freshClient=new UdpClient(AddressFamily.InterNetwork);
+            priorityClients.Add(freshClient);
+            freshClient.Connect(IPAddress.Loopback,udpPort);
+            return await UdpRoundTrip(freshClient,message);
         }
         for(var i=0;i<3;i++)await Health(i,true);
-        var tcpA=0; var udpA=0;
-        // Retain each UDP socket during this rotation to guarantee distinct sessions.
-        var initialClients=new List<UdpClient>();
-        try
+        var primaryTcpA=0; var primaryUdpA=0;
+        // Retain client sockets through all phases so ephemeral source ports
+        // cannot be reused for a supposedly new flow with an old relay.
+        for(var i=0;i<12;i++)
         {
-            for(var i=0;i<12;i++)
-            {
-                var reply=await TcpRoundTrip("primary",tcpPort);
-                Assert(reply is "A|primary" or "B|primary","healthy primary TCP group excludes backup");
-                if(reply=="A|primary")tcpA++;
-                var client=new UdpClient(AddressFamily.InterNetwork);
-                initialClients.Add(client); client.Connect(IPAddress.Loopback,udpPort);
-                reply=await UdpRoundTrip(client,"primary");
-                Assert(reply is "A|primary" or "B|primary","healthy primary UDP group excludes backup");
-                if(reply=="A|primary")udpA++;
-            }
-            Assert(tcpA==9 && udpA==9,"priority group honors 3:1 weight on TCP and UDP");
+            var reply=await TcpRoundTrip("primary",tcpPort);
+            Assert(reply is "A|primary" or "B|primary","healthy primary TCP group excludes backup");
+            if(reply=="A|primary")primaryTcpA++;
+            reply=await NewUdp("primary");
+            Assert(reply is "A|primary" or "B|primary","healthy primary UDP group excludes backup");
+            if(reply=="A|primary")primaryUdpA++;
         }
-        finally {foreach(var client in initialClients)client.Dispose();}
+        Assert(primaryTcpA==9 && primaryUdpA==9,"priority group honors 3:1 weight on TCP and UDP");
         await StopTcp(0); Volatile.Write(ref udpHealth[0],0); await Health(0,false);
         Assert(await TcpRoundTrip("survivor",tcpPort)=="B|survivor" &&
             await NewUdp("survivor")=="B|survivor","remaining healthy primary retains priority");
         await StopTcp(1); Volatile.Write(ref udpHealth[1],0); await Health(1,false);
-        using var heldTcp=new TcpClient(AddressFamily.InterNetwork);
-        using var heldUdp=new UdpClient(AddressFamily.InterNetwork);
-        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(25));
-        await heldTcp.ConnectAsync(IPAddress.Loopback,tcpPort,deadline.Token);
-        using var reader=new StreamReader(heldTcp.GetStream(),Encoding.UTF8,leaveOpen:true);
-        using var writer=new StreamWriter(heldTcp.GetStream(),new UTF8Encoding(false),leaveOpen:true){AutoFlush=true};
-        heldUdp.Connect(IPAddress.Loopback,udpPort);
-        await writer.WriteLineAsync("backup".AsMemory(),deadline.Token);
-        Assert(await reader.ReadLineAsync(deadline.Token)=="C|backup" &&
-            await UdpRoundTrip(heldUdp,"backup")=="C|backup","backup receives new TCP and UDP flows after all primaries fail");
-        StartTcp(0); Volatile.Write(ref udpHealth[0],1); await Health(0,true);
-        Assert(await TcpRoundTrip("recovered",tcpPort)=="A|recovered" &&
-            await NewUdp("recovered")=="A|recovered","new flows automatically return to recovered primary");
-        await writer.WriteLineAsync("pinned".AsMemory(),deadline.Token);
-        Assert(await reader.ReadLineAsync(deadline.Token)=="C|pinned" &&
-            await UdpRoundTrip(heldUdp,"pinned")=="C|pinned","existing backup TCP and UDP flows never migrate on recovery");
-        heldTcp.Dispose(); heldUdp.Dispose();
+        {
+            using var heldTcp=new TcpClient(AddressFamily.InterNetwork);
+            var heldUdp=new UdpClient(AddressFamily.InterNetwork);
+            priorityClients.Add(heldUdp);
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            await heldTcp.ConnectAsync(IPAddress.Loopback,tcpPort,deadline.Token);
+            using var reader=new StreamReader(heldTcp.GetStream(),Encoding.UTF8,leaveOpen:true);
+            using var writer=new StreamWriter(heldTcp.GetStream(),new UTF8Encoding(false),leaveOpen:true){AutoFlush=true};
+            heldUdp.Connect(IPAddress.Loopback,udpPort);
+            await writer.WriteLineAsync("backup".AsMemory(),deadline.Token);
+            Assert(await reader.ReadLineAsync(deadline.Token)=="C|backup" &&
+                await UdpRoundTrip(heldUdp,"backup")=="C|backup","backup receives new TCP and UDP flows after all primaries fail");
+            StartTcp(0); Volatile.Write(ref udpHealth[0],1); await Health(0,true);
+            Assert(await TcpRoundTrip("recovered",tcpPort)=="A|recovered" &&
+                await NewUdp("recovered")=="A|recovered","new flows automatically return to recovered primary");
+            await writer.WriteLineAsync("pinned".AsMemory(),deadline.Token);
+            Assert(await reader.ReadLineAsync(deadline.Token)=="C|pinned" &&
+                await UdpRoundTrip(heldUdp,"pinned")=="C|pinned","existing backup TCP and UDP flows never migrate on recovery");
+        }
         await StopTcp(0); Volatile.Write(ref udpHealth[0],0); await Health(0,false);
         await StopTcp(2); Volatile.Write(ref udpHealth[2],0); await Health(2,false);
         using(var refused=new TcpClient(AddressFamily.InterNetwork))
@@ -911,6 +909,7 @@ async Task ValidatePriorityFailover()
     finally
     {
         lifetime.Cancel();
+        foreach(var priorityClient in priorityClients)priorityClient.Dispose();
         if(child is not null)
         {
             if(!child.HasExited)child.Kill(entireProcessTree:true);
