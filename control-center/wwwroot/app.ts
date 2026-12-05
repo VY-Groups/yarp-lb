@@ -279,6 +279,8 @@ async function editListenerCandidate() {
                         delete candidate.UdpProbePayload;
                         delete candidate.UdpProbeExpectedResponse;
                         delete candidate.UdpProbeIntervalSeconds;
+                        if (Boolean(field('udp-request').value) !== Boolean(field('udp-response').value))
+                            throw Error('Provide both UDP probe request and expected response, or neither.');
                         if (field('udp-request').value || field('udp-response').value) {
                             candidate.UdpProbePayload = field('udp-request').value;
                             candidate.UdpProbeExpectedResponse = field('udp-response').value;
@@ -287,7 +289,7 @@ async function editListenerCandidate() {
                     }
                     cfg.AllowNonLoopbackListeners = field('public').checked;
                     if (prior)
-                        Object.assign(prior, candidate);
+                        cfg[section][cfg[section].indexOf(prior)] = candidate;
                     else
                         cfg[section].push(candidate);
                 }
