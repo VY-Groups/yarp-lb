@@ -319,6 +319,7 @@ try
     ValidateSourceHashPrimitive();
     await ValidateWeightedRandom();
     await ValidateWeightedRandom(sourceHash:true);
+    await ValidatePriorityFailover();
     // Verify active health rejects down nodes rather than repeatedly relying on connect exceptions.
     tcpA.Stop();
     await Task.Delay(2600);
@@ -704,6 +705,231 @@ async Task ValidateWeightedRandom(bool sourceHash = false)
     }
 }
 
+// Three dedicated TCP and UDP backends; primary members share priority 0
+// with weights 3:1. A lower-preference backup has priority 1.
+async Task ValidatePriorityFailover()
+{
+    const int tcpPort = 19038, udpPort = 19039;
+    const int tcpBase = 19141, udpBase = 19151;
+    var tcpBackends = new TcpListener?[3];
+    var tcpStops = new CancellationTokenSource?[3];
+    var tcpWorkers = new Task?[3];
+    var udpHealth = new[] {1,1,1};
+    var udpCounts = new long[3];
+    var priorityClients = new List<UdpClient>();
+    using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+    var udpBackends = Enumerable.Range(0,3)
+        .Select(i => new UdpClient(new IPEndPoint(IPAddress.Loopback,udpBase+i))).ToArray();
+    var udpWorkers = udpBackends.Select((u,i) => UdpEcho(u,((char)('A'+i)).ToString(),
+        lifetime.Token, () => Interlocked.Increment(ref udpCounts[i]),
+        () => Volatile.Read(ref udpHealth[i])==1)).ToArray();
+    async Task Serve(TcpListener listener, string id, CancellationToken token)
+    {
+        var connections = new List<Task>();
+        async Task Echo(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    using var backendReader = new StreamReader(client.GetStream(), Encoding.UTF8, leaveOpen:true);
+                    using var backendWriter = new StreamWriter(client.GetStream(), new UTF8Encoding(false), leaveOpen:true) { AutoFlush=true };
+                    while (await backendReader.ReadLineAsync(token) is { } line)
+                        await backendWriter.WriteLineAsync((id+"|"+line).AsMemory(),token);
+                }
+                catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException) { }
+            }
+        }
+        try
+        {
+            while (!token.IsCancellationRequested)
+                connections.Add(Echo(await listener.AcceptTcpClientAsync(token)));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (SocketException) when (token.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (token.IsCancellationRequested) { }
+        finally { await Task.WhenAll(connections); }
+    }
+    void StartTcp(int i)
+    {
+        var listener = new TcpListener(IPAddress.Loopback,tcpBase+i);
+        listener.Server.SetSocketOption(SocketOptionLevel.Socket,SocketOptionName.ReuseAddress,true);
+        listener.Start();
+        var cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        tcpBackends[i]=listener; tcpStops[i]=cancellation;
+        tcpWorkers[i]=Serve(listener,((char)('A'+i)).ToString(),cancellation.Token);
+    }
+    async Task StopTcp(int i)
+    {
+        if (tcpBackends[i] is null) return;
+        tcpStops[i]!.Cancel();
+        tcpBackends[i]!.Stop();
+        await tcpWorkers[i]!;
+        tcpStops[i]!.Dispose();
+        tcpBackends[i]=null;
+    }
+    object Listener(string name,int port,int backendPort) => new
+    {
+        Name=name, ListenHost="127.0.0.1", ListenPort=port, BalancingPolicy="PrimaryBackup",
+        ProbeIntervalSeconds=1, UdpProbeIntervalSeconds=1, UdpProbePayload="health-check",
+        UdpProbeExpectedResponse="healthy", UdpIdleTimeoutSeconds=60,
+        Backends=Enumerable.Range(0,3).Select(i => new {
+            Host="127.0.0.1", Port=backendPort+i, Priority=i==2?1:0, Weight=i==0?3:1
+        }).ToArray()
+    };
+    Process? child = null;
+    Task<string>? output = null, error = null;
+    try
+    {
+        for (var i=0;i<3;i++) StartTcp(i);
+        var configPath=Path.Combine(scratch,"l4-primary-backup.json");
+        File.WriteAllText(configPath,JsonSerializer.Serialize(new {
+            AllowNonLoopbackListeners=false,
+            Tcp=new[]{Listener("priority-tcp",tcpPort,tcpBase)},
+            Udp=new[]{Listener("priority-udp",udpPort,udpBase)}
+        }));
+        var planPath=Path.Combine(scratch,"l4-primary-backup-plan.json");
+        File.WriteAllText(planPath,JsonSerializer.Serialize(new { Version=1, Listeners=new[] {
+            new {Id="gateway-http",Ip="127.0.0.1",Port=18080,Protocol="HTTP"},
+            new {Id="gateway-https",Ip="127.0.0.1",Port=18443,Protocol="HTTPS3"},
+            new {Id="gateway-admin",Ip="127.0.0.2",Port=19443,Protocol="ADMIN"},
+            new {Id="gateway-metrics",Ip="127.0.0.2",Port=19444,Protocol="METRICS"},
+            new {Id="priority-tcp",Ip="127.0.0.1",Port=tcpPort,Protocol="TCP"},
+            new {Id="priority-udp",Ip="127.0.0.1",Port=udpPort,Protocol="UDP"}
+        }}));
+        var start=new ProcessStartInfo("dotnet"){WorkingDirectory=Path.GetDirectoryName(dll)!,
+            UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+        start.ArgumentList.Add(dll); start.ArgumentList.Add(configPath);
+        start.Environment["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"]=planPath;
+        child=Process.Start(start) ?? throw new InvalidOperationException("Cannot start priority fixture");
+        var observed=new System.Collections.Concurrent.ConcurrentDictionary<string,bool>(StringComparer.Ordinal);
+        async Task<string> ReadOutput()
+        {
+            var log=new StringBuilder();
+            while(await child.StandardOutput.ReadLineAsync() is { } line)
+            {
+                log.AppendLine(line);
+                if(line.StartsWith("L4_TCP_HEALTH priority-tcp ",StringComparison.Ordinal) ||
+                   line.StartsWith("L4_UDP_HEALTH priority-udp ",StringComparison.Ordinal))
+                {
+                    var split=line.Split(' ');
+                    observed[split[0]+":"+split[2]]=split[3]=="healthy=True";
+                }
+            }
+            return log.ToString();
+        }
+        output=ReadOutput(); error=child.StandardError.ReadToEndAsync();
+        async Task Health(int i,bool expected)
+        {
+            using var healthDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(12));
+            while(!healthDeadline.IsCancellationRequested)
+            {
+                if(child.HasExited)throw new InvalidOperationException("Priority engine exited");
+                if(observed.TryGetValue("L4_TCP_HEALTH:127.0.0.1:"+(tcpBase+i),out var tcpOk) && tcpOk==expected &&
+                   observed.TryGetValue("L4_UDP_HEALTH:127.0.0.1:"+(udpBase+i),out var udpOk) && udpOk==expected)
+                    return;
+                await Task.Delay(50,healthDeadline.Token);
+            }
+            throw new TimeoutException("Priority health transition missing");
+        }
+        async Task<string> NewUdp(string message)
+        {
+            var freshClient=new UdpClient(AddressFamily.InterNetwork);
+            priorityClients.Add(freshClient);
+            freshClient.Connect(IPAddress.Loopback,udpPort);
+            return await UdpRoundTrip(freshClient,message);
+        }
+        for(var i=0;i<3;i++)await Health(i,true);
+        var primaryTcpA=0; var primaryUdpA=0;
+        // Retain client sockets through all phases so ephemeral source ports
+        // cannot be reused for a supposedly new flow with an old relay.
+        for(var i=0;i<12;i++)
+        {
+            var reply=await TcpRoundTrip("primary",tcpPort);
+            Assert(reply is "A|primary" or "B|primary","healthy primary TCP group excludes backup");
+            if(reply=="A|primary")primaryTcpA++;
+            reply=await NewUdp("primary");
+            Assert(reply is "A|primary" or "B|primary","healthy primary UDP group excludes backup");
+            if(reply=="A|primary")primaryUdpA++;
+        }
+        Assert(primaryTcpA==9 && primaryUdpA==9,"priority group honors 3:1 weight on TCP and UDP");
+        await StopTcp(0); Volatile.Write(ref udpHealth[0],0); await Health(0,false);
+        Assert(await TcpRoundTrip("survivor",tcpPort)=="B|survivor" &&
+            await NewUdp("survivor")=="B|survivor","remaining healthy primary retains priority");
+        await StopTcp(1); Volatile.Write(ref udpHealth[1],0); await Health(1,false);
+        {
+            using var heldTcp=new TcpClient(AddressFamily.InterNetwork);
+            var heldUdp=new UdpClient(AddressFamily.InterNetwork);
+            priorityClients.Add(heldUdp);
+            using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            await heldTcp.ConnectAsync(IPAddress.Loopback,tcpPort,deadline.Token);
+            using var reader=new StreamReader(heldTcp.GetStream(),Encoding.UTF8,leaveOpen:true);
+            using var writer=new StreamWriter(heldTcp.GetStream(),new UTF8Encoding(false),leaveOpen:true){AutoFlush=true};
+            heldUdp.Connect(IPAddress.Loopback,udpPort);
+            await writer.WriteLineAsync("backup".AsMemory(),deadline.Token);
+            Assert(await reader.ReadLineAsync(deadline.Token)=="C|backup" &&
+                await UdpRoundTrip(heldUdp,"backup")=="C|backup","backup receives new TCP and UDP flows after all primaries fail");
+            StartTcp(0); Volatile.Write(ref udpHealth[0],1); await Health(0,true);
+            Assert(await TcpRoundTrip("recovered",tcpPort)=="A|recovered" &&
+                await NewUdp("recovered")=="A|recovered","new flows automatically return to recovered primary");
+            await writer.WriteLineAsync("pinned".AsMemory(),deadline.Token);
+            Assert(await reader.ReadLineAsync(deadline.Token)=="C|pinned" &&
+                await UdpRoundTrip(heldUdp,"pinned")=="C|pinned","existing backup TCP and UDP flows never migrate on recovery");
+        }
+        await StopTcp(0); Volatile.Write(ref udpHealth[0],0); await Health(0,false);
+        await StopTcp(2); Volatile.Write(ref udpHealth[2],0); await Health(2,false);
+        using(var refused=new TcpClient(AddressFamily.InterNetwork))
+        {
+            using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await refused.ConnectAsync(IPAddress.Loopback,tcpPort,timeout.Token);
+            var closed=false;
+            try { closed=await refused.GetStream().ReadAsync(new byte[1],timeout.Token)==0; }
+            catch(IOException){closed=true;}
+            catch(SocketException){closed=true;}
+            Assert(closed,"all-down primary backup TCP closes without upstream connection");
+        }
+        var before=udpCounts.Select((_,i)=>Interlocked.Read(ref udpCounts[i])).ToArray();
+        using(var refused=new UdpClient(AddressFamily.InterNetwork))
+        {
+            refused.Connect(IPAddress.Loopback,udpPort);
+            await refused.SendAsync(Encoding.UTF8.GetBytes("all-down-must-not-forward"));
+            using var timeout=new CancellationTokenSource(TimeSpan.FromMilliseconds(900));
+            var gotReply=false;
+            try{await refused.ReceiveAsync(timeout.Token);gotReply=true;}
+            catch(OperationCanceledException) when(timeout.IsCancellationRequested){}
+            Assert(!gotReply && Enumerable.Range(0,3).All(i=>Interlocked.Read(ref udpCounts[i])==before[i]),
+                "all-down UDP fails closed without sending an application datagram");
+        }
+        Assert(!child.HasExited,"all-down priority pool leaves listeners alive for recovery");
+        StartTcp(1); Volatile.Write(ref udpHealth[1],1); await Health(1,true);
+        Assert(await TcpRoundTrip("recovered-again",tcpPort)=="B|recovered-again" &&
+            await NewUdp("recovered-again")=="B|recovered-again","all-down priority pool recovers without process restart");
+        Console.WriteLine("ADC_L4_PRIMARY_BACKUP_REAL_SOCKET_PASS");
+    }
+    finally
+    {
+        lifetime.Cancel();
+        // Drain cancelled backend receivers before destroying the proxy's
+        // ephemeral UDP sockets. Late ICMP responses on Windows can otherwise
+        // fault a fixture after all application assertions have passed.
+        try { await Task.WhenAll(udpWorkers); }
+        finally
+        {
+            foreach(var priorityClient in priorityClients)priorityClient.Dispose();
+            if(child is not null)
+            {
+                if(!child.HasExited)child.Kill(entireProcessTree:true);
+                await child.WaitForExitAsync();
+                if(output is not null)Console.WriteLine("Priority L4 stdout: "+await output);
+                if(error is not null)Console.WriteLine("Priority L4 stderr: "+await error);
+                child.Dispose();
+            }
+            for(var i=0;i<3;i++)await StopTcp(i);
+            foreach(var backend in udpBackends)backend.Dispose();
+        }
+    }
+}
+
 async Task ValidateNoReplay()
 {
     using (var client = new TcpClient(AddressFamily.InterNetwork))
@@ -1038,6 +1264,8 @@ static async Task UdpEcho(UdpClient listener,string id,CancellationToken token,A
     }
     catch(OperationCanceledException){}
     catch(ObjectDisposedException){}
+    catch(SocketException ex) when(token.IsCancellationRequested && OperatingSystem.IsWindows() &&
+        ex.SocketErrorCode==SocketError.ConnectionReset) { } // teardown only; active failures still propagate
 }
 static async Task ProxyProtocolBackend(TcpListener listener, CancellationToken token)
 {
