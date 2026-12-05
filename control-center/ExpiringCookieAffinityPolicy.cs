@@ -72,3 +72,98 @@ public sealed class ExpiringCookieAffinityPolicy(ExpiringAffinityTokens tokens, 
         });
     }
 }
+
+
+// The expiring header is purpose-separated from cookies; never authentication.
+public sealed class ExpiringHeaderAffinityPolicy(ExpiringAffinityTokens tokens,TimeProvider clock) : ISessionAffinityPolicy
+{
+    private static readonly object Affinitized=new(),Issued=new();
+    public string Name => SecureAffinityDraft.HeaderPolicy;
+    private static bool Lifetime(ClusterState cluster,out TimeSpan age)
+    {
+        age=default;
+        var metadata=cluster.Model.Config.Metadata;
+        if(metadata is null||!metadata.TryGetValue(SecureAffinityDraft.LifetimeKey,out var raw)||
+            !SecureAffinityDraft.TryLifetime(raw,out var minutes))return false;
+        age=TimeSpan.FromMinutes(minutes);
+        return true;
+    }
+    public AffinityResult FindAffinitizedDestinations(HttpContext context,ClusterState cluster,
+        SessionAffinityConfig config,IReadOnlyList<DestinationState> destinations)
+    {
+        if(!context.Request.IsHttps||!Lifetime(cluster,out var age))
+            return new(null,AffinityStatus.AffinityKeyExtractionFailed);
+        if(!context.Request.Headers.TryGetValue(config.AffinityKeyName,out var values))
+            return new(null,AffinityStatus.AffinityKeyNotSet);
+        context.Request.Headers.Remove(config.AffinityKeyName);
+        var id=values.Count==1?tokens.Read(cluster.ClusterId,config.AffinityKeyName,age,values[0]??""):null;
+        if(id is null)return new(null,AffinityStatus.AffinityKeyExtractionFailed);
+        foreach(var destination in destinations)
+        {
+            if(destination.DestinationId!=id||TrafficLifecycle.IsDraining(destination))continue;
+            context.Items[Affinitized]=true;
+            return new(new[]{destination},AffinityStatus.OK);
+        }
+        return new(null,AffinityStatus.DestinationNotFound);
+    }
+    public void AffinitizeResponse(HttpContext context,ClusterState cluster,SessionAffinityConfig config,
+        DestinationState destination)
+    {
+        if(!context.Request.IsHttps||context.RequestAborted.IsCancellationRequested||
+            context.Items.ContainsKey(Affinitized)||TrafficLifecycle.IsDraining(destination)||
+            !Lifetime(cluster,out var age))return;
+        context.Items[Issued]=tokens.Issue(cluster.ClusterId,config.AffinityKeyName,age,
+            destination.DestinationId,clock.GetUtcNow().Add(age));
+    }
+    public static void PrepareResponse(HttpContext context,string key)
+    {
+        // Runs after upstream response headers are copied.
+        context.Response.OnStarting(()=>{
+            foreach(var name in context.Response.Headers.Keys.Where(SecureAffinityDraft.ReservedHeader).ToArray())
+                context.Response.Headers.Remove(name);
+            if(context.Items.TryGetValue(Issued,out var value)&&value is string token&&
+                context.Response.StatusCode is >= 200 and < 400)
+                context.Response.Headers[key]=token;
+            context.Response.Headers["Cache-Control"]="no-store";
+            return Task.CompletedTask;
+        });
+    }
+}
+
+public sealed class StatelessKeyAffinityPolicy : ISessionAffinityPolicy
+{
+    public string Name=>SecureAffinityDraft.KeyPolicy;
+    public static string? Extract(HttpContext context,string mode)
+    {
+        if(!context.Request.IsHttps)return null;
+        if(mode==SecureAffinityDraft.SourceIp)return context.Connection.RemoteIpAddress?.MapToIPv6().ToString();
+        if(mode==SecureAffinityDraft.HeaderKey)
+            return context.Request.Headers.TryGetValue(SecureAffinityDraft.RoutingHeader,out var h)&&
+                h.Count==1&&SecureAffinityDraft.ValidRoutingKey(h[0])?h[0]:null;
+        if(mode==SecureAffinityDraft.QueryKey)
+            return context.Request.Query.TryGetValue(SecureAffinityDraft.RoutingQuery,out var q)&&
+                q.Count==1&&SecureAffinityDraft.ValidRoutingKey(q[0])?q[0]:null;
+        return null;
+    }
+    public AffinityResult FindAffinitizedDestinations(HttpContext context,ClusterState cluster,
+        SessionAffinityConfig config,IReadOnlyList<DestinationState> destinations)
+    {
+        var metadata=cluster.Model.Config.Metadata;
+        if(metadata is null||!metadata.TryGetValue(SecureAffinityDraft.Marker,out var mode))
+            return new(null,AffinityStatus.AffinityKeyExtractionFailed);
+        var key=Extract(context,mode);
+        if(key is null)return new(null,AffinityStatus.AffinityKeyExtractionFailed);
+        var eligible=destinations.Where(d=>!TrafficLifecycle.IsDraining(d)).ToArray();
+        if(eligible.Length==0)return new(null,AffinityStatus.DestinationNotFound);
+        var ids=eligible.Select(d=>d.DestinationId).ToArray();
+        var weights=eligible.Select(d=>{
+            var m=d.Model.Config.Metadata;
+            if(m is null||!m.TryGetValue("Weight",out var raw))return 1;
+            if(!LoadBalancingCore.TryWeight(raw,out var weight))throw new InvalidOperationException("Invalid affinity weight.");
+            return weight;
+        }).ToArray();
+        var index=LoadBalancingCore.PickRendezvousIndex(cluster.ClusterId+"\u001f"+mode+"\u001f"+key,ids,weights);
+        return new(new[]{eligible[index]},AffinityStatus.OK);
+    }
+    public void AffinitizeResponse(HttpContext context,ClusterState cluster,SessionAffinityConfig config,DestinationState destination){}
+}

@@ -7,6 +7,33 @@ public static class SecureAffinityDraft
     public const string Marker = "ADC.Persistence.Profile";
     public const string SecureCookie = "SecureCookie";
     public static string KeyName(string id) => "__Host-GatewayCore-" + id;
+    public const string SecureHeader = "SecureHeader", SourceIp = "SourceIp", HeaderKey = "HeaderKey", QueryKey = "QueryKey";
+    public const string HeaderPolicy = "GatewayCoreExpiringHeader", KeyPolicy = "GatewayCoreKeyHash";
+    public const string LifetimeKey = "ADC.Persistence.LifetimeMinutes";
+    public const string HeaderPrefix = "X-GatewayCore-Affinity-", RoutingHeader = "X-GatewayCore-Route-Key";
+    public const string RoutingQuery = "gc_route_key", PeerKey = "GatewayCorePeerIp";
+    public static bool Advanced(string? mode) => mode is SecureHeader or SourceIp or HeaderKey or QueryKey;
+    public static bool AdvancedPolicy(string? policy) => policy is HeaderPolicy or KeyPolicy;
+    public static bool ReservedHeader(string? name) =>
+        name?.StartsWith(HeaderPrefix,StringComparison.OrdinalIgnoreCase)==true;
+    public static string? AdvancedKey(string id,string? mode) => mode switch
+    {
+        SecureHeader => HeaderPrefix+id, SourceIp => PeerKey, HeaderKey => RoutingHeader, QueryKey => RoutingQuery, _ => null
+    };
+    public static bool TryLifetime(string? raw,out int minutes) =>
+        int.TryParse(raw,NumberStyles.None,CultureInfo.InvariantCulture,out minutes) &&
+        minutes is >= 1 and <= 1440 && raw == minutes.ToString(CultureInfo.InvariantCulture);
+    public static bool ValidRoutingKey(string? key) => key is { Length: >= 1 and <= 128 } &&
+        key.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_' or '.' or '~');
+    public static bool ValidAdvanced(string id,string? mode,string? policy,bool enabled,
+        string? key,string? failure,bool cookiePresent,string? lifetime)
+    {
+        if(!Advanced(mode)||!enabled||cookiePresent||id.Length is < 1 or > 80 ||
+            !id.All(c=>char.IsAsciiLetterOrDigit(c)||c is '-' or '_') ||
+            key!=AdvancedKey(id,mode)||failure is not ("Redistribute" or "Return503Error"))return false;
+        return mode==SecureHeader ? policy==HeaderPolicy&&TryLifetime(lifetime,out _) :
+            policy==KeyPolicy&&lifetime is null;
+    }
 
     public static string? Validate(JsonObject clusters)
     {
@@ -17,8 +44,18 @@ public static class SecureAffinityDraft
             var affinity = cluster["SessionAffinity"] as JsonObject;
             var key = affinity?["AffinityKeyName"]?.ToString();
             var enabled = affinity?["Enabled"]?.ToString()?.Equals("true", StringComparison.OrdinalIgnoreCase) == true;
+            var mode=cluster["Metadata"]?[Marker]?.ToString();
+            var selectedPolicy=affinity?["Policy"]?.ToString();
+            var lifetime=cluster["Metadata"]?[LifetimeKey]?.ToString();
+            if(Advanced(mode)||AdvancedPolicy(selectedPolicy)||ReservedHeader(key)||lifetime is not null)
+            {
+                if(!ValidAdvanced(id,mode,selectedPolicy,enabled,key,affinity?["FailurePolicy"]?.ToString(),
+                    affinity?.ContainsKey("Cookie")==true,lifetime))
+                    return "Invalid advanced persistence profile.";
+                continue;
+            }
             // Enforce the reserved namespace, even if a hand-edited draft omits the marker.
-            var marked = cluster["Metadata"]?[Marker]?.ToString() == SecureCookie;
+            var marked = mode == SecureCookie;
             if (!marked && affinity?["Policy"]?.ToString() != "GatewayCoreExpiringCookie" &&
                 !(key?.StartsWith("__Host-GatewayCore-", StringComparison.Ordinal) ?? false)) continue;
             var cookie = affinity?["Cookie"] as JsonObject;

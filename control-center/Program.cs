@@ -558,6 +558,9 @@ else builder.Configuration.AddJsonFile(applicationConfigPath, optional: false, r
 builder.Services.AddSingleton<ExpiringAffinityTokens>();
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
     new ExpiringCookieAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(), TimeProvider.System));
+builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
+    new ExpiringHeaderAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(),TimeProvider.System));
+builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy,StatelessKeyAffinityPolicy>();
 builder.Services.AddSingleton<Microsoft.AspNetCore.Routing.MatcherPolicy>(new VirtualServiceMatcherPolicy(isolatedListeners));
 builder.Services.AddSingleton<Yarp.ReverseProxy.Configuration.IProxyConfigFilter>(new VirtualServiceRouteFilter(isolatedListeners));
 builder.Services.AddReverseProxy()
@@ -4023,15 +4026,26 @@ app.MapReverseProxy(proxyPipeline =>
     proxyPipeline.Use(async (context, next) =>
     {
         var affinity = context.GetReverseProxyFeature().Cluster.Config.SessionAffinity;
-        if (affinity?.Enabled == true && affinity.Policy == ExpiringCookieAffinityPolicy.PolicyName &&
-            !context.Request.IsHttps)
+        if (affinity?.Enabled == true &&
+            (affinity.Policy == ExpiringCookieAffinityPolicy.PolicyName || SecureAffinityDraft.AdvancedPolicy(affinity.Policy)))
         {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            return;
+            if (!context.Request.IsHttps)
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+            if (affinity.Policy == SecureAffinityDraft.HeaderPolicy)
+                ExpiringHeaderAffinityPolicy.PrepareResponse(context,affinity.AffinityKeyName);
         }
         await next();
     });
     proxyPipeline.UseSessionAffinity();
+    proxyPipeline.Use(async (context,next) =>
+    {
+        foreach(var key in context.Request.Headers.Keys.Where(SecureAffinityDraft.ReservedHeader).ToArray())
+            context.Request.Headers.Remove(key);
+        await next();
+    });
     proxyPipeline.UseLoadBalancing();
     proxyPipeline.Use(async (context, next) =>
     {
