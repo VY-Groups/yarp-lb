@@ -228,7 +228,8 @@ public static class EngineConfigContract
             Str(listener["BalancingPolicy"], out var selectedPolicy);
             var primaryBackup = selectedPolicy == "PrimaryBackup";
             var latencyPolicy = selectedPolicy is "FastestResponse" or "Adaptive";
-            var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup" or "FastestResponse" or "Adaptive";
+            var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup" or "FastestResponse" or "Adaptive" ||
+                backends.Any(b=>b is JsonObject item && Num(item["MaxActiveFlows"],1,4096));
             if (listener.TryGetPropertyValue("SlowStartSeconds", out var slowStart) &&
                 !Num(slowStart,0,latencyPolicy ? 600 : 0)) return false;
             if ((primaryBackup || latencyPolicy) && ReferenceEquals(section, udp) &&
@@ -243,6 +244,7 @@ public static class EngineConfigContract
                 if (b is not JsonObject backend || !Ip(backend["Host"],out var backendIp) ||
                     !Num(backend["Port"],1,65535) ||
                     (backend.TryGetPropertyValue("Weight", out var weight) && !Num(weight,1,100)) ||
+                    (backend.TryGetPropertyValue("MaxActiveFlows",out var maxFlows) && !Num(maxFlows,0,4096)) ||
                     (backend["DrainNewConnections"] is not null &&
                      !Bool(backend["DrainNewConnections"]))) return false;
                 if (backend.TryGetPropertyValue("Priority", out var priority) &&

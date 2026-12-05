@@ -3,4 +3,5 @@
  <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup>
  <ItemGroup><Compile Include="../../engines/L4/L4SourceHash.cs" Link="L4SourceHash.cs" /></ItemGroup>
  <ItemGroup><Compile Include="../../engines/L4/L4LatencySample.cs" Link="L4LatencySample.cs" /></ItemGroup>
+ <ItemGroup><Compile Include="../../engines/L4/L4FlowCapacity.cs" Link="L4FlowCapacity.cs" /></ItemGroup>
 </Project>
