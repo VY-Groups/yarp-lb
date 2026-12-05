@@ -334,6 +334,9 @@ if (!OperatingSystem.IsLinux() || ec2Lab)
 var oidcPolicy = EnterpriseOidcPolicy.FromFile(Environment.GetEnvironmentVariable("GATEWAY_OIDC_CONFIG_FILE"));
 using var sharedOidcRevocation = SharedOidcRevocation.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_OIDC_REVOCATION_REDIS_FILE"), oidcPolicy);
+using var distributedHttpPersistence = DistributedHttpPersistence.FromFile(
+    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_FILE"),
+    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_SHA256"));
 using var externalAuditIntent = ExternalAuditIntent.FromEnvironment(
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_INTENT_URL"),
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_NODE_ID"),
@@ -4040,6 +4043,19 @@ app.MapReverseProxy(proxyPipeline =>
         }
         await next();
     });
+    if (distributedHttpPersistence is not null)
+        proxyPipeline.Use(async (context, next) =>
+        {
+            if (distributedHttpPersistence.Applies(context.GetReverseProxyFeature().Cluster.Config) &&
+                !await distributedHttpPersistence.SelectAsync(context))
+            {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                context.Response.Headers.CacheControl = "no-store";
+                GatewayOpenTelemetry.MarkLocalRejection(context, "distributed_persistence_unavailable");
+                return;
+            }
+            await next();
+        });
     proxyPipeline.UseSessionAffinity();
     proxyPipeline.Use(async (context,next) =>
     {
