@@ -225,6 +225,9 @@ function Invoke-ProtectedStage {
     }
     $allowed=@($trusted)
     if($roleSid){$allowed+=@($roleSid)}
+    # The controller creates authority-import with its own elevated user SID,
+    # in addition to SYSTEM and Administrators. Keep other destinations fixed.
+    if($parent -ieq (Join-Path $state 'controller\authority-import')){$allowed+=@($operator)}
     $parentAcl=Get-Acl -LiteralPath $parent
     if($parentAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw 'Untrusted staging destination owner'}
     foreach($rule in $parentAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
