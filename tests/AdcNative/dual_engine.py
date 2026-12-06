@@ -75,10 +75,10 @@ def wait(predicate,label,seconds=40):
         except (OSError,TimeoutError): pass
         time.sleep(.25)
     raise RuntimeError(label+" timed out")
-def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1",port=0):
+def bound(kind=socket.SOCK_STREAM,ip="127.0.0.1",port=0,exclusive=True):
     s=socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET,kind)
     try:
-        if windows:s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
+        if windows and exclusive:s.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
         s.bind((ip,port))
         return s
     except BaseException:
@@ -176,7 +176,16 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 run(["/usr/sbin/update-ca-certificates"],timeout=90)
         threading.Thread(target=echo_tcp,args=(tcp_backend,),daemon=True).start()
         threading.Thread(target=echo_udp,args=(udp_backend,),daemon=True).start()
-        threading.Thread(target=backend.serve_forever,daemon=True).start()
+        backend_thread=threading.Thread(target=backend.serve_forever,name="adc-shared-http-origin",daemon=True)
+        backend_thread.start()
+        # ExitStack closes before the shared-origin context, so stop and join
+        # serve_forever before its socket is closed and the interpreter exits.
+        def stop_backend():
+            backend.shutdown()
+            backend.server_close()
+            backend_thread.join(timeout=5)
+            if backend_thread.is_alive():raise RuntimeError("Shared HTTP origin did not stop")
+        resources.callback(stop_backend)
         def crypto(*args):run([openssl,*args])
         crypto("req","-new","-x509","-nodes","-newkey","rsa:3072","-days","7","-subj","/CN=ADC Disposable CA",
                "-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=keyCertSign,cRLSign",
@@ -1098,7 +1107,11 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             # A TCP-only ephemeral port can be excluded or occupied for UDP
             # on Windows. Retry allocation, never the deployment assertion.
             for _ in range(32):
-                with bound() as unavailable:
+                # Windows SO_EXCLUSIVEADDRUSE on a TCP reservation can
+                # prevent a UDP socket from binding the same numeric port.
+                # The fixture is loopback-only and needs no listener here;
+                # hold the unshared TCP bind plus exclusive UDP bind instead.
+                with bound(exclusive=False) as unavailable:
                     try:no_echo=bound(socket.SOCK_DGRAM,port=unavailable.getsockname()[1])
                     except OSError:continue
                     with no_echo:
