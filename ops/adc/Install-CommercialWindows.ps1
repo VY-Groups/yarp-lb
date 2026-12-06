@@ -442,40 +442,7 @@ try{
         [Console]::Error.WriteLine("ADC_WINDOWS_COMMISSION_REFUSED $commissionStage $reason")
         if($commissionStage -eq 'provision'){
             # Expose only the embedded script's line number, never raw child errors.
-            $location=[regex]::Match($_.ScriptStackTrace,'(?im)Provision-Identities\.ps1: line ([0-9]{1,4})\s*
-    }
-    throw
-}finally{
-    try{
-        if($scratch){
-            $deadline=[DateTime]::UtcNow.AddSeconds(30)
-            while(Test-Path -LiteralPath $scratch){
-                Assert-NoLinks $scratch
-                try{Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop}
-                catch{
-                    $cause=$_.Exception
-                    while($cause.InnerException){$cause=$cause.InnerException}
-                    if($cause -isnot [IO.IOException] -or [DateTime]::UtcNow -ge $deadline){throw}
-                    Start-Sleep -Milliseconds 250
-                }
-                if([DateTime]::UtcNow -ge $deadline -and (Test-Path -LiteralPath $scratch)){throw 'Verifier workspace cleanup unconfirmed'}
-            }
-        }
-    }finally{if($locked){$mutex.ReleaseMutex()};$mutex.Dispose()}
-}
-if($finalizing){
-    if($MigrationAction){Write-Output ('ADC_WINDOWS_SIGNED_MIGRATION '+$SourceCommit+' '+$migrationEvidence)}
-    elseif($RuntimeProof -eq 'reboot'){Write-Output ('ADC_WINDOWS_SIGNED_REBOOT_VERIFIED '+$SourceCommit+' '+$proof)}
-    elseif($RuntimeProof){Write-Output ('ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED '+$SourceCommit+' '+$RuntimeProof)}
-    else{Write-Output ('ADC_WINDOWS_SIGNED_INSTALL_FINALIZED '+$SourceCommit)}
-}
-elseif($binding){Write-Output ('ADC_WINDOWS_LICENSE_SCOPE_BOUND '+$ExpectedScope)}
-elseif($authority){
-    if($AuthorityAction -eq 'license-scope'){Write-Output $publicScope}
-    Write-Output ('ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE '+$AuthorityAction+$(if($AuthorityRole){' '+$AuthorityRole}else{''}))
-}
-else{Write-Output ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$SourceCommit)}
-)
+            $location=[regex]::Match($_.ScriptStackTrace,'(?im)Provision-Identities\.ps1: line ([0-9]{1,4})\s*$')
             if($location.Success){[Console]::Error.WriteLine('ADC_WINDOWS_PROVISION_LINE '+$location.Groups[1].Value)}
         }
     }
