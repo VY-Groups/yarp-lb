@@ -163,15 +163,29 @@ try{
     $signer=New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Disposable GatewayCore Setup '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
     Write-Output 'ADC_WINDOWS_PROGRESS certificate-create-complete'
     $signerFile=Join-Path $fixture 'setup-signer.cer'
+    $signerRootPath=Join-Path 'Cert:\LocalMachine\Root' $signer.Thumbprint
     try{
         Export-Certificate -Cert $signer -FilePath $signerFile | Out-Null
-        Write-Output 'ADC_WINDOWS_PROGRESS certutil-root-import-start'
+        # Use the same machine-store import as the native Windows fixture.
+        # The CurrentUser Root store can block on interactive confirmation.
+        Write-Output 'ADC_WINDOWS_PROGRESS machine-root-import-start'
         $certutil=Join-Path $env:WINDIR 'System32\certutil.exe'
-        $certutilOutput=@(& $certutil -user -addstore -f Root $signerFile 2>&1)
-        $certutilExit=$LASTEXITCODE
-        Write-Output ('ADC_WINDOWS_PROGRESS certutil-root-import-exit '+$certutilExit)
-        if($certutilExit -ne 0){throw ('Disposable signer trust import failed: '+($certutilOutput -join ' '))}
-        Write-Output 'ADC_WINDOWS_PROGRESS certutil-root-import-complete'
+        $importLog=Join-Path $fixture 'signer-import.log'
+        $importError=Join-Path $fixture 'signer-import-error.log'
+        $import=Start-Process -FilePath $certutil -ArgumentList @('-f','-addstore','Root',('"{0}"' -f $signerFile)) `
+            -RedirectStandardOutput $importLog -RedirectStandardError $importError -WindowStyle Hidden -PassThru
+        try{
+            if(-not $import.WaitForExit(30000)){
+                if(-not $import.HasExited){$import.Kill()}
+                throw 'Disposable signer machine-store import exceeded 30 seconds'
+            }
+            if($import.ExitCode -ne 0){
+                $details=Get-Content -LiteralPath @($importLog,$importError) -Tail 10
+                throw ('Disposable signer machine-store import failed ('+$import.ExitCode+'): '+($details -join ' '))
+            }
+        }finally{$import.Dispose()}
+        Must (Test-Path -LiteralPath $signerRootPath) 'Disposable signer missing from machine Root store'
+        Write-Output 'ADC_WINDOWS_PROGRESS machine-root-import-complete'
         Write-Output 'ADC_WINDOWS_PROGRESS authenticode-sign-start'
         $sig=Set-AuthenticodeSignature -FilePath $setup -Certificate $signer -HashAlgorithm SHA256
         Write-Output 'ADC_WINDOWS_PROGRESS authenticode-sign-complete'
@@ -246,8 +260,13 @@ try{
         }finally{Move-Item -LiteralPath $hidden -Destination $payload}
         Write-Output 'ADC_AUTHENTICODE_SINGLE_FILE_SETUP_COMMISSION_PASS'
     }finally{
-        Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$signer.Thumbprint) -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$signer.Thumbprint) -DeleteKey -ErrorAction SilentlyContinue
+        try{
+            if(Test-Path -LiteralPath $signerRootPath){
+                Remove-Item -LiteralPath $signerRootPath -Confirm:$false -ErrorAction Stop
+            }
+        }finally{
+            Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$signer.Thumbprint) -DeleteKey -ErrorAction Stop
+        }
     }
     & $verifier verify-installed-adc $install $env:GITHUB_SHA $trust $trustPin
     Must ($LASTEXITCODE -eq 0) 'Independent installed payload verification refused'
