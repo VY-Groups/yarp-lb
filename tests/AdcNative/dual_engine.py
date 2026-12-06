@@ -4,6 +4,7 @@ and exact HTTP/3/TCP/UDP. Commercial Linux acceptance also runs with distinct
 provisioned service identities and a controller-only Raft credential.
 """
 import contextlib
+import errno
 import hashlib
 import http.server
 import http.cookiejar
@@ -121,17 +122,29 @@ class Backend(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args):pass
 
 @contextlib.contextmanager
-def shared_http_udp_origin():
-    # Real HTTP and UDP origins at the same IPv4 endpoint. Use two native
-    # sockets rather than changing either engine's protocol acceptance.
-    for _ in range(32):
-        with http.server.ThreadingHTTPServer(("127.0.0.1",0),Backend) as server, socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as datagram:
-            if windows:datagram.setsockopt(socket.SOL_SOCKET,socket.SO_EXCLUSIVEADDRUSE,1)
-            try:datagram.bind(("127.0.0.1",server.server_port))
-            except OSError:continue
-            yield server,datagram
+def paired_origin(open_tcp):
+    # Letting the OS pick a TCP-only ephemeral port can land in a UDP
+    # exclusion range on Windows. Bind both transports to an explicit port
+    # outside the usual client range and keep both reservations open.
+    last_error=None
+    for _ in range(128):
+        port=20000+secrets.randbelow(10000)
+        with contextlib.ExitStack() as sockets:
+            try:
+                tcp=sockets.enter_context(open_tcp(port))
+                udp=sockets.enter_context(bound(socket.SOCK_DGRAM,port=port))
+            except OSError as exc:
+                winerror=getattr(exc,"winerror",None)
+                if exc.errno!=errno.EADDRINUSE and not (windows and winerror in (10013,10048)):
+                    raise
+                last_error=exc
+                continue
+            yield tcp,udp
             return
-    raise RuntimeError("Unable to reserve a shared HTTP/UDP origin")
+    raise RuntimeError("Unable to reserve a shared TCP/UDP loopback origin") from last_error
+
+def shared_http_udp_origin():
+    return paired_origin(lambda port:http.server.ThreadingHTTPServer(("127.0.0.1",port),Backend))
 
 # The Windows TEMP environment can contain an 8.3 short-name alias.
 # The independently pinned installer deliberately rejects noncanonical
@@ -1113,25 +1126,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         # A syntactically valid, synchronized but unavailable shared origin
         # must reach deployment and then restore the prior linked catalog.
         # Hold both transports to ensure no other process can respond.
-        @contextlib.contextmanager
-        def unavailable_shared_origin():
-            # Bind both transports before running the actual failure case.
-            # A TCP-only ephemeral port can be excluded or occupied for UDP
-            # on Windows. Retry allocation, never the deployment assertion.
-            for _ in range(32):
-                # Windows SO_EXCLUSIVEADDRUSE on a TCP reservation can
-                # prevent a UDP socket from binding the same numeric port.
-                # The fixture is loopback-only and needs no listener here;
-                # hold the unshared TCP bind plus exclusive UDP bind instead.
-                with bound(exclusive=False) as unavailable:
-                    try:no_echo=bound(socket.SOCK_DGRAM,port=unavailable.getsockname()[1])
-                    except OSError:continue
-                    with no_echo:
-                        yield unavailable.getsockname()[1]
-                        return
-            raise RuntimeError("Unable to reserve an unavailable dual-transport origin")
-        with unavailable_shared_origin() as unavailable_port:
-            shared_candidate(4,unavailable_port)
+        with paired_origin(lambda port:bound(port=port,exclusive=False)) as (unavailable_tcp,_):
+            shared_candidate(4,unavailable_tcp.getsockname()[1])
             invoke("rollback",8);verify_restored()
         print("ADC_NATIVE_SHARED_OBJECT_ROLLBACK_PASS",flush=True)
         for name,data in unlinked.items():(candidate/name).write_bytes(data)
