@@ -198,6 +198,19 @@ internal static class Setup
                     }
                 }
             }
+            if(child.ExitCode!=0&&args[0]=="stage")
+            {
+                foreach(var line in workerError.Split('\n'))
+                {
+                    var parts=line.Trim().Split(' ');
+                    if(parts is ["ADC_WINDOWS_STAGE_REFUSED", "source-owner" or "source-acl" or
+                        "destination-owner" or "destination-acl" or "input-pin" or "file-acl" or "input-exists" or "operation-refused"])
+                    {
+                        Console.Error.WriteLine(string.Join(' ',parts));
+                        break;
+                    }
+                }
+            }
             var expected=args[0] switch{
                 "verify-release"=>"ADC_RELEASE_PACKAGES_VERIFIED "+commit,
                 "upgrade-stage"=>"ADC_WINDOWS_EXCHANGE_PREPARED "+commit,
