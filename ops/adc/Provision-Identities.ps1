@@ -37,6 +37,23 @@ using System;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 public static class AdcVirtualServiceAccount {
+    private const uint ServiceQueryConfig = 0x0001;
+    private const uint ServiceChangeConfig = 0x0002;
+    private const uint ServiceConfigSidInfo = 5;
+    private const uint UnrestrictedSid = 1;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ServiceSidInfo {
+        public uint SidType;
+    }
+
+    [DllImport("advapi32.dll", EntryPoint="ChangeServiceConfig2W", SetLastError=true)]
+    private static extern bool ChangeServiceConfig2(IntPtr service, uint level, ref ServiceSidInfo info);
+
+    [DllImport("advapi32.dll", EntryPoint="QueryServiceConfig2W", SetLastError=true)]
+    private static extern bool QueryServiceConfig2(IntPtr service, uint level, out ServiceSidInfo info,
+        uint bufferSize, out uint bytesNeeded);
+
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
     private static extern IntPtr OpenSCManager(string machine,string database,uint access);
     [DllImport("advapi32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
@@ -51,9 +68,19 @@ public static class AdcVirtualServiceAccount {
         IntPtr manager=OpenSCManager(null,null,1);
         if(manager==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         try {
-            IntPtr service=OpenService(manager,name,2);
+            IntPtr service=OpenService(manager,name,ServiceQueryConfig|ServiceChangeConfig);
             if(service==IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
             try {
+                var sid = new ServiceSidInfo { SidType = UnrestrictedSid };
+                if(!ChangeServiceConfig2(service,ServiceConfigSidInfo,ref sid))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(),"Set ADC service SID type failed.");
+                ServiceSidInfo applied;
+                uint needed;
+                if(!QueryServiceConfig2(service,ServiceConfigSidInfo,out applied,
+                    (uint)Marshal.SizeOf(typeof(ServiceSidInfo)),out needed))
+                    throw new Win32Exception(Marshal.GetLastWin32Error(),"Read ADC service SID type failed.");
+                if(applied.SidType!=UnrestrictedSid)
+                    throw new InvalidOperationException("ADC service SID type readback differs.");
                 if(!ChangeServiceConfig(service,0xffffffff,0xffffffff,0xffffffff,null,null,IntPtr.Zero,
                     null,@"NT SERVICE\"+name,IntPtr.Zero,null))
                     throw new Win32Exception(Marshal.GetLastWin32Error());
@@ -121,9 +148,8 @@ try {
         # for the image path so legacy PowerShell quoting cannot strip it.
         New-Service -Name $entry.Name -BinaryPathName $entry.Binary -StartupType Disabled | Out-Null
         $created += $entry.Name
-        Invoke-ServiceCommand @('sidtype',$entry.Name,'unrestricted')
-        # Virtual accounts have no password. Pass a native NULL pointer,
-        # not a shell-encoded empty password (SCM returned ERROR_INVALID_SERVICE_ACCOUNT).
+        # Set and verify the SID type through SCM before assigning the virtual account.
+        # Virtual service accounts have no password and require a native NULL pointer.
         [AdcVirtualServiceAccount]::Assign($entry.Name)
 
     }
