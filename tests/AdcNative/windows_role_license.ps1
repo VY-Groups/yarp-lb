@@ -151,9 +151,22 @@ try{
     $setupDir=Join-Path $fixture 'setup'
     $sourceFile=Join-Path $fixture 'source.commit'
     [IO.File]::WriteAllText($sourceFile,$env:GITHUB_SHA,[Text.UTF8Encoding]::new($false))
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    function New-SetupPayloadArchive([string]$Directory,[string]$Archive){
+        # Windows PowerShell can emit backslashes through ZipFile.CreateFromDirectory.
+        # Setup requires canonical ZIP paths, so name every entry explicitly.
+        $zip=[IO.Compression.ZipFile]::Open($Archive,[IO.Compression.ZipArchiveMode]::Create)
+        try{
+            foreach($file in Get-ChildItem -LiteralPath $Directory -File -Recurse -Force){
+                $relative=$file.FullName.Substring($Directory.Length+1).Replace('\','/')
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zip,$file.FullName,$relative,[IO.Compression.CompressionLevel]::Optimal)|Out-Null
+            }
+        }finally{$zip.Dispose()}
+    }
     $archive=Join-Path $fixture 'signed-payload.zip'
-    [IO.Compression.ZipFile]::CreateFromDirectory($payload,$archive,[IO.Compression.CompressionLevel]::Optimal,$false)
+    New-SetupPayloadArchive $payload $archive
     Write-Output 'ADC_WINDOWS_PROGRESS setup-publish-start'
     Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$sourceFile","-p:SignedPayloadArchive=$archive",'-o',$setupDir)
     Write-Output 'ADC_WINDOWS_PROGRESS setup-publish-complete'
@@ -243,7 +256,7 @@ try{
         Write-Output 'ADC_PRODUCTION_SETUP_SIGNATURE_REFUSALS_PASS'
         if($twoVersion){
             $targetArchive=Join-Path $targetRoot 'signed-payload.zip'
-            [IO.Compression.ZipFile]::CreateFromDirectory($targetPayload,$targetArchive,[IO.Compression.CompressionLevel]::Optimal,$false)
+            New-SetupPayloadArchive $targetPayload $targetArchive
             $targetSetupDir=Join-Path $targetRoot 'setup'
             Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$targetSourceFile","-p:SignedPayloadArchive=$targetArchive",'-o',$targetSetupDir)
             $targetSetup=Join-Path $targetSetupDir 'GatewayCore-Commercial-Setup.exe'
