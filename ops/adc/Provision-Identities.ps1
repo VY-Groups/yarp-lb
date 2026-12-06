@@ -173,8 +173,12 @@ try {
     # Remove only registrations created by this attempt; preserve protected
     # state for review rather than recursively deleting customer data.
     foreach ($name in $created) {
-        & $sc delete $name | Out-Null
-        if ($LASTEXITCODE -ne 0) { Write-Warning 'Service registration cleanup incomplete' }
+        try {
+            Invoke-ServiceCommand @('delete',$name)
+        } catch {
+            Write-Warning "Cleanup could not remove ADC service registration: $name"
+        }
     }
+    # Preserve the original provisioning error even if SCM cleanup fails.
     throw
 }
