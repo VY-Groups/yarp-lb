@@ -177,7 +177,23 @@ internal static class Setup
             var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
             if(!child.WaitForExit(upgrading?1860000:900000))
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
-            var result=stdout.GetAwaiter().GetResult();_=stderr.GetAwaiter().GetResult();
+            var result=stdout.GetAwaiter().GetResult();
+            var workerError=stderr.GetAwaiter().GetResult();
+            if(child.ExitCode!=0&&args[0]=="commission")
+            {
+                // The worker may emit sensitive error context. Relay only a fixed stage and reason.
+                foreach(var line in workerError.Split('\n'))
+                {
+                    var parts=line.Trim().Split(' ');
+                    if(parts is ["ADC_WINDOWS_COMMISSION_REFUSED",
+                        "preflight" or "workspace" or "publish" or "verify-publication" or "provision" or "verify-commissioning",
+                        "acl-readback" or "acl-protection" or "service-identity" or "package-verifier" or "operation-refused"])
+                    {
+                        Console.Error.WriteLine(string.Join(' ',parts));
+                        break;
+                    }
+                }
+            }
             var expected=args[0] switch{
                 "verify-release"=>"ADC_RELEASE_PACKAGES_VERIFIED "+commit,
                 "upgrade-stage"=>"ADC_WINDOWS_EXCHANGE_PREPARED "+commit,

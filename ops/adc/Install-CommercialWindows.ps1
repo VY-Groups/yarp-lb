@@ -111,6 +111,8 @@ function Invoke-Verified([string]$Action,[string]$Path,[string]$Marker){
 $finalizing=$PSCmdlet.ParameterSetName -eq 'Finalize'
 $binding=$PSCmdlet.ParameterSetName -eq 'BindScope'
 $authority=$PSCmdlet.ParameterSetName -eq 'Authority'
+$commissioning=-not ($finalizing -or $binding -or $authority)
+$commissionStage='preflight'
 $ReleaseVerifier=Resolve-Local $ReleaseVerifier $false
 $ReleaseTrust=Resolve-Local $ReleaseTrust $false
 $inputs=@($ReleaseVerifier,$ReleaseTrust)
@@ -322,7 +324,7 @@ $scratch=$null
 try{
     try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true;throw 'Interrupted installation: reviewed recovery required'}
     if(-not $locked){throw 'Installation lock held'}
-    if(-not $finalizing -and -not $binding -and -not $authority){Assert-Fresh}
+    if($commissioning){Assert-Fresh;$commissionStage='workspace'}
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -414,9 +416,13 @@ try{
     }else{
         $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
         Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576
+        $commissionStage='publish'
         Invoke-Verified 'install-windows-adc' $Payload 'ADC_WINDOWS_RELEASE_INSTALLED'
+        $commissionStage='verify-publication'
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        $commissionStage='provision'
         & $pinnedProvision
+        $commissionStage='verify-commissioning'
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
         foreach($name in $names){
             $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -424,6 +430,18 @@ try{
                $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Commissioned service is not disabled/stopped under its dedicated identity'}
         }
     }
+}catch{
+    if($commissioning){
+        $reason=switch -Exact ($_.Exception.Message){
+            'ADC DACL readback differs' {'acl-readback'}
+            'ADC DACL not protected' {'acl-protection'}
+            'Unexpected registered account or startup state' {'service-identity'}
+            'Independent package verification failed' {'package-verifier'}
+            default {'operation-refused'}
+        }
+        [Console]::Error.WriteLine("ADC_WINDOWS_COMMISSION_REFUSED $commissionStage $reason")
+    }
+    throw
 }finally{
     try{
         if($scratch){
