@@ -170,18 +170,24 @@ try{
         # The CurrentUser Root store can block on interactive confirmation.
         Write-Output 'ADC_WINDOWS_PROGRESS machine-root-import-start'
         $certutil=Join-Path $env:WINDIR 'System32\certutil.exe'
-        $importLog=Join-Path $fixture 'signer-import.log'
-        $importError=Join-Path $fixture 'signer-import-error.log'
-        $import=Start-Process -FilePath $certutil -ArgumentList @('-f','-addstore','Root',('"{0}"' -f $signerFile)) `
-            -RedirectStandardOutput $importLog -RedirectStandardError $importError -WindowStyle Hidden -PassThru
+        $importInfo=[Diagnostics.ProcessStartInfo]::new()
+        $importInfo.FileName=$certutil
+        $importInfo.Arguments='-f -addstore Root "{0}"' -f $signerFile
+        $importInfo.UseShellExecute=$false
+        $importInfo.CreateNoWindow=$true
+        $importInfo.RedirectStandardOutput=$true
+        $importInfo.RedirectStandardError=$true
+        $import=[Diagnostics.Process]::Start($importInfo)
         try{
+            $output=$import.StandardOutput.ReadToEndAsync()
+            $errors=$import.StandardError.ReadToEndAsync()
             if(-not $import.WaitForExit(30000)){
                 if(-not $import.HasExited){$import.Kill()}
                 throw 'Disposable signer machine-store import exceeded 30 seconds'
             }
             if($import.ExitCode -ne 0){
-                $details=Get-Content -LiteralPath @($importLog,$importError) -Tail 10
-                throw ('Disposable signer machine-store import failed ('+$import.ExitCode+'): '+($details -join ' '))
+                $details=$output.GetAwaiter().GetResult()+' '+$errors.GetAwaiter().GetResult()
+                throw ('Disposable signer machine-store import failed ('+$import.ExitCode+'): '+$details.Trim())
             }
         }finally{$import.Dispose()}
         Must (Test-Path -LiteralPath $signerRootPath) 'Disposable signer missing from machine Root store'
