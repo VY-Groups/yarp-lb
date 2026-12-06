@@ -78,7 +78,10 @@ def local_smtp(root:Path,port_number:int):
                    "basicConstraints=critical,CA:FALSE\n"
                    f"crlDistributionPoints=URI:http://127.0.0.1:{crlport}/ca.crl\n")
     def openssl(*args):
-        subprocess.run(["openssl",*args],check=True,
+        import shutil
+        binary=shutil.which("openssl") or (r"C:\Program Files\Git\usr\bin\openssl.exe" if os.name=="nt" else None)
+        if not binary:raise RuntimeError("OpenSSL fixture tool unavailable")
+        subprocess.run([binary,*args],check=True,
                        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
     openssl("req","-x509","-newkey","rsa:3072","-nodes","-days","2",
             "-subj","/CN=Temporary GatewayCore CI CA",
@@ -97,7 +100,7 @@ def local_smtp(root:Path,port_number:int):
     ca_cfg.write_text(f"""[ca]
 default_ca = CA_default
 [CA_default]
-dir = {certdir}
+dir = "{certdir.as_posix()}"
 database = $dir/index.txt
 new_certs_dir = $dir/newcerts
 certificate = $dir/ca.pem

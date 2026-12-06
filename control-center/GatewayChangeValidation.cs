@@ -138,7 +138,8 @@ internal static class GatewayChangeValidation
             ("disabled","AdminDisabledDestinations"),
             (MonitorProfileRegistry.PayloadKey,MonitorProfileRegistry.StorageKey),
             (RealServerCatalog.PayloadKey,RealServerCatalog.StorageKey),
-            (ServiceGroupCatalog.PayloadKey,ServiceGroupCatalog.StorageKey)})
+            (ServiceGroupCatalog.PayloadKey,ServiceGroupCatalog.StorageKey),
+            (FleetAdcContract.CrossEnginePayloadKey,FleetAdcContract.CrossEngineStorageKey)})
             if(proxy.ContainsKey(storage))payload[key]=proxy[storage]?.DeepClone();
         var virtualIds=bundle.Plan.Entries.Where(x=>!AdcListenerPlan.IsL4(x)&&
             x.Id is not ("gateway-http" or "gateway-https" or "gateway-admin" or "gateway-metrics"))

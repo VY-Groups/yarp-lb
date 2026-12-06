@@ -71,6 +71,19 @@ internal static class AdcHostApprovalTests
             }
             policy.RequireOperation("node1",tx,1);
             Console.WriteLine("PASS: original protected approval remains valid");
+            var unchangedPlan=approval with { After=before.Identity with { L4ConfigSha256=new string('F',64) } };
+            var objectBytes=JsonSerializer.SerializeToUtf8Bytes(unchangedPlan,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            File.WriteAllBytes(path,objectBytes);
+            var objectPolicy=new AdcHostApproval(path,Convert.ToHexString(SHA256.HashData(objectBytes)));
+            objectPolicy.RequireOperation("node1",tx,1);
+            objectPolicy.RequireBundle(before);
+            var disguised=unchangedPlan with { After=unchangedPlan.After with { ManifestBytesSha256=new string('F',64) } };
+            var disguisedBytes=JsonSerializer.SerializeToUtf8Bytes(disguised,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            File.WriteAllBytes(path,disguisedBytes);
+            Reject(()=>new AdcHostApproval(path,Convert.ToHexString(SHA256.HashData(disguisedBytes))),
+                "same-socket approval refuses manifest substitution");
+            Console.WriteLine("PASS: independently pinned same-socket engine update");
+
         }
         finally{Directory.Delete(root,true);}
     }

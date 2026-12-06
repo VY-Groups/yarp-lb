@@ -1,0 +1,45 @@
+name: ADC commercial package verification
+on:
+  pull_request:
+    paths:
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
+      - 'src/GatewayCore.Licensing/**'
+      - 'src/CommercialEngine/**'
+      - 'control-center/**'
+      - 'engines/L4/**'
+      - 'tests/OfflineLicensing/**'
+      - 'tests/AdcNative/verify_release_packages.py'
+      - '.github/workflows/adc-release-package-verification.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
+      - 'src/GatewayCore.Licensing/**'
+      - 'src/CommercialEngine/**'
+      - 'control-center/**'
+      - 'engines/L4/**'
+      - 'tests/OfflineLicensing/**'
+      - 'tests/AdcNative/verify_release_packages.py'
+      - '.github/workflows/adc-release-package-verification.yml'
+permissions:
+  contents: read
+concurrency:
+  group: adc-release-package-verification-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python tests/AdcNative/verify_release_packages.py
