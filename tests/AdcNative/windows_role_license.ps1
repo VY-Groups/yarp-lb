@@ -162,17 +162,16 @@ try{
     Write-Output 'ADC_WINDOWS_PROGRESS certificate-create-start'
     $signer=New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Disposable GatewayCore Setup '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
     Write-Output 'ADC_WINDOWS_PROGRESS certificate-create-complete'
+    $signerFile=Join-Path $fixture 'setup-signer.cer'
     try{
-        # Add the disposable signer directly to the current-user Root store.
-        # Import-Certificate may invoke an interactive trust confirmation on
-        # hosted runners, which stalls this noninteractive acceptance job.
-        Write-Output 'ADC_WINDOWS_PROGRESS root-store-add-start'
-        $rootStore=[Security.Cryptography.X509Certificates.X509Store]::new('Root','CurrentUser')
-        try{
-            $rootStore.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-            $rootStore.Add($signer)
-        }finally{$rootStore.Close()}
-        Write-Output 'ADC_WINDOWS_PROGRESS root-store-add-complete'
+        Export-Certificate -Cert $signer -FilePath $signerFile | Out-Null
+        Write-Output 'ADC_WINDOWS_PROGRESS certutil-root-import-start'
+        $certutil=Join-Path $env:WINDIR 'System32\certutil.exe'
+        $certutilOutput=@(& $certutil -user -addstore -f Root $signerFile 2>&1)
+        $certutilExit=$LASTEXITCODE
+        Write-Output ('ADC_WINDOWS_PROGRESS certutil-root-import-exit '+$certutilExit)
+        if($certutilExit -ne 0){throw ('Disposable signer trust import failed: '+($certutilOutput -join ' '))}
+        Write-Output 'ADC_WINDOWS_PROGRESS certutil-root-import-complete'
         Write-Output 'ADC_WINDOWS_PROGRESS authenticode-sign-start'
         $sig=Set-AuthenticodeSignature -FilePath $setup -Certificate $signer -HashAlgorithm SHA256
         Write-Output 'ADC_WINDOWS_PROGRESS authenticode-sign-complete'
