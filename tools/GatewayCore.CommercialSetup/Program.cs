@@ -190,7 +190,11 @@ internal static class Setup
                         "acl-readback" or "acl-protection" or "service-identity" or "package-verifier" or "operation-refused"])
                     {
                         Console.Error.WriteLine(string.Join(' ',parts));
-                        break;
+                    }
+                    if(parts is ["ADC_WINDOWS_PROVISION_LINE",var sourceLine]&&sourceLine.Length<=4&&
+                        sourceLine.All(char.IsAsciiDigit)&&int.TryParse(sourceLine,out var lineNumber)&&lineNumber>0)
+                    {
+                        Console.Error.WriteLine($"ADC_WINDOWS_PROVISION_LINE {lineNumber}");
                     }
                 }
             }
