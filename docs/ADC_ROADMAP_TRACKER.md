@@ -1,5 +1,18 @@
 # ADC roadmap requirements tracker
 
+## Current development hold — 2026-12-06
+
+Owner direction: pause new ADC feature work until all PRs in the current queue are eligible for integration into `main`. Continue fixes, branch reconciliation, acceptance testing and independent review for those PRs. Keep the existing release freeze and merge protections in force.
+
+| Queue | Next gate |
+|---|---|
+| [#621](https://github.com/VY-Groups/yarp-lb/pull/621) → [#622](https://github.com/VY-Groups/yarp-lb/pull/622) → [#623](https://github.com/VY-Groups/yarp-lb/pull/623) | Complete review and signed Windows/Linux first-install, authentication-refusal rollback and actual reboot evidence on the applicable revisions. |
+| [#626](https://github.com/VY-Groups/yarp-lb/pull/626) → [#640](https://github.com/VY-Groups/yarp-lb/pull/640) | Verify both signed Windows jobs on #626 at `e335c6047a6c436e2af870245e3d97fb2148cbfa`, then reconcile #640 with the verified parent. The earlier Windows dual-engine run passed on `a53b3b0d`. |
+| [#629–#632](https://github.com/VY-Groups/yarp-lb/pull/629) | Current revisions have passing checks and approvals. Integrate in dependency order when the release freeze permits. |
+| [#633–#639](https://github.com/VY-Groups/yarp-lb/pull/633) → [#641–#644](https://github.com/VY-Groups/yarp-lb/pull/641) | Close outstanding findings, verify the feature acceptance and obtain approval for each current revision. Recheck the next branch against `main` after each predecessor merges. |
+
+A branch is eligible when its acceptance criteria are met, required checks pass on the commit under review, its approvals and review threads are clear, and its dependencies are integrated. Verify CI on `main` after each permitted merge. The sections below are historical snapshots; use live GitHub evidence before acting.
+
 Baseline: customer main 961b4385f68f535671c48de6d3b3d4fc03220542, frozen candidate run 46130189104 (33/33). The completed software candidate is not completion of broader ADC roadmap. Scope below follows the owner-directed order; no new runtime capability is implied by UI exposure. Physical and production acceptance is tracked only in #36.
 
 ## Phase 1 — ADC frontend redesign
