@@ -7,7 +7,7 @@ Owner direction: pause new ADC feature work until all PRs in the current queue a
 | Queue | Next gate |
 |---|---|
 | [#621](https://github.com/VY-Groups/yarp-lb/pull/621) → [#622](https://github.com/VY-Groups/yarp-lb/pull/622) → [#623](https://github.com/VY-Groups/yarp-lb/pull/623) | Complete review and signed Windows/Linux first-install, authentication-refusal rollback and actual reboot evidence on the applicable revisions. |
-| [#626](https://github.com/VY-Groups/yarp-lb/pull/626) → [#640](https://github.com/VY-Groups/yarp-lb/pull/640) | Verify both signed Windows jobs on #626 at `e335c6047a6c436e2af870245e3d97fb2148cbfa`, then reconcile #640 with the verified parent. The earlier Windows dual-engine run passed on `a53b3b0d`. |
+| [#626](https://github.com/VY-Groups/yarp-lb/pull/626) → [#640](https://github.com/VY-Groups/yarp-lb/pull/640) | Verify both signed Windows jobs on [the current #626 revision](https://github.com/VY-Groups/yarp-lb/pull/626/checks), then reconcile #640 with the verified parent. The Windows dual-engine run passed on `a53b3b0d`. Inspect #640’s Linux health acceptance refusal before approval. |
 | [#629–#632](https://github.com/VY-Groups/yarp-lb/pull/629) | Current revisions have passing checks and approvals. Integrate in dependency order when the release freeze permits. |
 | [#633–#639](https://github.com/VY-Groups/yarp-lb/pull/633) → [#641–#644](https://github.com/VY-Groups/yarp-lb/pull/641) | Close outstanding findings, verify the feature acceptance and obtain approval for each current revision. Recheck the next branch against `main` after each predecessor merges. |
 
