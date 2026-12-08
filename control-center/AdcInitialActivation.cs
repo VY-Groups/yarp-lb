@@ -206,7 +206,7 @@ internal sealed class AdcActivationHostPolicy(AdcHostApproval approval,Action re
     {
         require();approval.RequireBundle(bundle);
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(6));
-        var result=management.VerifyAsync(bundle,timeout.Token).GetAwaiter().GetResult();
+        var result=management.VerifyAsync(bundle,timeout.Token,propagateInitialRefusal:true).GetAwaiter().GetResult();
         require();return result;
     }
 }

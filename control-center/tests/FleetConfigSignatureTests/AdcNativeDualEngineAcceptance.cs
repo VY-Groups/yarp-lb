@@ -122,6 +122,15 @@ internal static class AdcNativeDualEngineAcceptance
             var observed=Read(config);
             var accepted=managementProof.VerifyAsync(observed,deadline.Token).GetAwaiter().GetResult();
             Must(accepted==expectAuthentication,"actual initial management scenario "+argument);
+            if(argument=="0")
+            {
+                // The read-only probe preserves its boolean refusal contract;
+                // an activation caller explicitly requests immediate rollback.
+                var definitive=false;
+                try{_ = managementProof.VerifyAsync(observed,deadline.Token,propagateInitialRefusal:true).GetAwaiter().GetResult();}
+                catch(AdcInitialManagementRefusal){definitive=true;}
+                Must(definitive,"pinned privacy mismatch is definitive for fenced activation");
+            }
             Console.WriteLine("ADC_INITIAL_MANAGEMENT_NATIVE_"+argument+"_PASS");
             return;
         }
