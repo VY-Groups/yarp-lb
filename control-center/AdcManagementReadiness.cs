@@ -71,7 +71,8 @@ internal sealed class AdcManagementReadiness
             Convert.ToHexString(SHA256.HashData(cert.GetRawCertData()))==serverPin;
         return handler;
     }
-    internal async Task<bool> VerifyAsync(AdcDeploymentBundle observed,CancellationToken cancellationToken)
+    internal async Task<bool> VerifyAsync(AdcDeploymentBundle observed,CancellationToken cancellationToken,
+        bool propagateInitialRefusal=false)
     {
         var admin=observed.Plan.Entries.Single(x=>x.Protocol=="ADMIN");
         var target=new UriBuilder("https",admin.Ip,admin.Port,"/admin/api/adc-deployment-readiness").Uri;
@@ -83,6 +84,8 @@ internal sealed class AdcManagementReadiness
             tokens=initialSession is null?credentials():
                 await initialSession.GetAsync(target,CreateHandler,cancellationToken);
         }
+        catch(AdcInitialManagementRefusal) when(!propagateInitialRefusal)
+        {return false;}
         catch(Exception ex) when(ex is IOException or HttpRequestException or InvalidDataException or OperationCanceledException)
         {return false;}
         var (session,privacy)=tokens;
