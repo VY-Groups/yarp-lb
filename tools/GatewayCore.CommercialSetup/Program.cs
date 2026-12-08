@@ -187,13 +187,29 @@ internal static class Setup
                     if(args[0]=="finalize"&&line is
                         "ADC_WINDOWS_FINALIZE_STAGE verify-release" or
                         "ADC_WINDOWS_FINALIZE_STAGE activate-controller" or
-                        "ADC_WINDOWS_FINALIZE_STAGE verify-final-release")
+                        "ADC_WINDOWS_FINALIZE_STAGE verify-final-release" or
+                        "ADC_INITIAL_STAGE controller-authority" or
+                        "ADC_INITIAL_STAGE controller-activation" or
+                        "ADC_INITIAL_STAGE stopped-preflight" or
+                        "ADC_INITIAL_STAGE fence-acquire" or
+                        "ADC_INITIAL_STAGE fence-confirmed" or
+                        "ADC_INITIAL_STAGE configuration-validation" or
+                        "ADC_INITIAL_STAGE start-l4" or
+                        "ADC_INITIAL_STAGE start-gateway" or
+                        "ADC_INITIAL_STAGE authenticated-readiness" or
+                        "ADC_INITIAL_STAGE verify-running" or
+                        "ADC_INITIAL_STAGE rollback-gateway" or
+                        "ADC_INITIAL_STAGE rollback-l4" or
+                        "ADC_INITIAL_STAGE publish-outcome" or
+                        "ADC_INITIAL_STAGE release-fence" or
+                        "ADC_INITIAL_STAGE controller-boot" or
+                        "ADC_INITIAL_STAGE controller-timeout")
                         Console.Error.WriteLine(line);
                 }
                 return captured.ToString();
             }
             var stderr=ReadWorkerError();
-            if(!child.WaitForExit(upgrading?1860000:900000))
+            if(!child.WaitForExit(upgrading?1860000:args[0]=="finalize"?420000:900000))
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
             var result=stdout.GetAwaiter().GetResult();
             var workerError=stderr.GetAwaiter().GetResult();

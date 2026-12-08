@@ -191,12 +191,15 @@ internal static class AdcCommercialCommissioning
                 Console.WriteLine("ADC_CONTROLLER_AUTHORITY_VERIFIED");
                 break;
             case ["--adc-controller","complete-initial-install",var installPolicy,var installDigest]:
+                Console.Error.WriteLine("ADC_INITIAL_STAGE controller-authority");
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                 {
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE controller-activation");
                     var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true);
                     if(activated!=0)return activated;
                     _=Scope(license);
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE controller-boot");
                     return AdcShippingOperator.Run(["--adc-deploy","enable-boot",installPolicy,installDigest],quorum,requireProvisioned:true);
                 }
             // Foreground periodic collector under the permanent controller

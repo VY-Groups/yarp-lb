@@ -351,7 +351,10 @@ internal static class AdcNativeDualEngineAcceptance
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
                 var output=finalizing||health||migrating?child.StandardOutput.ReadToEndAsync():null;
                 var migrationError=migrating?child.StandardError.ReadToEndAsync():null;
-                if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
+                // Allow the signed Setup and its inner controller to report their
+                // own bounded deadline/rollback before the harness kills the tree.
+                var operatorBudget=finalizing&&windows?450000:240000;
+                if(!child.WaitForExit(operatorBudget)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Shipping operator deadline expired; outcome unconfirmed.");}
                 if(output is not null)
                 {
                     var observed=output.GetAwaiter().GetResult();

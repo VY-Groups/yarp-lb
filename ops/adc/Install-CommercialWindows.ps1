@@ -176,13 +176,27 @@ function Invoke-Controller([string]$Arguments) {
     try{
         $stdout=$process.StandardOutput.ReadToEndAsync()
         $stderr=$process.StandardError.ReadToEndAsync()
-        if(-not $process.WaitForExit(240000)){
+        # Initial commissioning includes native service transitions, authenticated
+        # readiness and fenced rollback. Its supervisor must outlive this budget.
+        # Other controller commands retain their existing deadline.
+        $initial=$Arguments.StartsWith('--adc-controller complete-initial-install ',[StringComparison]::Ordinal)
+        $budget=if($initial){360000}else{240000}
+        $completed=$process.WaitForExit($budget)
+        if(-not $completed){
             $process.Kill();$process.WaitForExit()
-            throw 'Licensed finalization interrupted: reviewed controller recovery required'
         }
         $process.WaitForExit()
         $observed=$stdout.GetAwaiter().GetResult().Trim()
-        $null=$stderr.GetAwaiter().GetResult()
+        $errors=$stderr.GetAwaiter().GetResult()
+        if($initial){
+            # Only exact static stage labels cross the protected output boundary.
+            $allowed=@('ADC_INITIAL_STAGE controller-authority','ADC_INITIAL_STAGE controller-activation','ADC_INITIAL_STAGE stopped-preflight','ADC_INITIAL_STAGE fence-acquire','ADC_INITIAL_STAGE fence-confirmed','ADC_INITIAL_STAGE configuration-validation','ADC_INITIAL_STAGE start-l4','ADC_INITIAL_STAGE start-gateway','ADC_INITIAL_STAGE authenticated-readiness','ADC_INITIAL_STAGE verify-running','ADC_INITIAL_STAGE rollback-gateway','ADC_INITIAL_STAGE rollback-l4','ADC_INITIAL_STAGE publish-outcome','ADC_INITIAL_STAGE release-fence','ADC_INITIAL_STAGE controller-boot')
+            foreach($line in ($errors -split '\r?\n')){
+                if($allowed -ccontains $line){[Console]::Error.WriteLine($line)}
+            }
+            if(-not $completed){[Console]::Error.WriteLine('ADC_INITIAL_STAGE controller-timeout')}
+        }
+        if(-not $completed){throw 'Licensed finalization interrupted: reviewed controller recovery required'}
         if($process.ExitCode -ne 0){throw 'Licensed controller operation refused or incomplete'}
         return $observed
     }finally{$process.Dispose()}

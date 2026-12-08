@@ -74,6 +74,7 @@ internal sealed class AdcInitialActivation
         {
             // Durable terminal outcome before the CAS; repeat only the same
             // completion after a lost reply, not service starts or stops.
+            Console.Error.WriteLine("ADC_INITIAL_STAGE release-fence");
             transport.Release(a.Transaction,r.Epoch,r.Outcome);
             Save(a,r with {Released=true});
         }
@@ -116,10 +117,12 @@ internal sealed class AdcInitialActivation
                 // Read-only native preflight under the local lock. The actual
                 // host adapter requires a live fence for every observation and
                 // mutation; repeat stopped-state verification after acquisition.
+                Console.Error.WriteLine("ADC_INITIAL_STAGE stopped-preflight");
                 if(!stoppedPreflight()||readActive().Identity!=a.Before)
                     throw new InvalidOperationException("Exact stopped fresh-install baseline required.");
                 r=new(1,a.Transaction,approval.Digest,policyPin,scope,0,null,false);
                 Save(a,r,create:true);
+                Console.Error.WriteLine("ADC_INITIAL_STAGE fence-acquire");
                 epoch=transport.Acquire(a.Transaction,a.MinimumFenceEpoch);
             }
             else
@@ -130,6 +133,7 @@ internal sealed class AdcInitialActivation
             if(epoch<=a.MinimumFenceEpoch)throw new InvalidOperationException("Invalid activation fence epoch.");
             Require();
             if(r.Epoch==0){r=r with {Epoch=epoch};Save(a,r);}
+            Console.Error.WriteLine("ADC_INITIAL_STAGE fence-confirmed");
             string outcome="rolled-back";
             if(!recovery)
             {
@@ -138,12 +142,17 @@ internal sealed class AdcInitialActivation
                     if(!host.GatewayStopped()||!host.L4Stopped())throw new InvalidOperationException("Stopped baseline changed.");
                     var observed=readActive();
                     if(observed.Identity!=a.Before)throw new InvalidOperationException("Activation snapshot changed.");
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE configuration-validation");
                     host.ValidateShippingConfigurations(observed);
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE start-l4");
                     Require();host.StartL4();
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE start-gateway");
                     Require();host.StartGateway();
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE authenticated-readiness");
                     var ready=host.Probe(observed);
                     if(!ready.GatewayReady||!ready.L4Ready||readActive().Identity!=a.Before)
                         throw new InvalidOperationException("Exact runtime readiness not confirmed.");
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE verify-running");
                     verifyRunning();Require();
                     outcome="activated";
                 }
@@ -158,12 +167,15 @@ internal sealed class AdcInitialActivation
                 // unresolved receipt and recover the original owner later.
                 Require();
                 Exception? stopError=null;
+                Console.Error.WriteLine("ADC_INITIAL_STAGE rollback-gateway");
                 try{host.StopGateway();}catch(Exception ex){stopError=ex;}
+                Console.Error.WriteLine("ADC_INITIAL_STAGE rollback-l4");
                 Require();host.StopL4();Require();
                 if(stopError is not null||!host.GatewayStopped()||!host.L4Stopped())
                     throw new InvalidOperationException("Stopped baseline not restored.",stopError);
             }
             Require();
+            Console.Error.WriteLine("ADC_INITIAL_STAGE publish-outcome");
             r=r with {Outcome=outcome};
             Save(a,r);
             return Finish(a,r);
