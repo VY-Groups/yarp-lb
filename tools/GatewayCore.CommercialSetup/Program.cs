@@ -174,10 +174,77 @@ internal static class Setup
             if(args[0] is "bind-scope" or "authority" or "role" or "stage")
                 foreach(var arg in new[]{"-RoleLicenseScript",PathFor("role.ps1"),"-RoleLicenseSha256",role})info.ArgumentList.Add(arg);
             using var child=Process.Start(info)??throw new InvalidOperationException("Setup worker unavailable.");
-            var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
-            if(!child.WaitForExit(upgrading?1860000:900000))
+            var stdout=child.StandardOutput.ReadToEndAsync();
+            // Forward only fixed, non-sensitive progress markers as they arrive.
+            // Buffering all stderr until worker exit hides the blocked operation
+            // when an outer supervisor enforces its deadline.
+            async Task<string> ReadWorkerError()
+            {
+                var captured=new System.Text.StringBuilder();
+                while(await child.StandardError.ReadLineAsync() is { } line)
+                {
+                    captured.AppendLine(line);
+                    if(args[0]=="finalize"&&line is
+                        "ADC_WINDOWS_FINALIZE_STAGE verify-release" or
+                        "ADC_WINDOWS_FINALIZE_STAGE activate-controller" or
+                        "ADC_WINDOWS_FINALIZE_STAGE verify-final-release" or
+                        "ADC_INITIAL_STAGE controller-authority" or
+                        "ADC_INITIAL_STAGE controller-activation" or
+                        "ADC_INITIAL_STAGE stopped-preflight" or
+                        "ADC_INITIAL_STAGE fence-acquire" or
+                        "ADC_INITIAL_STAGE fence-confirmed" or
+                        "ADC_INITIAL_STAGE configuration-validation" or
+                        "ADC_INITIAL_STAGE start-l4" or
+                        "ADC_INITIAL_STAGE start-gateway" or
+                        "ADC_INITIAL_STAGE authenticated-readiness" or
+                        "ADC_INITIAL_STAGE verify-running" or
+                        "ADC_INITIAL_STAGE rollback-gateway" or
+                        "ADC_INITIAL_STAGE rollback-l4" or
+                        "ADC_INITIAL_STAGE publish-outcome" or
+                        "ADC_INITIAL_STAGE release-fence" or
+                        "ADC_INITIAL_STAGE controller-boot" or
+                        "ADC_INITIAL_STAGE controller-timeout")
+                        Console.Error.WriteLine(line);
+                }
+                return captured.ToString();
+            }
+            var stderr=ReadWorkerError();
+            if(!child.WaitForExit(upgrading?1860000:args[0]=="finalize"?420000:900000))
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
-            var result=stdout.GetAwaiter().GetResult();_=stderr.GetAwaiter().GetResult();
+            var result=stdout.GetAwaiter().GetResult();
+            var workerError=stderr.GetAwaiter().GetResult();
+            if(child.ExitCode!=0&&args[0]=="commission")
+            {
+                // The worker may emit sensitive error context. Relay only a fixed stage and reason.
+                foreach(var line in workerError.Split('\n'))
+                {
+                    var parts=line.Trim().Split(' ');
+                    if(parts is ["ADC_WINDOWS_COMMISSION_REFUSED",
+                        "preflight" or "workspace" or "publish" or "verify-publication" or "provision" or "verify-commissioning",
+                        "acl-readback" or "acl-protection" or "service-identity" or "package-verifier" or "operation-refused"])
+                    {
+                        Console.Error.WriteLine(string.Join(' ',parts));
+                    }
+                    if(parts is ["ADC_WINDOWS_PROVISION_LINE",var sourceLine]&&sourceLine.Length<=4&&
+                        sourceLine.All(char.IsAsciiDigit)&&int.TryParse(sourceLine,out var lineNumber)&&lineNumber>0)
+                    {
+                        Console.Error.WriteLine($"ADC_WINDOWS_PROVISION_LINE {lineNumber}");
+                    }
+                }
+            }
+            if(child.ExitCode!=0&&args[0]=="stage")
+            {
+                foreach(var line in workerError.Split('\n'))
+                {
+                    var parts=line.Trim().Split(' ');
+                    if(parts is ["ADC_WINDOWS_STAGE_REFUSED", "source-owner" or "source-acl" or
+                        "destination-owner" or "destination-acl" or "input-pin" or "file-acl" or "input-exists" or "operation-refused"])
+                    {
+                        Console.Error.WriteLine(string.Join(' ',parts));
+                        break;
+                    }
+                }
+            }
             var expected=args[0] switch{
                 "verify-release"=>"ADC_RELEASE_PACKAGES_VERIFIED "+commit,
                 "upgrade-stage"=>"ADC_WINDOWS_EXCHANGE_PREPARED "+commit,

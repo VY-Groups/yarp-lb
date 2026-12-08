@@ -111,6 +111,8 @@ function Invoke-Verified([string]$Action,[string]$Path,[string]$Marker){
 $finalizing=$PSCmdlet.ParameterSetName -eq 'Finalize'
 $binding=$PSCmdlet.ParameterSetName -eq 'BindScope'
 $authority=$PSCmdlet.ParameterSetName -eq 'Authority'
+$commissioning=-not ($finalizing -or $binding -or $authority)
+$commissionStage='preflight'
 $ReleaseVerifier=Resolve-Local $ReleaseVerifier $false
 $ReleaseTrust=Resolve-Local $ReleaseTrust $false
 $inputs=@($ReleaseVerifier,$ReleaseTrust)
@@ -174,16 +176,38 @@ function Invoke-Controller([string]$Arguments) {
     try{
         $stdout=$process.StandardOutput.ReadToEndAsync()
         $stderr=$process.StandardError.ReadToEndAsync()
-        if(-not $process.WaitForExit(240000)){
+        # Initial commissioning includes native service transitions, authenticated
+        # readiness and fenced rollback. Its supervisor must outlive this budget.
+        # Other controller commands retain their existing deadline.
+        $initial=$Arguments.StartsWith('--adc-controller complete-initial-install ',[StringComparison]::Ordinal)
+        $budget=if($initial){360000}else{240000}
+        $completed=$process.WaitForExit($budget)
+        if(-not $completed){
             $process.Kill();$process.WaitForExit()
-            throw 'Licensed finalization interrupted: reviewed controller recovery required'
         }
         $process.WaitForExit()
         $observed=$stdout.GetAwaiter().GetResult().Trim()
-        $null=$stderr.GetAwaiter().GetResult()
+        $errors=$stderr.GetAwaiter().GetResult()
+        if($initial){
+            # Only exact static stage labels cross the protected output boundary.
+            $allowed=@('ADC_INITIAL_STAGE controller-authority','ADC_INITIAL_STAGE controller-activation','ADC_INITIAL_STAGE stopped-preflight','ADC_INITIAL_STAGE fence-acquire','ADC_INITIAL_STAGE fence-confirmed','ADC_INITIAL_STAGE configuration-validation','ADC_INITIAL_STAGE start-l4','ADC_INITIAL_STAGE start-gateway','ADC_INITIAL_STAGE authenticated-readiness','ADC_INITIAL_STAGE verify-running','ADC_INITIAL_STAGE rollback-gateway','ADC_INITIAL_STAGE rollback-l4','ADC_INITIAL_STAGE publish-outcome','ADC_INITIAL_STAGE release-fence','ADC_INITIAL_STAGE controller-boot')
+            foreach($line in ($errors -split '\r?\n')){
+                if($allowed -ccontains $line){[Console]::Error.WriteLine($line)}
+            }
+            if(-not $completed){[Console]::Error.WriteLine('ADC_INITIAL_STAGE controller-timeout')}
+        }
+        if(-not $completed){throw 'Licensed finalization interrupted: reviewed controller recovery required'}
         if($process.ExitCode -ne 0){throw 'Licensed controller operation refused or incomplete'}
         return $observed
     }finally{$process.Dispose()}
+}
+function Get-DaclBytes([Security.AccessControl.FileSecurity]$Security) {
+    $raw=[Security.AccessControl.RawSecurityDescriptor]::new($Security.GetSecurityDescriptorBinaryForm(),0)
+    $dacl=$raw.DiscretionaryAcl
+    if($null -eq $dacl){throw 'Staged file DACL absent'}
+    $bytes=[byte[]]::new($dacl.BinaryLength)
+    $dacl.GetBinaryForm($bytes,0)
+    return [Convert]::ToBase64String($bytes)
 }
 function Invoke-ProtectedStage {
     $roleSid=$null
@@ -215,6 +239,9 @@ function Invoke-ProtectedStage {
     }
     $allowed=@($trusted)
     if($roleSid){$allowed+=@($roleSid)}
+    # The controller creates authority-import with its own elevated user SID,
+    # in addition to SYSTEM and Administrators. Keep other destinations fixed.
+    if($parent -ieq (Join-Path $state 'controller\authority-import')){$allowed+=@($operator)}
     $parentAcl=Get-Acl -LiteralPath $parent
     if($parentAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw 'Untrusted staging destination owner'}
     foreach($rule in $parentAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
@@ -239,7 +266,7 @@ function Invoke-ProtectedStage {
         Set-Acl -LiteralPath $temporary -AclObject $acl
         $actual=Get-Acl -LiteralPath $temporary
         if(-not $actual.AreAccessRulesProtected -or $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or
-            $actual.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ne $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)){
+            (Get-DaclBytes $actual) -cne (Get-DaclBytes $acl)){
             throw 'Staged file protection readback differs'
         }
         if((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -cne $AuthorityPin){throw 'Staged input digest differs'}
@@ -322,7 +349,7 @@ $scratch=$null
 try{
     try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true;throw 'Interrupted installation: reviewed recovery required'}
     if(-not $locked){throw 'Installation lock held'}
-    if(-not $finalizing -and -not $binding -and -not $authority){Assert-Fresh}
+    if($commissioning){Assert-Fresh;$commissionStage='workspace'}
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -345,6 +372,7 @@ try{
     Copy-Pinned $ReleaseVerifier $pinnedVerifier $VerifierSha256 536870912
     Copy-Pinned $ReleaseTrust $pinnedTrust $ReleaseTrustSha256 16384
     if($finalizing){
+        [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE verify-release')
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
         if($RuntimeProof -and $MigrationAction){throw 'Select exactly one controller operation'}
         if($MigrationAction){
@@ -362,7 +390,11 @@ try{
                 $proof=Invoke-Controller ('--adc-controller verify-runtime-{0} "{1}" {2}' -f $RuntimeProof,$Policy,$PolicySha256)
                 if($proof -cne ('ADC_LICENSED_RUNTIME_VERIFIED '+$RuntimeProof)){throw 'Licensed runtime proof evidence absent'}
             }
-        }else{Invoke-LicensedFinalization}
+        }else{
+            [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE activate-controller')
+            Invoke-LicensedFinalization
+        }
+        [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE verify-final-release')
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
     }elseif($binding){
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
@@ -379,7 +411,22 @@ try{
         }
         Assert-DisabledRoles
         if($AuthorityAction -eq 'stage'){
-            Invoke-ProtectedStage
+            try{Invoke-ProtectedStage}
+            catch{
+                $reason=switch -Exact ($_.Exception.Message){
+                    'Untrusted staging source owner' {'source-owner'}
+                    'External staging source is not private' {'source-acl'}
+                    'Untrusted staging destination owner' {'destination-owner'}
+                    'Unprotected staging destination' {'destination-acl'}
+                    'Independent release authority digest mismatch' {'input-pin'}
+                    'Staged file protection readback differs' {'file-acl'}
+                    'Staged file DACL absent' {'file-acl'}
+                    'Existing commissioning input refused' {'input-exists'}
+                    default {'operation-refused'}
+                }
+                [Console]::Error.WriteLine("ADC_WINDOWS_STAGE_REFUSED $reason")
+                throw
+            }
         }elseif($roleAction){
             $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
             Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
@@ -414,9 +461,13 @@ try{
     }else{
         $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
         Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576
+        $commissionStage='publish'
         Invoke-Verified 'install-windows-adc' $Payload 'ADC_WINDOWS_RELEASE_INSTALLED'
+        $commissionStage='verify-publication'
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        $commissionStage='provision'
         & $pinnedProvision
+        $commissionStage='verify-commissioning'
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
         foreach($name in $names){
             $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -424,6 +475,23 @@ try{
                $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Commissioned service is not disabled/stopped under its dedicated identity'}
         }
     }
+}catch{
+    if($commissioning){
+        $reason=switch -Exact ($_.Exception.Message){
+            'ADC DACL readback differs' {'acl-readback'}
+            'ADC DACL not protected' {'acl-protection'}
+            'Unexpected registered account or startup state' {'service-identity'}
+            'Independent package verification failed' {'package-verifier'}
+            default {'operation-refused'}
+        }
+        [Console]::Error.WriteLine("ADC_WINDOWS_COMMISSION_REFUSED $commissionStage $reason")
+        if($commissionStage -eq 'provision'){
+            # Expose only the embedded script's line number, never raw child errors.
+            $location=[regex]::Match($_.ScriptStackTrace,'(?im)Provision-Identities\.ps1: line ([0-9]{1,4})\s*$')
+            if($location.Success){[Console]::Error.WriteLine('ADC_WINDOWS_PROVISION_LINE '+$location.Groups[1].Value)}
+        }
+    }
+    throw
 }finally{
     try{
         if($scratch){

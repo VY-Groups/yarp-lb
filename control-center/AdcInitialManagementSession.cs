@@ -5,6 +5,14 @@ using System.Text.Json;
 // Initial activation only. Uses existing isolated pinned mTLS management
 // APIs, real authentication, CSRF and an independently acknowledged policy
 // revision. No synthetic authentication ticket or OTP/SSO bypass.
+// A definitive refusal from the pinned management endpoint is not a
+// startup readiness retry. Propagate it to the activation coordinator,
+// which must restore the stopped baseline under the original fence.
+internal sealed class AdcInitialManagementRefusal : Exception
+{
+    internal AdcInitialManagementRefusal() : base("Pinned initial management approval refused.") {}
+}
+
 internal sealed class AdcInitialManagementSession
 {
     internal sealed record ApprovedInput(string Username,string Password,string Email,string PrivacyVersion);
@@ -52,14 +60,16 @@ internal sealed class AdcInitialManagementSession
         }
         var session=await Call(HttpMethod.Get,"/admin/api/session");
         if(!session.TryGetProperty("initialized",out var initialized)||initialized.ValueKind is not (JsonValueKind.True or JsonValueKind.False)||
-            !session.TryGetProperty("privacyVersion",out var version)||version.GetString()!=approved.PrivacyVersion)
-            throw new InvalidDataException("Management state or privacy revision differs from approval.");
+            !session.TryGetProperty("privacyVersion",out var version)||version.ValueKind!=JsonValueKind.String)
+            throw new InvalidDataException("Management state or privacy revision unavailable.");
+        if(version.GetString()!=approved.PrivacyVersion)
+            throw new AdcInitialManagementRefusal();
         // Never create a second account. Existing installations must
         // authenticate with their real password and current auth requirements.
         var result=await Call(HttpMethod.Post,initialized.GetBoolean()?"/admin/api/login":"/admin/api/bootstrap",
             new{username=approved.Username,password=approved.Password,email=approved.Email,provider="local"});
         if(!result.TryGetProperty("authenticated",out var authenticated)||authenticated.ValueKind!=JsonValueKind.True)
-            throw new InvalidDataException("Interactive authentication required; no installer bypass.");
+            throw new AdcInitialManagementRefusal();
         session=await Call(HttpMethod.Get,"/admin/api/session");
         if(!session.TryGetProperty("authenticated",out authenticated)||authenticated.ValueKind!=JsonValueKind.True||
             session.GetProperty("username").GetString()!=approved.Username||

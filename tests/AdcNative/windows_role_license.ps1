@@ -151,9 +151,22 @@ try{
     $setupDir=Join-Path $fixture 'setup'
     $sourceFile=Join-Path $fixture 'source.commit'
     [IO.File]::WriteAllText($sourceFile,$env:GITHUB_SHA,[Text.UTF8Encoding]::new($false))
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    function New-SetupPayloadArchive([string]$Directory,[string]$Archive){
+        # Windows PowerShell can emit backslashes through ZipFile.CreateFromDirectory.
+        # Setup requires canonical ZIP paths, so name every entry explicitly.
+        $zip=[IO.Compression.ZipFile]::Open($Archive,[IO.Compression.ZipArchiveMode]::Create)
+        try{
+            foreach($file in Get-ChildItem -LiteralPath $Directory -File -Recurse -Force){
+                $relative=$file.FullName.Substring($Directory.Length+1).Replace('\','/')
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zip,$file.FullName,$relative,[IO.Compression.CompressionLevel]::Optimal)|Out-Null
+            }
+        }finally{$zip.Dispose()}
+    }
     $archive=Join-Path $fixture 'signed-payload.zip'
-    [IO.Compression.ZipFile]::CreateFromDirectory($payload,$archive,[IO.Compression.CompressionLevel]::Optimal,$false)
+    New-SetupPayloadArchive $payload $archive
     Write-Output 'ADC_WINDOWS_PROGRESS setup-publish-start'
     Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$sourceFile","-p:SignedPayloadArchive=$archive",'-o',$setupDir)
     Write-Output 'ADC_WINDOWS_PROGRESS setup-publish-complete'
@@ -163,15 +176,35 @@ try{
     $signer=New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Disposable GatewayCore Setup '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
     Write-Output 'ADC_WINDOWS_PROGRESS certificate-create-complete'
     $signerFile=Join-Path $fixture 'setup-signer.cer'
+    $signerRootPath=Join-Path 'Cert:\LocalMachine\Root' $signer.Thumbprint
     try{
         Export-Certificate -Cert $signer -FilePath $signerFile | Out-Null
-        Write-Output 'ADC_WINDOWS_PROGRESS certutil-root-import-start'
+        # Use the same machine-store import as the native Windows fixture.
+        # The CurrentUser Root store can block on interactive confirmation.
+        Write-Output 'ADC_WINDOWS_PROGRESS machine-root-import-start'
         $certutil=Join-Path $env:WINDIR 'System32\certutil.exe'
-        $certutilOutput=@(& $certutil -user -addstore -f Root $signerFile 2>&1)
-        $certutilExit=$LASTEXITCODE
-        Write-Output ('ADC_WINDOWS_PROGRESS certutil-root-import-exit '+$certutilExit)
-        if($certutilExit -ne 0){throw ('Disposable signer trust import failed: '+($certutilOutput -join ' '))}
-        Write-Output 'ADC_WINDOWS_PROGRESS certutil-root-import-complete'
+        $importInfo=[Diagnostics.ProcessStartInfo]::new()
+        $importInfo.FileName=$certutil
+        $importInfo.Arguments='-f -addstore Root "{0}"' -f $signerFile
+        $importInfo.UseShellExecute=$false
+        $importInfo.CreateNoWindow=$true
+        $importInfo.RedirectStandardOutput=$true
+        $importInfo.RedirectStandardError=$true
+        $import=[Diagnostics.Process]::Start($importInfo)
+        try{
+            $output=$import.StandardOutput.ReadToEndAsync()
+            $errors=$import.StandardError.ReadToEndAsync()
+            if(-not $import.WaitForExit(30000)){
+                if(-not $import.HasExited){$import.Kill()}
+                throw 'Disposable signer machine-store import exceeded 30 seconds'
+            }
+            if($import.ExitCode -ne 0){
+                $details=$output.GetAwaiter().GetResult()+' '+$errors.GetAwaiter().GetResult()
+                throw ('Disposable signer machine-store import failed ('+$import.ExitCode+'): '+$details.Trim())
+            }
+        }finally{$import.Dispose()}
+        Must (Test-Path -LiteralPath $signerRootPath) 'Disposable signer missing from machine Root store'
+        Write-Output 'ADC_WINDOWS_PROGRESS machine-root-import-complete'
         Write-Output 'ADC_WINDOWS_PROGRESS authenticode-sign-start'
         $sig=Set-AuthenticodeSignature -FilePath $setup -Certificate $signer -HashAlgorithm SHA256
         Write-Output 'ADC_WINDOWS_PROGRESS authenticode-sign-complete'
@@ -223,7 +256,7 @@ try{
         Write-Output 'ADC_PRODUCTION_SETUP_SIGNATURE_REFUSALS_PASS'
         if($twoVersion){
             $targetArchive=Join-Path $targetRoot 'signed-payload.zip'
-            [IO.Compression.ZipFile]::CreateFromDirectory($targetPayload,$targetArchive,[IO.Compression.CompressionLevel]::Optimal,$false)
+            New-SetupPayloadArchive $targetPayload $targetArchive
             $targetSetupDir=Join-Path $targetRoot 'setup'
             Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$targetSourceFile","-p:SignedPayloadArchive=$targetArchive",'-o',$targetSetupDir)
             $targetSetup=Join-Path $targetSetupDir 'GatewayCore-Commercial-Setup.exe'
@@ -246,8 +279,13 @@ try{
         }finally{Move-Item -LiteralPath $hidden -Destination $payload}
         Write-Output 'ADC_AUTHENTICODE_SINGLE_FILE_SETUP_COMMISSION_PASS'
     }finally{
-        Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$signer.Thumbprint) -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$signer.Thumbprint) -DeleteKey -ErrorAction SilentlyContinue
+        try{
+            if(Test-Path -LiteralPath $signerRootPath){
+                Remove-Item -LiteralPath $signerRootPath -Confirm:$false -ErrorAction Stop
+            }
+        }finally{
+            Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$signer.Thumbprint) -DeleteKey -ErrorAction Stop
+        }
     }
     & $verifier verify-installed-adc $install $env:GITHUB_SHA $trust $trustPin
     Must ($LASTEXITCODE -eq 0) 'Independent installed payload verification refused'
