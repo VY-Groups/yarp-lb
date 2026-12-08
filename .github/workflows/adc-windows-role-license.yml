@@ -1,33 +1,13 @@
 name: ADC signed Windows role license acceptance
+# Full acceptance is intentionally manual and requires a disposable dedicated VM.
+# A missing run is NOT a pass; exact-source evidence is a release gate.
 on:
-  pull_request:
-    paths:
-      - 'control-center/**'
-      - 'tools/GatewayCore.CommercialSetup/**'
-      - 'engines/L4/**'
-      - 'src/**'
-      - 'ops/adc/**'
-      - 'tests/AdcNative/**'
-      - 'tests/E2E/real_smtp_otp.py'
-      - 'tests/OfflineLicensing/**'
-      - '.github/workflows/adc-windows-role-license.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'control-center/**'
-      - 'tools/GatewayCore.CommercialSetup/**'
-      - 'engines/L4/**'
-      - 'src/**'
-      - 'ops/adc/**'
-      - 'tests/AdcNative/**'
-      - 'tests/E2E/real_smtp_otp.py'
-      - 'tests/OfflineLicensing/**'
-      - '.github/workflows/adc-windows-role-license.yml'
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
   signed-scm-dpapi:
-    runs-on: windows-2022
+    runs-on: [self-hosted, Windows, X64, gatewaycore-disposable-acceptance]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
@@ -41,6 +21,6 @@ jobs:
         run: dotnet run --project tests/AdcNative/SetupArchiveTests/SetupArchiveTests.csproj -c Release
       - name: Install pinned disposable SMTP fixture
         run: python -m pip install aiosmtpd==1.4.6
-      - name: Build and exercise independently signed commercial SCM payloads
+      - name: Exercise signed commercial SCM payloads on dedicated Windows VM
         shell: powershell
         run: .\tests\AdcNative\windows_role_license.ps1
