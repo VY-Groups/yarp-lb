@@ -142,6 +142,25 @@ internal static class AdcInitialActivationTests
     }
     internal static void Run()
     {
+        int dataCalls=0,isolationCalls=0;
+        (bool GatewayReady,bool L4Ready) Data(){dataCalls++;return(true,true);}
+        bool Isolation(){isolationCalls++;return true;}
+        bool definitive=false;
+        try
+        {
+            _=AdcNativeHostLifecycle.ProbeApplications(()=>throw new AdcInitialManagementRefusal(),Data,Isolation);
+        }
+        catch(AdcInitialManagementRefusal){definitive=true;}
+        Must(definitive&&dataCalls==0&&isolationCalls==0,
+            "pinned management refusal propagates before data and QUIC probes");
+        Must(AdcNativeHostLifecycle.ProbeApplications(()=>false,Data,Isolation)==(false,false)&&
+            dataCalls==0&&isolationCalls==0,"unconfirmed management cannot establish readiness");
+        Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,()=> (true,false),Isolation)==(false,false)&&
+            isolationCalls==0,"failed L4 data probe cannot establish readiness");
+        Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,Data,()=>false)==(false,false),
+            "failed QUIC isolation cannot establish readiness");
+        Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,Data,Isolation)==(true,true)&&
+            dataCalls==2&&isolationCalls==1,"positive readiness requires management, data and isolation");
         foreach(var scenario in new[]{"success","startup","readiness","management-refusal","partition","lost-acquire","lost-release"})
         {
             var root=Path.Combine(Path.GetTempPath(),"adc-initial-test-"+Guid.NewGuid().ToString("N"));

@@ -75,28 +75,61 @@ internal sealed class AdcNativeHostLifecycle : IAdcHostLifecycle
     private (bool GatewayReady,bool L4Ready) ProbeOnce(AdcDeploymentBundle observed)
     {
         RequireAuthority();
-        if(gateway.IsStopped()||l4.IsStopped())return(false,false);
+        // RunningIdentity independently checks the pinned SCM definition,
+        // actual principal, process and PID twice. A separate stopped-state
+        // query only repeats the same expensive fenced native inspection.
+        Console.Error.WriteLine("ADC_INITIAL_STAGE readiness-process");
         var g=gateway.RunningIdentity();
         var l=l4.RunningIdentity();
         if(g.Pid==l.Pid)throw new InvalidOperationException("Independent engine processes required.");
         var gatewayRows=observed.Plan.Entries.Where(x=>!AdcListenerPlan.IsL4(x)).ToArray();
         var l4Rows=observed.Plan.Entries.Where(AdcListenerPlan.IsL4).ToArray();
+        Console.Error.WriteLine("ADC_INITIAL_STAGE readiness-sockets");
         AdcSocketOwnership.Require(g,gatewayRows);
         AdcSocketOwnership.Require(l,l4Rows);
-        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var probes=policy.ReadinessFor(observed);
-        var result=probes.VerifyAsync(observed.Plan,deadline.Token).GetAwaiter().GetResult();
-        var management=policy.VerifyManagement(observed);
-        using var isolationDeadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        var isolation=result.GatewayReady&&management&&
-            probes.VerifyQuicManagementIsolationAsync(observed.Plan,isolationDeadline.Token).GetAwaiter().GetResult();
+        var result=ProbeApplications(
+            ()=>
+            {
+                Console.Error.WriteLine("ADC_INITIAL_STAGE readiness-management");
+                return policy.VerifyManagement(observed);
+            },
+            ()=>
+            {
+                Console.Error.WriteLine("ADC_INITIAL_STAGE readiness-data");
+                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                return probes.VerifyAsync(observed.Plan,deadline.Token).GetAwaiter().GetResult();
+            },
+            ()=>
+            {
+                Console.Error.WriteLine("ADC_INITIAL_STAGE readiness-isolation");
+                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                return probes.VerifyQuicManagementIsolationAsync(observed.Plan,deadline.Token).GetAwaiter().GetResult();
+            });
         RequireAuthority();
+        // Failed probes cannot establish a positive deployment receipt.
+        // Avoid repeated expensive native inspections on an already failed
+        // attempt; the next attempt observes fresh identities under the fence.
+        if(!result.GatewayReady||!result.L4Ready)return(false,false);
+        Console.Error.WriteLine("ADC_INITIAL_STAGE readiness-recheck");
         if(gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l)
             throw new InvalidOperationException("Engine process changed during application probes.");
         AdcSocketOwnership.Require(g,gatewayRows);
         AdcSocketOwnership.Require(l,l4Rows);
         RequireAuthority();
-        return(result.GatewayReady&&management&&isolation,result.L4Ready);
+        return result;
+    }
+
+    // A definitive management refusal is propagated without waiting for
+    // unrelated TCP/UDP/HTTP3 probes. Successful readiness still requires
+    // every data-plane probe and positive/negative QUIC isolation.
+    internal static (bool GatewayReady,bool L4Ready) ProbeApplications(
+        Func<bool> management,Func<(bool GatewayReady,bool L4Ready)> data,Func<bool> isolation)
+    {
+        if(!management())return(false,false);
+        var result=data();
+        if(!result.GatewayReady||!result.L4Ready)return(false,false);
+        return isolation()?result:(false,false);
     }
 }
 

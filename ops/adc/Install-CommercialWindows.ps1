@@ -190,7 +190,7 @@ function Invoke-Controller([string]$Arguments) {
         $errors=$stderr.GetAwaiter().GetResult()
         if($initial){
             # Only exact static stage labels cross the protected output boundary.
-            $allowed=@('ADC_INITIAL_STAGE controller-authority','ADC_INITIAL_STAGE controller-activation','ADC_INITIAL_STAGE stopped-preflight','ADC_INITIAL_STAGE fence-acquire','ADC_INITIAL_STAGE fence-confirmed','ADC_INITIAL_STAGE configuration-validation','ADC_INITIAL_STAGE start-l4','ADC_INITIAL_STAGE start-gateway','ADC_INITIAL_STAGE authenticated-readiness','ADC_INITIAL_STAGE verify-running','ADC_INITIAL_STAGE rollback-gateway','ADC_INITIAL_STAGE rollback-l4','ADC_INITIAL_STAGE publish-outcome','ADC_INITIAL_STAGE release-fence','ADC_INITIAL_STAGE controller-boot')
+            $allowed=@('ADC_INITIAL_STAGE controller-authority','ADC_INITIAL_STAGE controller-activation','ADC_INITIAL_STAGE stopped-preflight','ADC_INITIAL_STAGE fence-acquire','ADC_INITIAL_STAGE fence-confirmed','ADC_INITIAL_STAGE configuration-validation','ADC_INITIAL_STAGE start-l4','ADC_INITIAL_STAGE start-gateway','ADC_INITIAL_STAGE authenticated-readiness','ADC_INITIAL_STAGE readiness-process','ADC_INITIAL_STAGE readiness-sockets','ADC_INITIAL_STAGE readiness-management','ADC_INITIAL_STAGE readiness-data','ADC_INITIAL_STAGE readiness-isolation','ADC_INITIAL_STAGE readiness-recheck','ADC_INITIAL_STAGE verify-running','ADC_INITIAL_STAGE rollback-gateway','ADC_INITIAL_STAGE rollback-l4','ADC_INITIAL_STAGE publish-outcome','ADC_INITIAL_STAGE release-fence','ADC_INITIAL_STAGE controller-boot')
             foreach($line in ($errors -split '\r?\n')){
                 if($allowed -ccontains $line){[Console]::Error.WriteLine($line)}
             }

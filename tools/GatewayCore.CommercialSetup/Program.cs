@@ -197,6 +197,12 @@ internal static class Setup
                         "ADC_INITIAL_STAGE start-l4" or
                         "ADC_INITIAL_STAGE start-gateway" or
                         "ADC_INITIAL_STAGE authenticated-readiness" or
+                        "ADC_INITIAL_STAGE readiness-process" or
+                        "ADC_INITIAL_STAGE readiness-sockets" or
+                        "ADC_INITIAL_STAGE readiness-management" or
+                        "ADC_INITIAL_STAGE readiness-data" or
+                        "ADC_INITIAL_STAGE readiness-isolation" or
+                        "ADC_INITIAL_STAGE readiness-recheck" or
                         "ADC_INITIAL_STAGE verify-running" or
                         "ADC_INITIAL_STAGE rollback-gateway" or
                         "ADC_INITIAL_STAGE rollback-l4" or
