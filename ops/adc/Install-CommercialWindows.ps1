@@ -358,6 +358,7 @@ try{
     Copy-Pinned $ReleaseVerifier $pinnedVerifier $VerifierSha256 536870912
     Copy-Pinned $ReleaseTrust $pinnedTrust $ReleaseTrustSha256 16384
     if($finalizing){
+        [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE verify-release')
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
         if($RuntimeProof -and $MigrationAction){throw 'Select exactly one controller operation'}
         if($MigrationAction){
@@ -375,7 +376,11 @@ try{
                 $proof=Invoke-Controller ('--adc-controller verify-runtime-{0} "{1}" {2}' -f $RuntimeProof,$Policy,$PolicySha256)
                 if($proof -cne ('ADC_LICENSED_RUNTIME_VERIFIED '+$RuntimeProof)){throw 'Licensed runtime proof evidence absent'}
             }
-        }else{Invoke-LicensedFinalization}
+        }else{
+            [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE activate-controller')
+            Invoke-LicensedFinalization
+        }
+        [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE verify-final-release')
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
     }elseif($binding){
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'

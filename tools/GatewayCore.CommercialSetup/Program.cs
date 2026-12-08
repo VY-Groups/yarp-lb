@@ -174,7 +174,25 @@ internal static class Setup
             if(args[0] is "bind-scope" or "authority" or "role" or "stage")
                 foreach(var arg in new[]{"-RoleLicenseScript",PathFor("role.ps1"),"-RoleLicenseSha256",role})info.ArgumentList.Add(arg);
             using var child=Process.Start(info)??throw new InvalidOperationException("Setup worker unavailable.");
-            var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
+            var stdout=child.StandardOutput.ReadToEndAsync();
+            // Forward only fixed, non-sensitive progress markers as they arrive.
+            // Buffering all stderr until worker exit hides the blocked operation
+            // when an outer supervisor enforces its deadline.
+            async Task<string> ReadWorkerError()
+            {
+                var captured=new System.Text.StringBuilder();
+                while(await child.StandardError.ReadLineAsync() is { } line)
+                {
+                    captured.AppendLine(line);
+                    if(args[0]=="finalize"&&line is
+                        "ADC_WINDOWS_FINALIZE_STAGE verify-release" or
+                        "ADC_WINDOWS_FINALIZE_STAGE activate-controller" or
+                        "ADC_WINDOWS_FINALIZE_STAGE verify-final-release")
+                        Console.Error.WriteLine(line);
+                }
+                return captured.ToString();
+            }
+            var stderr=ReadWorkerError();
             if(!child.WaitForExit(upgrading?1860000:900000))
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
             var result=stdout.GetAwaiter().GetResult();
