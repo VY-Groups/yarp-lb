@@ -180,7 +180,7 @@ function Invoke-Controller([string]$Arguments) {
         # readiness and fenced rollback. Its supervisor must outlive this budget.
         # Other controller commands retain their existing deadline.
         $initial=$Arguments.StartsWith('--adc-controller complete-initial-install ',[StringComparison]::Ordinal)
-        $budget=if($initial){360000}else{240000}
+        $budget=if($initial){720000}else{240000}
         $completed=$process.WaitForExit($budget)
         if(-not $completed){
             $process.Kill();$process.WaitForExit()
@@ -190,7 +190,7 @@ function Invoke-Controller([string]$Arguments) {
         $errors=$stderr.GetAwaiter().GetResult()
         if($initial){
             # Only exact static stage labels cross the protected output boundary.
-            $allowed=@('ADC_INITIAL_STAGE controller-authority','ADC_INITIAL_STAGE controller-activation','ADC_INITIAL_STAGE read-policy','ADC_INITIAL_STAGE validate-host-layout','ADC_INITIAL_STAGE inspect-service-pins','ADC_INITIAL_STAGE inspect-active-storage','ADC_INITIAL_STAGE verify-activation-grant','ADC_INITIAL_STAGE definitive-management-refusal','ADC_INITIAL_STAGE readiness-or-start-refused','ADC_INITIAL_STAGE stopped-preflight','ADC_INITIAL_STAGE fence-acquire','ADC_INITIAL_STAGE fence-confirmed','ADC_INITIAL_STAGE configuration-validation','ADC_INITIAL_STAGE start-l4','ADC_INITIAL_STAGE start-gateway','ADC_INITIAL_STAGE authenticated-readiness','ADC_INITIAL_STAGE readiness-process','ADC_INITIAL_STAGE readiness-sockets','ADC_INITIAL_STAGE readiness-management','ADC_INITIAL_STAGE readiness-data','ADC_INITIAL_STAGE readiness-isolation','ADC_INITIAL_STAGE readiness-recheck','ADC_INITIAL_STAGE verify-running','ADC_INITIAL_STAGE rollback-gateway','ADC_INITIAL_STAGE rollback-l4','ADC_INITIAL_STAGE publish-outcome','ADC_INITIAL_STAGE release-fence','ADC_INITIAL_STAGE controller-boot')
+            $allowed=@('ADC_INITIAL_STAGE controller-authority','ADC_INITIAL_STAGE controller-activation','ADC_INITIAL_STAGE read-policy','ADC_INITIAL_STAGE validate-host-layout','ADC_INITIAL_STAGE inspect-service-pins','ADC_INITIAL_STAGE inspect-active-storage','ADC_INITIAL_STAGE verify-activation-grant','ADC_INITIAL_STAGE definitive-management-refusal','ADC_INITIAL_STAGE readiness-or-start-refused','ADC_INITIAL_STAGE stopped-preflight','ADC_INITIAL_STAGE fence-acquire','ADC_INITIAL_STAGE fence-confirmed','ADC_INITIAL_STAGE configuration-validation','ADC_INITIAL_STAGE start-l4','ADC_INITIAL_STAGE start-gateway','ADC_INITIAL_STAGE authenticated-readiness','ADC_INITIAL_STAGE readiness-process','ADC_INITIAL_STAGE readiness-sockets','ADC_INITIAL_STAGE readiness-management','ADC_INITIAL_STAGE readiness-data','ADC_INITIAL_STAGE readiness-isolation','ADC_INITIAL_STAGE readiness-recheck','ADC_INITIAL_STAGE verify-running','ADC_INITIAL_STAGE rollback-gateway','ADC_INITIAL_STAGE rollback-l4','ADC_INITIAL_STAGE forward-budget-expired','ADC_INITIAL_STAGE verify-stopped-baseline','ADC_INITIAL_STAGE publish-outcome','ADC_INITIAL_STAGE release-fence','ADC_INITIAL_STAGE controller-boot')
             foreach($line in ($errors -split '\r?\n')){
                 if($allowed -ccontains $line){[Console]::Error.WriteLine($line)}
             }

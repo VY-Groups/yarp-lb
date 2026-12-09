@@ -347,9 +347,87 @@ internal sealed class AdcNativeServiceControl
         return identity;
     }
 
+    // Poll the SCM directly during a transition. Polling is observational
+    // only: full definition/SID/image and fence checks still bracket every
+    // native command and its terminal observation.
+    private sealed class ScmHandle : SafeHandleZeroOrMinusOneIsInvalid
+    {
+        public ScmHandle():base(true){}
+        protected override bool ReleaseHandle()=>CloseServiceHandle(handle);
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ScmStatus
+    {
+        public uint Type,State,ControlsAccepted,Win32ExitCode,ServiceExitCode,
+            Checkpoint,WaitHint,Pid,Flags;
+    }
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    private static extern ScmHandle OpenSCManagerW(string? machine,string? database,uint access);
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    private static extern ScmHandle OpenServiceW(ScmHandle manager,string service,uint access);
+    [DllImport("advapi32.dll",SetLastError=true,ExactSpelling=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceStatusEx(ScmHandle service,int level,out ScmStatus status,uint size,out uint needed);
+    [DllImport("advapi32.dll",SetLastError=true,ExactSpelling=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseServiceHandle(IntPtr handle);
+
+    private Status WaitWindowsTransition(bool start,bool settlingStart,Stopwatch watch)
+    {
+        using var manager=OpenSCManagerW(null,null,1); // SC_MANAGER_CONNECT
+        if(manager.IsInvalid)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        using var service=OpenServiceW(manager,Name(engine),4); // SERVICE_QUERY_STATUS
+        if(service.IsInvalid)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        while(watch.Elapsed<timeout)
+        {
+            if(!QueryServiceStatusEx(service,0,out var native,(uint)Marshal.SizeOf<ScmStatus>(),out _))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            bool stopped=native.State==1&&native.Pid==0;
+            bool running=native.State==4&&native.Pid>0;
+            if((start&&running)||(!start&&stopped)||(settlingStart&&(stopped||running)))
+            {
+                var verified=Read();
+                if((stopped&&Stopped(verified))||(running&&Running(verified)&&verified.Pid==native.Pid))
+                    return verified;
+                throw new InvalidOperationException("Native transition changed during full pin verification.");
+            }
+            if(start&&stopped)throw new InvalidOperationException("Native service failed startup.");
+            if(native.State is not (2 or 3) && !(running&&!start))
+                throw new InvalidOperationException("Unexpected native service transition.");
+            Thread.Sleep(150);
+        }
+        throw new InvalidOperationException("Native service transition not confirmed before deadline.");
+    }
+    private void ChangeWindows(bool start,Status initial)
+    {
+        if(start&&Running(initial)){_ = RunningIdentity(initial,out _);return;}
+        if(start&&!Stopped(initial))throw new InvalidOperationException("Service is not confirmed stopped.");
+        if(!start)
+        {
+            if(Stopped(initial))return;
+            if(initial.State=="Stop Pending")
+            {
+                _=WaitWindowsTransition(false,false,Stopwatch.StartNew());
+                return;
+            }
+            if(initial.State=="Start Pending")
+                initial=WaitWindowsTransition(false,true,Stopwatch.StartNew());
+            if(Stopped(initial))return;
+            if(!Running(initial))throw new InvalidOperationException("Native service state is not safely stoppable.");
+            _=RunningIdentity(initial,out _);
+        }
+        requireAuthority();
+        var watch=Stopwatch.StartNew();
+        _=Run(Sc(),[start?"start":"stop",Name(engine)],timeout);
+        var terminal=WaitWindowsTransition(start,false,watch);
+        if(start)_=RunningIdentity(terminal,out _);
+        else if(!Stopped(terminal))throw new InvalidOperationException("Native service is not stopped.");
+    }
+
     private void Change(bool start)
     {
         var initial=Read();
+        if(Windows){ChangeWindows(start,initial);return;}
         if(start&&Running(initial)){_ = RunningIdentity(initial,out _);return;}
         if(start&&!Stopped(initial))throw new InvalidOperationException("Service is not confirmed stopped.");
         if(!start)

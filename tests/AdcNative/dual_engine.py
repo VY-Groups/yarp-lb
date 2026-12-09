@@ -602,7 +602,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     GC_ADC_FINALIZER_TRUST_PIN=trust_pin)
             def activate(op,seq,approved):
                 r=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine",op,str(state),str(seq)],
-                                 input=json.dumps(approved),capture_output=True,text=True,timeout=480 if licensed_windows else 420,env=finalizer_env)
+                                 input=json.dumps(approved),capture_output=True,text=True,timeout=900 if licensed_windows else 420,env=finalizer_env)
                 if approved["password"] in r.stdout or approved["password"] in r.stderr:
                     raise RuntimeError("Activation leaked approved input")
                 print(r.stdout,flush=True)

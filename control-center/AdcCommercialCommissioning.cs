@@ -192,11 +192,16 @@ internal static class AdcCommercialCommissioning
                 break;
             case ["--adc-controller","complete-initial-install",var installPolicy,var installDigest]:
                 Console.Error.WriteLine("ADC_INITIAL_STAGE controller-authority");
+                var activationWatch=System.Diagnostics.Stopwatch.StartNew();
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                 {
                     Console.Error.WriteLine("ADC_INITIAL_STAGE controller-activation");
-                    var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true);
+                    // Reserve time for fenced rollback before the outer
+                    // Windows supervisor's hard deadline. This is cooperative
+                    // at stage boundaries, not cancellation of a mutation.
+                    var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true,
+                        activationMayProceed:OperatingSystem.IsWindows()?()=>activationWatch.Elapsed<TimeSpan.FromSeconds(360):null);
                     if(activated!=0)return activated;
                     _=Scope(license);
                     Console.Error.WriteLine("ADC_INITIAL_STAGE controller-boot");

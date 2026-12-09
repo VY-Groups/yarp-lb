@@ -362,7 +362,7 @@ internal static class AdcNativeDualEngineAcceptance
                 var migrationError=migrating?child.StandardError.ReadToEndAsync():null;
                 // Allow the signed Setup and its inner controller to report their
                 // own bounded deadline/rollback before the harness kills the tree.
-                var operatorBudget=finalizing&&windows?450000:240000;
+                var operatorBudget=finalizing&&windows?840000:240000;
                 if(!child.WaitForExit(operatorBudget)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Shipping operator deadline expired; outcome unconfirmed.");}
                 if(output is not null)
                 {
