@@ -42,6 +42,13 @@ internal static class AdcNativeServiceControlTests
         var engine=AdcNativeServiceControl.Engine.L4;
         var timeout=TimeSpan.FromSeconds(30);
         var observed=AdcNativeServiceControl.Inspect(engine,timeout);
+        if(OperatingSystem.IsWindows())
+        {
+            var fast=AdcNativeServiceControl.TryInspectWindowsNative(engine);
+            if(fast!=observed)
+                throw new InvalidOperationException("FAIL: native SCM pin/status differs from original PowerShell inspection");
+            Console.WriteLine("ADC_WINDOWS_NATIVE_SCM_PIN_PARITY_PASS");
+        }
         if(observed.Pid<=0)throw new InvalidOperationException("Disposable service must already be running.");
         if(string.IsNullOrWhiteSpace(observed.Principal))
             throw new InvalidOperationException("Native service principal was not verified.");

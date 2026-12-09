@@ -191,10 +191,14 @@ internal static class AdcCommercialCommissioning
                 Console.WriteLine("ADC_CONTROLLER_AUTHORITY_VERIFIED");
                 break;
             case ["--adc-controller","complete-initial-install",var installPolicy,var installDigest]:
+                AdcInitialTiming.Mark("controller-authority");
+                var activationWatch=System.Diagnostics.Stopwatch.StartNew();
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                 {
-                    var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true);
+                    AdcInitialTiming.Mark("controller-activation");
+                    var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true,
+                        activationMayProceed:OperatingSystem.IsWindows()?()=>activationWatch.Elapsed<TimeSpan.FromSeconds(360):null);
                     if(activated!=0)return activated;
                     _=Scope(license);
                     return AdcShippingOperator.Run(["--adc-deploy","enable-boot",installPolicy,installDigest],quorum,requireProvisioned:true);

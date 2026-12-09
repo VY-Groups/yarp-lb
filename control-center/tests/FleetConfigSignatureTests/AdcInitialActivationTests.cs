@@ -32,7 +32,8 @@ internal static class AdcInitialActivationTests
     private sealed class Host: IAdcHostLifecycle
     {
         internal Action Require=()=>{};
-        internal bool Gateway,L4,FailStart,FailProbe,LoseDuringStart;
+        internal bool Gateway,L4,FailStart,FailProbe,LoseDuringStart,ManagementRefusal,FailStopGateway;
+        internal int Probes;
         internal Fence Fence=null!;
         internal readonly List<string> Calls=[];
         public IDisposable AcquireAuthority()=>throw new InvalidOperationException();
@@ -49,10 +50,10 @@ internal static class AdcInitialActivationTests
             if(FailStart)throw new InvalidOperationException("injected startup failure");
             Gateway=true;
         }
-        public void StopGateway(){Require();Calls.Add("stop-gateway");Gateway=false;}
+        public void StopGateway(){Require();Calls.Add("stop-gateway");if(FailStopGateway)throw new InvalidOperationException("injected stop failure");Gateway=false;}
         public void StopL4(){Require();Calls.Add("stop-l4");L4=false;}
         public (bool GatewayReady,bool L4Ready) Probe(AdcDeploymentBundle b)
-        {Require();return(Gateway&&!FailProbe,L4);}
+        {Require();Probes++;if(ManagementRefusal)throw new AdcInitialManagementRefusal();return(Gateway&&!FailProbe,L4);}
     }
     private static void Must(bool ok,string text)
     {if(!ok)throw new Exception("FAIL: "+text);Console.WriteLine("PASS: "+text);}
@@ -141,7 +142,26 @@ internal static class AdcInitialActivationTests
     }
     internal static void Run()
     {
-        foreach(var scenario in new[]{"success","startup","readiness","partition","lost-acquire","lost-release"})
+        int dataCalls=0,isolationCalls=0;
+        (bool GatewayReady,bool L4Ready) Data(){dataCalls++;return(true,true);}
+        bool Isolation(){isolationCalls++;return true;}
+        bool definitive=false;
+        try
+        {
+            _=AdcNativeHostLifecycle.ProbeApplications(()=>throw new AdcInitialManagementRefusal(),Data,Isolation);
+        }
+        catch(AdcInitialManagementRefusal){definitive=true;}
+        Must(definitive&&dataCalls==0&&isolationCalls==0,
+            "pinned management refusal propagates before data and QUIC probes");
+        Must(AdcNativeHostLifecycle.ProbeApplications(()=>false,Data,Isolation)==(false,false)&&
+            dataCalls==0&&isolationCalls==0,"unconfirmed management cannot establish readiness");
+        Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,()=> (true,false),Isolation)==(false,false)&&
+            isolationCalls==0,"failed L4 data probe cannot establish readiness");
+        Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,Data,()=>false)==(false,false),
+            "failed QUIC isolation cannot establish readiness");
+        Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,Data,Isolation)==(true,true)&&
+            dataCalls==2&&isolationCalls==1,"positive readiness requires management, data and isolation");
+        foreach(var scenario in new[]{"success","startup","readiness","management-refusal","forward-budget","stop-refusal","partition","lost-acquire","lost-release"})
         {
             var root=Path.Combine(Path.GetTempPath(),"adc-initial-test-"+Guid.NewGuid().ToString("N"));
             var dir=root;
@@ -168,19 +188,26 @@ internal static class AdcInitialActivationTests
                 var pin=Convert.ToHexString(SHA256.HashData(bytes));
                 var a=new AdcHostApproval(path,pin);
                 var f=new Fence{LoseAcquire=scenario=="lost-acquire",LoseRelease=scenario=="lost-release"};
-                var h=new Host{Fence=f,FailStart=scenario=="startup",FailProbe=scenario=="readiness",LoseDuringStart=scenario=="partition"};
-                AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>before,()=>{},()=>!h.Gateway&&!h.L4);
+                var h=new Host{Fence=f,FailStart=scenario=="startup",FailProbe=scenario is "readiness" or "stop-refusal",ManagementRefusal=scenario=="management-refusal",LoseDuringStart=scenario=="partition",FailStopGateway=scenario=="stop-refusal"};
+                AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>before,()=>{},()=>!h.Gateway&&!h.L4,
+                    ()=>scenario!="forward-budget"||!h.L4);
                 Reject(()=>Open().Run(true));
                 Must(f.Acquires==0,"activation recovery cannot acquire an absent transaction");
                 h.Gateway=true;
                 Reject(()=>Open().Run(false));
                 Must(f.Acquires==0&&h.Calls.Count==0&&h.Gateway,"running baseline refused without fence or service mutation");
                 h.Gateway=false;
-                if(scenario is "success" or "startup" or "readiness")
+                if(scenario is "success" or "startup" or "readiness" or "management-refusal" or "forward-budget")
                 {
                     var success=scenario=="success";
                     Must(Open().Run(false)==(success?0:78),"activation result "+scenario);
                     Must(h.Gateway==success&&h.L4==success&&f.Outcome==(success?"activated":"rolled-back"),"exact terminal service baseline "+scenario);
+                    if(scenario=="management-refusal")
+                        Must(h.Probes==1&&h.Calls.SequenceEqual(new[]{"start-l4","start-gateway","stop-gateway","stop-l4"})&&f.Releases==1,
+                            "definitive pinned management refusal rolls back once under original fence");
+                    if(scenario=="forward-budget")
+                        Must(h.Probes==0&&!h.Calls.Contains("start-gateway")&&f.Releases==1,
+                            "forward deadline reserves fenced rollback instead of starting the second engine");
                     var count=h.Calls.Count;
                     Must(Open().Run(true)==(success?0:78)&&h.Calls.Count==count,"terminal recovery does not repeat service mutations "+scenario);
                 }
@@ -189,6 +216,11 @@ internal static class AdcInitialActivationTests
                     Reject(()=>Open().Run(false));
                     if(scenario=="partition")Must(h.L4&&!h.Gateway&&f.Releases==0,"partition retains fence and refuses unfenced rollback");
                     if(scenario=="lost-acquire")Must(h.Calls.Count==0,"ambiguous acquisition cannot start services");
+                    if(scenario=="stop-refusal")
+                    {
+                        Must(h.Gateway&&!h.L4&&f.Releases==0&&f.Epoch>0,"failed stop preserves original fence and stops other engine");
+                        h.FailStopGateway=false;
+                    }
                     f.Partition=false;
                     var calls=h.Calls.Count;
                     var committed=scenario=="lost-release";
