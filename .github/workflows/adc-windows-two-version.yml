@@ -39,8 +39,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify embedded payload extraction and refusal contract
-        run: dotnet run --project tests/AdcNative/SetupArchiveTests/SetupArchiveTests.csproj -c Release
+      # The standalone archive extraction/refusal contract runs in the
+      # required signed role-license workflow; this job still verifies both
+      # signed archives through actual Setup installation and upgrade.
       - name: Install pinned disposable SMTP fixture
         run: python -m pip install aiosmtpd==1.4.6
       - name: Build and exercise two distinct signed releases through target Setup

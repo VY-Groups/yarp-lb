@@ -191,12 +191,12 @@ internal static class AdcCommercialCommissioning
                 Console.WriteLine("ADC_CONTROLLER_AUTHORITY_VERIFIED");
                 break;
             case ["--adc-controller","complete-initial-install",var installPolicy,var installDigest]:
-                Console.Error.WriteLine("ADC_INITIAL_STAGE controller-authority");
+                AdcInitialTiming.Mark("controller-authority");
                 var activationWatch=System.Diagnostics.Stopwatch.StartNew();
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                 {
-                    Console.Error.WriteLine("ADC_INITIAL_STAGE controller-activation");
+                    AdcInitialTiming.Mark("controller-activation");
                     // Reserve time for fenced rollback before the outer
                     // Windows supervisor's hard deadline. This is cooperative
                     // at stage boundaries, not cancellation of a mutation.
@@ -204,7 +204,7 @@ internal static class AdcCommercialCommissioning
                         activationMayProceed:OperatingSystem.IsWindows()?()=>activationWatch.Elapsed<TimeSpan.FromSeconds(360):null);
                     if(activated!=0)return activated;
                     _=Scope(license);
-                    Console.Error.WriteLine("ADC_INITIAL_STAGE controller-boot");
+                    AdcInitialTiming.Mark("controller-boot");
                     return AdcShippingOperator.Run(["--adc-deploy","enable-boot",installPolicy,installDigest],quorum,requireProvisioned:true);
                 }
             // Foreground periodic collector under the permanent controller
