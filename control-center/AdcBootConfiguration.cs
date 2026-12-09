@@ -123,7 +123,9 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         var lockPath=Path.Combine(directory,"adc-host.lock");
         using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true)){}
         using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        AdcInitialTiming.Mark("boot-require-committed");
         requireCommitted();
+        AdcInitialTiming.Mark("boot-read-receipt");
         var r=Read();
         if(r?.State=="enabled"){VerifyRunning(true);return 0;}
         if(r?.State=="restored")
@@ -138,22 +140,33 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
             Restore();return 78;
         }
         if(r is not null)throw new InvalidOperationException("Interrupted boot configuration requires recovery.");
+        AdcInitialTiming.Mark("boot-verify-manual");
         requireMajority();VerifyRunning(false);
+        AdcInitialTiming.Mark("boot-read-identity");
         var originalBoot=CurrentBootIdentity();
+        AdcInitialTiming.Mark("boot-save-prepared");
         Save("prepared",create:true);
         try
         {
+            AdcInitialTiming.Mark("boot-enable-l4");
             requireMajority();AdcNativeServiceControl.SetBoot(Engine.L4,l4,true,Timeout);
+            AdcInitialTiming.Mark("boot-enable-gateway");
             requireMajority();AdcNativeServiceControl.SetBoot(Engine.Gateway,gateway,true,Timeout);
+            AdcInitialTiming.Mark("boot-verify-running");
             VerifyRunning(true);requireCommitted();requireMajority();
+            AdcInitialTiming.Mark("boot-recheck-identity");
             if(CurrentBootIdentity()!=originalBoot)throw new InvalidOperationException("Operating-system boot changed during enablement.");
+            AdcInitialTiming.Mark("boot-save-enabled");
             Save("enabled",bootIdentity:originalBoot);
+            AdcInitialTiming.Mark("boot-enabled");
             Console.WriteLine("ADC_AUTOMATIC_STARTUP_ENABLED");
             return 0;
         }
         catch
         {
+            AdcInitialTiming.Mark("boot-restore");
             Restore();
+            AdcInitialTiming.Mark("boot-restored");
             Console.Error.WriteLine("ADC_AUTOMATIC_STARTUP_ROLLED_BACK");
             return 78;
         }

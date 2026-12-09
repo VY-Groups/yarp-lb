@@ -25,7 +25,12 @@ internal sealed class AdcNativeUpgradeServices(Pin gateway,Pin l4,bool gatewayBo
     private Pin Loaded(Engine e,bool allowDisabled)
     {
         require();
-        var p=Approved(e);var s=AdcNativeServiceControl.Inspect(e,Timeout);
+        var p=Approved(e);
+        var native=Windows?AdcNativeServiceControl.TryInspectWindowsNative(e):null;
+        // Only use the faster inspection when it reproduces the exact
+        // approved startup-mode projection. All original checks follow.
+        var s=native is not null&&(Boot(e)?native.AutomaticDefinition:native.ManualDefinition)==p.DefinitionSha256
+            ?native:AdcNativeServiceControl.Inspect(e,Timeout);
         if(!SamePath(s.ConfiguredExecutablePath,p.ExecutablePath)||s.ManagedScope!=scope)
             throw new InvalidOperationException("Upgrade service executable or licensed scope differs.");
         if(Windows)

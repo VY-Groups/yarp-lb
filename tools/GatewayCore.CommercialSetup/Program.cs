@@ -187,6 +187,8 @@ internal static class Setup
                     var stage=line;
                     var timing=System.Text.RegularExpressions.Regex.Match(line,@"\AADC_INITIAL_TIMING ([a-z-]{1,48}) ([0-9]{1,9})\z");
                     if(timing.Success)stage="ADC_INITIAL_STAGE "+timing.Groups[1].Value;
+                    if(args[0]=="upgrade"&&line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup")
+                        Console.Error.WriteLine(line);
                     if(args[0]=="finalize"&&stage is
                         "ADC_WINDOWS_FINALIZE_STAGE verify-release" or
                         "ADC_WINDOWS_FINALIZE_STAGE activate-controller" or
@@ -225,6 +227,26 @@ internal static class Setup
                         "ADC_INITIAL_STAGE release-fence" or
                         "ADC_INITIAL_STAGE terminal-receipt" or
                         "ADC_INITIAL_STAGE controller-boot" or
+                        "ADC_INITIAL_STAGE boot-license-recheck" or
+                        "ADC_INITIAL_STAGE boot-policy-layout" or
+                        "ADC_INITIAL_STAGE boot-service-pins" or
+                        "ADC_INITIAL_STAGE boot-storage" or
+                        "ADC_INITIAL_STAGE boot-history" or
+                        "ADC_INITIAL_STAGE boot-receipt-context" or
+                        "ADC_INITIAL_STAGE boot-transaction" or
+                        "ADC_INITIAL_STAGE boot-require-committed" or
+                        "ADC_INITIAL_STAGE boot-read-receipt" or
+                        "ADC_INITIAL_STAGE boot-verify-manual" or
+                        "ADC_INITIAL_STAGE boot-read-identity" or
+                        "ADC_INITIAL_STAGE boot-save-prepared" or
+                        "ADC_INITIAL_STAGE boot-enable-l4" or
+                        "ADC_INITIAL_STAGE boot-enable-gateway" or
+                        "ADC_INITIAL_STAGE boot-verify-running" or
+                        "ADC_INITIAL_STAGE boot-recheck-identity" or
+                        "ADC_INITIAL_STAGE boot-save-enabled" or
+                        "ADC_INITIAL_STAGE boot-enabled" or
+                        "ADC_INITIAL_STAGE boot-restore" or
+                        "ADC_INITIAL_STAGE boot-restored" or
                         "ADC_INITIAL_STAGE controller-timeout")
                         Console.Error.WriteLine(line);
                 }
@@ -308,7 +330,17 @@ internal static class Setup
                     throw new InvalidDataException("Distinct operating-system boot identities required.");
                 expected=rows[0];
             }
-            if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))
+            // Preserve a verified rollback as a distinct non-success result.
+            // The authenticated verifier already rechecked the signed worker.
+            // All other refusal outcomes remain generic and fail closed.
+            if(args is ["upgrade","upgrade",_,_,_]&&child.ExitCode==78&&
+                result.Trim()=="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK "+commit)
+            {
+                successMarker=result.Trim();
+                // Do not invoke the success callback for a rolled-back upgrade.
+                status=78;
+            }
+            else if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))
                 throw new InvalidOperationException("Signed setup operation refused or incomplete.");
             if(args is ["authority","license-scope"])
             {
@@ -317,9 +349,12 @@ internal static class Setup
                     throw new InvalidDataException("Public scope evidence invalid.");
                 expected=rows[0]+Environment.NewLine+expected;
             }
-            successMarker=args[0]=="verify-release"?
-                "ADC_SETUP_EMBEDDED_RELEASE_VERIFIED "+commit+" "+verifier+" "+trust:expected;
-            status=0;
+            if(successMarker is null)
+            {
+                successMarker=args[0]=="verify-release"?
+                    "ADC_SETUP_EMBEDDED_RELEASE_VERIFIED "+commit+" "+verifier+" "+trust:expected;
+                status=0;
+            }
         }
         catch(Exception e){Console.Error.WriteLine("Commercial Setup refused: "+e.GetType().Name);}
         finally
@@ -331,7 +366,7 @@ internal static class Setup
                 {
                     try{Directory.Delete(scratch,true);}
                     catch(IOException) when(DateTime.UtcNow<deadline){Thread.Sleep(250);}
-                    catch(Exception e){Console.Error.WriteLine("Setup cleanup incomplete: "+e.GetType().Name);status=78;break;}
+                    catch(Exception e){Console.Error.WriteLine("Setup cleanup incomplete: "+e.GetType().Name);status=78;successMarker=null;break;}
                 }
             }
         }
@@ -340,6 +375,8 @@ internal static class Setup
             Console.WriteLine(successMarker);
             completed?.Invoke(successMarker!);
         }
+        else if(successMarker is not null&&args is ["upgrade","upgrade",_,_,_])
+            Console.WriteLine(successMarker);
         return status;
     }
 }
