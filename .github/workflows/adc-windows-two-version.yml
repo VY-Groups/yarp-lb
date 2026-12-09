@@ -1,5 +1,11 @@
 name: ADC signed Windows two-version upgrade acceptance
 on:
+  workflow_dispatch:
+    inputs:
+      baseline_only:
+        description: 'Diagnose pinned previous signed release only (not upgrade acceptance)'
+        type: boolean
+        default: false
   pull_request:
     paths:
       - 'control-center/**'
@@ -48,4 +54,5 @@ jobs:
         shell: powershell
         env:
           GC_ADC_WINDOWS_TWO_VERSION: 'true'
+          GC_ADC_WINDOWS_BASELINE_ONLY: ${{ inputs.baseline_only && 'true' || 'false' }}
         run: .\tests\AdcNative\windows_role_license.ps1
