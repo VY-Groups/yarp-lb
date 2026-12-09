@@ -174,10 +174,10 @@ def main():
             except BaseException:
                 stop(p)
                 raise
-        def node(label, tcp_port, udp_port):
+        def node(label, tcp_port, udp_port, with_authority=True):
             def listener(name, p, targets, udp=False):
                 row = {"Name": name, "ListenHost": "127.0.0.1", "ListenPort": p,
-                    "BalancingPolicy": "SourceIpHash", "Backends": [{"Host":"127.0.0.1","Port":t} for t in targets]}
+                    "BalancingPolicy": "SourceIpHash", "RequireSharedPersistence":True, "Backends": [{"Host":"127.0.0.1","Port":t} for t in targets]}
                 if udp:
                     row.update(UdpProbePayload="probe", UdpProbeExpectedResponse="probe-ok",
                                UdpProbeIntervalSeconds=1, UdpIdleTimeoutSeconds=3)
@@ -196,11 +196,16 @@ def main():
                 "capacity":16,"lifetimeSeconds":45}).encode()
             private.write_bytes(settings)
             private.chmod(0o600)
-            env = dict(os.environ, GATEWAY_L4_PERSISTENCE_FILE=str(private),
-                GATEWAY_L4_PERSISTENCE_SHA256=sha(settings))
+            env = {k:v for k,v in os.environ.items() if not k.startswith("GATEWAY_L4_PERSISTENCE_")}
+            if with_authority:
+                env.update(GATEWAY_L4_PERSISTENCE_FILE=str(private), GATEWAY_L4_PERSISTENCE_SHA256=sha(settings))
             with (work / (label + ".log")).open("ab") as log:
                 process = subprocess.Popen(["dotnet", str(DLL), str(config)], env=env, stdout=log, stderr=log)
             try:
+                if not with_authority:
+                    check(process.wait(timeout=10)!=0,"Required shared listener started without authority")
+                    check("L4_ENGINE_READY" not in (work / (label + ".log")).read_text(),"Missing authority published readiness")
+                    return None
                 eventually(lambda: process.poll() is None and "L4_ENGINE_READY" in
                            (work / (label + ".log")).read_text())
                 return process
@@ -214,6 +219,7 @@ def main():
         try:
             servers.extend([origin("TCP",ta,b"A"), origin("UDP",ua,b"A")])
             redis = redis_start()
+            node("missing-authority", a_tcp, a_udp, False)
             first = node("first", a_tcp, a_udp)
             eventually(lambda: tcp_once(tcp_peer,a_tcp,b"A"))
             eventually(lambda: udp_once(udp_peer,a_udp,b"A"))

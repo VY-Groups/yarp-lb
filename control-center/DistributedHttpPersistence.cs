@@ -100,6 +100,14 @@ internal sealed class DistributedHttpPersistence : IDisposable
     }
 
     internal bool Applies(ClusterConfig cluster) => cluster.ClusterId == clusterId;
+    internal static bool Required(ClusterConfig cluster) =>
+        cluster.Metadata?.ContainsKey(SecureAffinityDraft.SharedRequired) == true;
+    internal static bool Reviewed(ClusterConfig cluster) =>
+        cluster.Metadata is { } meta &&
+        meta.TryGetValue(SecureAffinityDraft.SharedRequired,out var shared) &&
+        meta.TryGetValue(SecureAffinityDraft.Marker,out var mode) &&
+        SecureAffinityDraft.ValidShared(shared,mode,cluster.SessionAffinity?.Policy,
+            cluster.SessionAffinity?.Enabled==true,cluster.SessionAffinity?.FailurePolicy);
 
     // Exact typed snapshot digest: mismatch fails closed rather than silently
     // attaching old bindings to a newly reviewed configuration.
@@ -107,9 +115,7 @@ internal sealed class DistributedHttpPersistence : IDisposable
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(cluster)));
 
     private bool Valid(ClusterConfig cluster) => matches.GetValue(cluster, snapshot => new Match(
-        snapshot.SessionAffinity is { Enabled: true, Policy: SecureAffinityDraft.KeyPolicy, FailurePolicy: "Return503Error" } &&
-        snapshot.Metadata is { } meta && meta.TryGetValue(SecureAffinityDraft.Marker, out var mode) &&
-        mode == SecureAffinityDraft.SourceIp && ClusterDigest(snapshot) == clusterPin)).Valid;
+        Reviewed(snapshot) && ClusterDigest(snapshot) == clusterPin)).Valid;
 
     internal async Task<bool> SelectAsync(HttpContext context)
     {
