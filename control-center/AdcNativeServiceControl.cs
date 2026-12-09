@@ -104,15 +104,15 @@ internal sealed class AdcNativeServiceControl
             using var json=JsonDocument.Parse(Run(Ps(),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],timeout));
             var row=json.RootElement;
             var state=row.GetProperty("state").GetString()!;
-            var pid=row.GetProperty("pid").GetInt32();
+            var windowsPid=row.GetProperty("pid").GetInt32();
             var principal=row.GetProperty("principal").GetString()!;
             // Query the actual primary process token with minimal native
             // access rights. Avoid a second WMI query/method dispatch in
             // every SCM observation; preserve the exact configured SID.
-            if(state=="Running"&&(pid<=0||WindowsProcessSid(pid)!=principal))
+            if(state=="Running"&&(windowsPid<=0||WindowsProcessSid(windowsPid)!=principal))
                 throw new InvalidOperationException("Service process principal mismatch.");
             return new(Digest(row.GetProperty("definition").GetString()!),state,
-                pid,row.GetProperty("executable").GetString()!,principal,
+                windowsPid,row.GetProperty("executable").GetString()!,principal,
                 row.GetProperty("startup").GetString(),Digest(row.GetProperty("manual").GetString()!),Digest(row.GetProperty("automatic").GetString()!),row.GetProperty("scope").GetString(),Digest(row.GetProperty("disabled").GetString()!));
         }
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
