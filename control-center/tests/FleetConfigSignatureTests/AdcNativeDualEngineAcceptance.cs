@@ -522,7 +522,7 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(InvokeUpgrade("prepare-upgrade","ADC_TWO_VERSION_UPGRADE_PREPARED")==0,"native two-source preparation");
                 Must(!File.Exists(upgradeReceipt)&&Read(config).Identity==before.Identity&&Identity(Engine.Gateway)==oldGateway&&Identity(Engine.L4)==oldL4,
                     "preparation preserves live services and configuration");
-                Must(InvokeUpgrade("upgrade",rollback?null:"ADC_TWO_VERSION_UPGRADE_COMMITTED")== (rollback?78:0),
+                Must(InvokeUpgrade("upgrade",rollback?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED")== (rollback?78:0),
                     "native upgrade returns exact terminal result");
                 var selected=rollback?before:after;
                 using var evidence=JsonDocument.Parse(File.ReadAllBytes(upgradeReceipt));

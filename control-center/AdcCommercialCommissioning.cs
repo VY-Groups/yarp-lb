@@ -203,7 +203,9 @@ internal static class AdcCommercialCommissioning
                     var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true,
                         activationMayProceed:OperatingSystem.IsWindows()?()=>activationWatch.Elapsed<TimeSpan.FromSeconds(360):null);
                     if(activated!=0)return activated;
-                    _=Scope(license);
+                    AdcInitialTiming.Mark("boot-license-recheck");
+                    if(Scope(license)!=quorum.Scope)
+                        throw new InvalidOperationException("Initial install licensed scope changed.");
                     AdcInitialTiming.Mark("controller-boot");
                     return AdcShippingOperator.Run(["--adc-deploy","enable-boot",installPolicy,installDigest],quorum,requireProvisioned:true);
                 }
