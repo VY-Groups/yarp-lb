@@ -362,6 +362,7 @@ internal static class AdcShippingOperator
             if(probe is null)throw new InvalidDataException("Missing protected probe.");
             if(probe.Root is not null)inputs.Add(probe.Root.Path);
         }
+        if(boot)AdcInitialTiming.Mark("boot-policy-layout");
         AdcHostPathLayout.Validate(Paths(cfg.Active),Paths(cfg.Candidate),inputs,
             [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory]);
         var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256);
@@ -381,12 +382,14 @@ internal static class AdcShippingOperator
         var committedOnlyRecovery=false;
         if(cfg.Schema==2)
         {
+            if(boot)AdcInitialTiming.Mark("boot-service-pins");
             var allowBootMode=boot||((health||runtimeProof)&&cfg.Purpose=="initial-activation")||args[1]=="recover-activation";
             var gatewayPin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
             var l4Pin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
             committedOnlyRecovery=args[1]=="recover-activation"&&(gatewayPin!=cfg.GatewayService||l4Pin!=cfg.L4Service);
             var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30),
                 requireProvisioned?quorum.Scope:null);
+            if(boot)AdcInitialTiming.Mark("boot-storage");
             provisioned=new(cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,
                 identities.Gateway,identities.L4);
         }
@@ -505,6 +508,7 @@ internal static class AdcShippingOperator
                     activationMayProceed);
                 if(boot)
                 {
+                    AdcInitialTiming.Mark("boot-transaction");
                     void Majority()
                     {
                         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
