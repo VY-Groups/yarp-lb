@@ -19,5 +19,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+      - name: Validate installer syntax with Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\AdcNative\Assert-WindowsScriptSyntax.ps1
       - shell: powershell
         run: .\tests\AdcNative\installer_authority_negative.ps1
