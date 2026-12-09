@@ -196,6 +196,9 @@ internal static class Setup
                         "ADC_INITIAL_STAGE inspect-active-storage" or
                         "ADC_INITIAL_STAGE verify-activation-grant" or
                         "ADC_INITIAL_STAGE definitive-management-refusal" or
+                        "ADC_INITIAL_STAGE privacy-version-refused" or
+                        "ADC_INITIAL_STAGE otp-required" or
+                        "ADC_INITIAL_STAGE authentication-refused" or
                         "ADC_INITIAL_STAGE readiness-or-start-refused" or
                         "ADC_INITIAL_STAGE stopped-preflight" or
                         "ADC_INITIAL_STAGE fence-acquire" or
