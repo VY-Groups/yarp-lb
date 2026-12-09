@@ -41,6 +41,12 @@ separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
 upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
 if upgrade_target and (not commercial or not separate or (windows and os.environ.get("GC_ADC_WINDOWS_TWO_VERSION")!="true")):raise RuntimeError("Explicit licensed two-source fixture required")
 licensed_windows=bool(windows and commercial and separate and os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
+baseline_only=os.environ.get("GC_ADC_WINDOWS_BASELINE_ONLY")=="true"
+if baseline_only and not (licensed_windows and upgrade_target):
+    raise RuntimeError("Baseline-only diagnosis requires the two-source Windows fixture")
+scenario=os.environ.get("GC_ADC_WINDOWS_ACTIVATION_SCENARIO","integrated")
+if scenario not in ("integrated","rollback","positive") or (scenario!="integrated" and (not licensed_windows or upgrade_target)):
+    raise RuntimeError("Invalid isolated Windows acceptance scenario")
 if commercial and windows and not licensed_windows:raise RuntimeError("Explicit commissioned Windows activation fixture required")
 installed=(pathlib.Path(os.environ["ProgramFiles"])/"GatewayCore/ADC") if windows else pathlib.Path("/opt/gatewaycore/adc")
 gateway=(installed if separate else pathlib.Path(commercial))/"gateway" if commercial else repo/"artifacts/adc-native/gateway"
@@ -621,12 +627,22 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if approved["password"] in r.stdout or approved["password"] in r.stderr:
                     raise RuntimeError("Activation leaked approved input")
                 print(r.stdout,flush=True)
+                for line in r.stderr.splitlines():
+                    if re.fullmatch(r"ADC_INITIAL_TIMING [a-z-]{1,48} [0-9]{1,9}",line):
+                        print(line,flush=True)
                 if r.returncode or "ADC_NATIVE_"+op.upper().replace("-","_")+"_PASS" not in r.stdout:
                     raise RuntimeError("Signed activation acceptance failed: "+r.stderr[-4000:])
-            activate("activation-rollback",101,dict(approved_input,privacyVersion=wrong_version))
-            if not all(stopped(name) for name in names):
-                raise RuntimeError("Signed refusal did not restore stopped services")
+            if scenario!="positive":
+                activate("activation-rollback",101,dict(approved_input,privacyVersion=wrong_version))
+                if not all(stopped(name) for name in names):
+                    raise RuntimeError("Signed refusal did not restore stopped services")
+            if scenario=="rollback":
+                print("ADC_WINDOWS_ISOLATED_SIGNED_ROLLBACK_PASS",flush=True)
+                raise SystemExit(0) # finally still restores/disables disposable services
             activate("activation-commit",102,approved_input)
+            if baseline_only:
+                print("ADC_WINDOWS_PINNED_PREVIOUS_BASELINE_PASS",flush=True)
+                raise SystemExit(0)
         else:
             for name in reversed(names):
                 r=native("start",name)

@@ -7,6 +7,8 @@ $root=Join-Path $env:ProgramData 'GatewayCoreADC'
 $names=@('GatewayCoreYarp','GatewayCoreL4')
 $targetSource=$env:GITHUB_SHA
 $twoVersion=$env:GC_ADC_WINDOWS_TWO_VERSION -eq 'true'
+$baselineOnly=$env:GC_ADC_WINDOWS_BASELINE_ONLY -eq 'true'
+if($baselineOnly -and (-not $twoVersion -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch')){throw 'Baseline diagnosis requires manual two-version dispatch'}
 $previousSource='3d2adcd1fef1a046064c3797b147e19a63f48487'
 $previousWorktree=Join-Path $env:RUNNER_TEMP 'adc-previous-windows-source'
 $fixture=Join-Path $env:RUNNER_TEMP ('adc-role-'+[Guid]::NewGuid().ToString('N'))
@@ -535,12 +537,17 @@ try{
     [IO.File]::WriteAllText((Join-Path $fixture 'release.sha256'),$trustPin)
     & python .\tests\AdcNative\windows_controller_quorum.py $fixture $scope
     Must ($LASTEXITCODE -eq 0) 'Real Windows controller quorum acceptance failed'
-    if(-not $twoVersion){Controller @('verify') 78 $null} # previous-source verifier must not inspect upgraded target
+    if($baselineOnly){
+        & $verifier verify-installed-adc $install $previousSource $trust $trustPin
+        Must ($LASTEXITCODE -eq 0) 'Pinned previous inventory not verified'
+        Write-Output ('ADC_SIGNED_WINDOWS_PREVIOUS_BASELINE_ACCEPTANCE_PASS '+$previousSource)
+    }
+    elseif(-not $twoVersion){Controller @('verify') 78 $null} # previous-source verifier must not inspect upgraded target
     else{
         & $verifier verify-installed-adc $install $targetSource $trust $trustPin
         Must ($LASTEXITCODE -eq 0) 'Final target inventory not verified'
     }
-    Write-Output 'ADC_SIGNED_WINDOWS_SCM_DPAPI_ACCEPTANCE_PASS'
+    if(-not $baselineOnly){Write-Output 'ADC_SIGNED_WINDOWS_SCM_DPAPI_ACCEPTANCE_PASS'}
  }finally{
     $env:GITHUB_SHA=$targetSource
     if($twoVersion -and (Test-Path -LiteralPath $previousWorktree)){

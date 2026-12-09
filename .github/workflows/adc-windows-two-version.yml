@@ -1,5 +1,11 @@
 name: ADC signed Windows two-version upgrade acceptance
 on:
+  workflow_dispatch:
+    inputs:
+      baseline_only:
+        description: 'Diagnose pinned previous signed release only (not upgrade acceptance)'
+        type: boolean
+        default: false
   pull_request:
     paths:
       - 'control-center/**'
@@ -39,12 +45,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Verify embedded payload extraction and refusal contract
-        run: dotnet run --project tests/AdcNative/SetupArchiveTests/SetupArchiveTests.csproj -c Release
+      # The standalone archive extraction/refusal contract runs in the
+      # required signed role-license workflow; this job still verifies both
+      # signed archives through actual Setup installation and upgrade.
       - name: Install pinned disposable SMTP fixture
         run: python -m pip install aiosmtpd==1.4.6
       - name: Build and exercise two distinct signed releases through target Setup
         shell: powershell
         env:
           GC_ADC_WINDOWS_TWO_VERSION: 'true'
+          GC_ADC_WINDOWS_BASELINE_ONLY: ${{ inputs.baseline_only && 'true' || 'false' }}
         run: .\tests\AdcNative\windows_role_license.ps1

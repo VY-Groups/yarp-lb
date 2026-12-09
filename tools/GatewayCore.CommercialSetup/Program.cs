@@ -184,7 +184,10 @@ internal static class Setup
                 while(await child.StandardError.ReadLineAsync() is { } line)
                 {
                     captured.AppendLine(line);
-                    if(args[0]=="finalize"&&line is
+                    var stage=line;
+                    var timing=System.Text.RegularExpressions.Regex.Match(line,@"\AADC_INITIAL_TIMING ([a-z-]{1,48}) ([0-9]{1,9})\z");
+                    if(timing.Success)stage="ADC_INITIAL_STAGE "+timing.Groups[1].Value;
+                    if(args[0]=="finalize"&&stage is
                         "ADC_WINDOWS_FINALIZE_STAGE verify-release" or
                         "ADC_WINDOWS_FINALIZE_STAGE activate-controller" or
                         "ADC_WINDOWS_FINALIZE_STAGE verify-final-release" or
@@ -220,6 +223,7 @@ internal static class Setup
                         "ADC_INITIAL_STAGE verify-stopped-baseline" or
                         "ADC_INITIAL_STAGE publish-outcome" or
                         "ADC_INITIAL_STAGE release-fence" or
+                        "ADC_INITIAL_STAGE terminal-receipt" or
                         "ADC_INITIAL_STAGE controller-boot" or
                         "ADC_INITIAL_STAGE controller-timeout")
                         Console.Error.WriteLine(line);
