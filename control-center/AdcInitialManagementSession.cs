@@ -63,13 +63,20 @@ internal sealed class AdcInitialManagementSession
             !session.TryGetProperty("privacyVersion",out var version)||version.ValueKind!=JsonValueKind.String)
             throw new InvalidDataException("Management state or privacy revision unavailable.");
         if(version.GetString()!=approved.PrivacyVersion)
+        {
+            Console.Error.WriteLine("ADC_INITIAL_STAGE privacy-version-refused");
             throw new AdcInitialManagementRefusal();
+        }
         // Never create a second account. Existing installations must
         // authenticate with their real password and current auth requirements.
         var result=await Call(HttpMethod.Post,initialized.GetBoolean()?"/admin/api/login":"/admin/api/bootstrap",
             new{username=approved.Username,password=approved.Password,email=approved.Email,provider="local"});
         if(!result.TryGetProperty("authenticated",out var authenticated)||authenticated.ValueKind!=JsonValueKind.True)
+        {
+            Console.Error.WriteLine(result.TryGetProperty("otpRequired",out var otp)&&otp.ValueKind==JsonValueKind.True
+                ?"ADC_INITIAL_STAGE otp-required":"ADC_INITIAL_STAGE authentication-refused");
             throw new AdcInitialManagementRefusal();
+        }
         session=await Call(HttpMethod.Get,"/admin/api/session");
         if(!session.TryGetProperty("authenticated",out authenticated)||authenticated.ValueKind!=JsonValueKind.True||
             session.GetProperty("username").GetString()!=approved.Username||
