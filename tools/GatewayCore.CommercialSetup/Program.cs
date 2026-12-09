@@ -213,6 +213,8 @@ internal static class Setup
                         "ADC_INITIAL_STAGE verify-running" or
                         "ADC_INITIAL_STAGE rollback-gateway" or
                         "ADC_INITIAL_STAGE rollback-l4" or
+                        "ADC_INITIAL_STAGE forward-budget-expired" or
+                        "ADC_INITIAL_STAGE verify-stopped-baseline" or
                         "ADC_INITIAL_STAGE publish-outcome" or
                         "ADC_INITIAL_STAGE release-fence" or
                         "ADC_INITIAL_STAGE controller-boot" or
@@ -222,7 +224,7 @@ internal static class Setup
                 return captured.ToString();
             }
             var stderr=ReadWorkerError();
-            if(!child.WaitForExit(upgrading?1860000:args[0]=="finalize"?420000:900000))
+            if(!child.WaitForExit(upgrading?1860000:args[0]=="finalize"?810000:900000))
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
             var result=stdout.GetAwaiter().GetResult();
             var workerError=stderr.GetAwaiter().GetResult();

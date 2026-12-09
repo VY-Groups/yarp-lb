@@ -8,7 +8,7 @@ permissions:
 jobs:
   signed-two-version-scm-dpapi:
     runs-on: [self-hosted, Windows, X64, gatewaycore-disposable-acceptance]
-    timeout-minutes: 110
+    timeout-minutes: 150
     environment: gatewaycore-disposable-windows-acceptance
     env:
       GC_ADC_DEDICATED_VM_APPROVED: ${{ vars.GC_ADC_DEDICATED_VM_APPROVED }}
