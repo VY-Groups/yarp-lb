@@ -351,6 +351,7 @@ internal static class AdcShippingOperator
     {
         if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration" or "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
+        if(args[1]=="activate")Console.Error.WriteLine("ADC_INITIAL_STAGE read-policy");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
         var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot";
         if(upgrade?(!requireProvisioned||requireLicense is null||cfg.Upgrade is null||cfg.Purpose!="two-version-upgrade"):cfg.Upgrade is not null)
@@ -396,6 +397,7 @@ internal static class AdcShippingOperator
             if(probe is null)throw new InvalidDataException("Missing protected probe.");
             if(probe.Root is not null)inputs.Add(probe.Root.Path);
         }
+        if(activation)Console.Error.WriteLine("ADC_INITIAL_STAGE validate-host-layout");
         AdcHostPathLayout.Validate(Paths(cfg.Active),Paths(cfg.Candidate),inputs,
             [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory]);
         var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256);
@@ -419,12 +421,10 @@ internal static class AdcShippingOperator
             var gatewayPin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
             var l4Pin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
             committedOnlyRecovery=args[1]=="recover-activation"&&(gatewayPin!=cfg.GatewayService||l4Pin!=cfg.L4Service);
-            var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30));
-            if(requireProvisioned)
-            {
-                AdcNativeServiceControl.RequireManagedScope(AdcNativeServiceControl.Engine.Gateway,gatewayPin,quorum.Scope,TimeSpan.FromSeconds(30));
-                AdcNativeServiceControl.RequireManagedScope(AdcNativeServiceControl.Engine.L4,l4Pin,quorum.Scope,TimeSpan.FromSeconds(30));
-            }
+            if(activation)Console.Error.WriteLine("ADC_INITIAL_STAGE inspect-service-pins");
+            var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30),
+                requireProvisioned?quorum.Scope:null);
+            if(activation)Console.Error.WriteLine("ADC_INITIAL_STAGE inspect-active-storage");
             provisioned=new(cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,
                 identities.Gateway,identities.L4);
         }
@@ -518,6 +518,7 @@ internal static class AdcShippingOperator
             }
             if(activation)
             {
+                Console.Error.WriteLine("ADC_INITIAL_STAGE verify-activation-grant");
                 // Fresh activation consumes its own exact signed transaction;
                 // no prior live deployment journal may exist.
                 if(new AdcDeploymentJournal(cfg.JournalDirectory).Read() is not null)

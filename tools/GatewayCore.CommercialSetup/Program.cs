@@ -190,6 +190,13 @@ internal static class Setup
                         "ADC_WINDOWS_FINALIZE_STAGE verify-final-release" or
                         "ADC_INITIAL_STAGE controller-authority" or
                         "ADC_INITIAL_STAGE controller-activation" or
+                        "ADC_INITIAL_STAGE read-policy" or
+                        "ADC_INITIAL_STAGE validate-host-layout" or
+                        "ADC_INITIAL_STAGE inspect-service-pins" or
+                        "ADC_INITIAL_STAGE inspect-active-storage" or
+                        "ADC_INITIAL_STAGE verify-activation-grant" or
+                        "ADC_INITIAL_STAGE definitive-management-refusal" or
+                        "ADC_INITIAL_STAGE readiness-or-start-refused" or
                         "ADC_INITIAL_STAGE stopped-preflight" or
                         "ADC_INITIAL_STAGE fence-acquire" or
                         "ADC_INITIAL_STAGE fence-confirmed" or
@@ -197,6 +204,12 @@ internal static class Setup
                         "ADC_INITIAL_STAGE start-l4" or
                         "ADC_INITIAL_STAGE start-gateway" or
                         "ADC_INITIAL_STAGE authenticated-readiness" or
+                        "ADC_INITIAL_STAGE readiness-process" or
+                        "ADC_INITIAL_STAGE readiness-sockets" or
+                        "ADC_INITIAL_STAGE readiness-management" or
+                        "ADC_INITIAL_STAGE readiness-data" or
+                        "ADC_INITIAL_STAGE readiness-isolation" or
+                        "ADC_INITIAL_STAGE readiness-recheck" or
                         "ADC_INITIAL_STAGE verify-running" or
                         "ADC_INITIAL_STAGE rollback-gateway" or
                         "ADC_INITIAL_STAGE rollback-l4" or
