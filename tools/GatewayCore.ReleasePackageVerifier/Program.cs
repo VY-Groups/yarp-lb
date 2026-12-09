@@ -150,9 +150,15 @@ try
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(30));
         try{child.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult();Task.WhenAll(output,error).WaitAsync(deadline.Token).GetAwaiter().GetResult();}
         catch(OperationCanceledException){if(!child.HasExited){child.Kill(true);child.WaitForExit();}throw new InvalidOperationException("Upgrade interrupted; recover the original intent.");}
-        if(child.ExitCode!=0||output.Result.Length>8192||error.Result.Length>8192)
-            throw new InvalidOperationException("Detached upgrade worker refused or incomplete.");
+        // Forward only enumerated, non-sensitive stage names, never
+        // unfiltered detached worker stderr or policy contents.
+        foreach(var line in error.Result.Split('\n').Select(x=>x.Trim()))
+            if(line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup")
+                Console.Error.WriteLine(line);
         var marker=output.Result.Trim();
+        var rolledBack=args[5]=="upgrade"&&child.ExitCode==78&&marker=="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK";
+        if((child.ExitCode!=0&&!rolledBack)||output.Result.Length>8192||error.Result.Length>8192)
+            throw new InvalidOperationException("Detached upgrade worker refused or incomplete.");
         if(args[5]=="verify-upgrade-reboot")
         {
             var match=System.Text.RegularExpressions.Regex.Match(marker,
@@ -161,11 +167,12 @@ try
                 throw new InvalidDataException("Distinct boot-bound signed upgrade proof required.");
         }
         else if(args[5]=="prepare-upgrade"?marker!="ADC_TWO_VERSION_UPGRADE_PREPARED":
-            args[5]=="upgrade"?marker!="ADC_TWO_VERSION_UPGRADE_COMMITTED":
+            args[5]=="upgrade"?marker!=(rolledBack?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED"):
             marker is not ("ADC_TWO_VERSION_UPGRADE_COMMITTED" or "ADC_TWO_VERSION_UPGRADE_ROLLEDBACK"))
             throw new InvalidDataException("Exact detached worker terminal evidence required.");
         PackageStage.VerifyProtectedTree(root);VerifyPayload(root);
         Console.WriteLine(marker+" "+commit);
+        if(rolledBack)return 78;
     }
     else if (args[0] == "verify-exchange-pair")
     {
