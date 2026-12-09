@@ -566,14 +566,29 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         licensed_initial=bool(commercial and separate)
         approved_input=None
         if licensed_initial:
-            # Approve the exact public privacy revision from this source
-            # before services start. Confirm it against the live API later.
-            raw=(repo/"control-center/ManagementPrivacyPolicy.cs").read_text().split('private const string RawText = """\n',1)[1].split('\n        """;',1)[0]
+            # C# source is UTF-8, including the non-ASCII em dash. Windows'
+            # default ANSI code page must never participate in approval.
+            # A two-version Windows fixture initially runs the independently
+            # pinned PREVIOUS binary, so derive its notice from that revision.
+            policy_path="control-center/ManagementPrivacyPolicy.cs"
+            if licensed_windows and upgrade_target:
+                installed_source=(pathlib.Path(commercial)/"source.commit").read_text(encoding="ascii").strip()
+                if not re.fullmatch(r"[0-9a-f]{40}",installed_source):
+                    raise RuntimeError("Invalid pinned previous source")
+                policy_source=subprocess.check_output(["git","-C",str(repo),"show",installed_source+":"+policy_path],
+                                                       timeout=30).decode("utf-8")
+            else:
+                policy_source=(repo/policy_path).read_text(encoding="utf-8")
+            # Match ManagementPrivacyPolicy.Text.ReplaceLineEndings("\\n").
+            policy_source=policy_source.replace("\r\n","\n").replace("\r","\n")
+            raw=policy_source.split('private const string RawText = """\n',1)[1].split('\n        """;',1)[0]
             if any(line and not line.startswith("        ") for line in raw.splitlines()):
                 raise RuntimeError("Unexpected policy literal indentation")
             notice="\n".join(line[8:] if line else "" for line in raw.split("\n"))
+            approved_version=hashlib.sha256(notice.encode("utf-8")).hexdigest().upper()
+            print("ADC_APPROVED_PRIVACY_VERSION "+approved_version,flush=True)
             approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
-                            "email":"native-ci@example.invalid","privacyVersion":hashlib.sha256(notice.encode()).hexdigest().upper()}
+                            "email":"native-ci@example.invalid","privacyVersion":approved_version}
             wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
             files(candidate,tcp,vip,"signed-initial-activation")
             rewrite(candidate)
