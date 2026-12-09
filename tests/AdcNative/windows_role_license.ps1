@@ -8,8 +8,20 @@ $names=@('GatewayCoreYarp','GatewayCoreL4')
 $targetSource=$env:GITHUB_SHA
 $twoVersion=$env:GC_ADC_WINDOWS_TWO_VERSION -eq 'true'
 $baselineOnly=$env:GC_ADC_WINDOWS_BASELINE_ONLY -eq 'true'
-if($baselineOnly -and (-not $twoVersion -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch')){throw 'Baseline diagnosis requires manual two-version dispatch'}
 $previousSource='3d2adcd1fef1a046064c3797b147e19a63f48487'
+# Only the separately named diagnostic PR job may select the backport.
+# The normal signed upgrade and role workflows retain the exact original pin.
+$diagnostic=$env:GC_ADC_WINDOWS_BACKPORT_DIAGNOSTIC -eq 'true'
+if($diagnostic){
+    if(-not $twoVersion -or -not $baselineOnly -or $env:GITHUB_EVENT_NAME -ne 'pull_request' -or
+       $env:GITHUB_WORKFLOW -cne 'ADC experimental previous Windows baseline diagnosis'){
+        throw 'Backport diagnostic scope refused'
+    }
+    $previousSource='7a6451f8a396e0b6abdda6e70a68b31f149a7776'
+}
+if($baselineOnly -and (-not $twoVersion -or (-not $diagnostic -and $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch'))){
+    throw 'Baseline diagnosis requires explicitly scoped two-version diagnostic'
+}
 $previousWorktree=Join-Path $env:RUNNER_TEMP 'adc-previous-windows-source'
 $fixture=Join-Path $env:RUNNER_TEMP ('adc-role-'+[Guid]::NewGuid().ToString('N'))
 if((Test-Path $install) -or (Test-Path $root)){throw 'Existing fixture root'}
