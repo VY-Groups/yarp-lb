@@ -5,6 +5,9 @@ using System.Text.Json;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using Microsoft.Win32.SafeHandles;
+using Microsoft.Win32;
+using System.Text.Encodings.Web;
+using System.Text.RegularExpressions;
 
 /// <summary>Fixed native service names; pins must be provisioned locally from
 /// independently reviewed installed definitions, never from a deployment
@@ -213,7 +216,8 @@ internal sealed class AdcNativeServiceControl
     }
     internal static (Pin Current,bool Enabled) BootState(Engine engine,Pin manual,TimeSpan timeout)
     {
-        var s=Inspect(engine,timeout);
+        var native=Windows?TryInspectWindowsNative(engine):null;
+        var s=native is not null&&native.ManualDefinition==manual.DefinitionSha256?native:Inspect(engine,timeout);
         var comparison=Windows?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
         if(!string.Equals(CanonicalExecutablePath(s.ConfiguredExecutablePath),CanonicalExecutablePath(manual.ExecutablePath),comparison))
             throw new InvalidOperationException("Boot configuration executable differs.");
@@ -250,7 +254,10 @@ internal sealed class AdcNativeServiceControl
     private Status Read()
     {
         requireAuthority();
-        var state=Inspect(engine,timeout);
+        // Existing independently approved legacy digests remain authoritative.
+        // Native inspection is usable only when it reproduces the exact pin;
+        // unsupported definitions retain the original full inspection.
+        var state=Windows?InspectWindowsPinned(engine,pin,timeout):Inspect(engine,timeout);
         if(state.DefinitionSha256!=pin.DefinitionSha256)
             throw new InvalidOperationException("Native service definition differs from locally approved pin.");
         var expected=CanonicalExecutablePath(pin.ExecutablePath);
@@ -371,6 +378,116 @@ internal sealed class AdcNativeServiceControl
     [DllImport("advapi32.dll",SetLastError=true,ExactSpelling=true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CloseServiceHandle(IntPtr handle);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ScmConfig
+    {
+        public uint Type,Start,ErrorControl;
+        public IntPtr BinaryPath,LoadOrderGroup;
+        public uint Tag;
+        public IntPtr Dependencies,Account,DisplayName;
+    }
+    [DllImport("advapi32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryServiceConfigW(ScmHandle service,IntPtr buffer,uint size,out uint needed);
+
+    // Native query of the loaded SCM definition plus the same registry fields
+    // included by the original PowerShell 5.1 pin contract. Only support the
+    // unambiguous own-process service representation; all other encodings/
+    // service types stay on the existing full inspection. No new pin format.
+    internal static Status? TryInspectWindowsNative(Engine engine)
+    {
+        if(!OperatingSystem.IsWindows())return null;
+        using var manager=OpenSCManagerW(null,null,1);
+        if(manager.IsInvalid)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        using var service=OpenServiceW(manager,Name(engine),5); // QUERY_CONFIG | QUERY_STATUS
+        if(service.IsInvalid)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        ScmStatus Snapshot()
+        {
+            if(!QueryServiceStatusEx(service,0,out var value,(uint)Marshal.SizeOf<ScmStatus>(),out _))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            return value;
+        }
+        var first=Snapshot();
+        if(QueryServiceConfigW(service,IntPtr.Zero,0,out uint needed)||
+            Marshal.GetLastWin32Error()!=122||needed==0||needed>65536)
+            throw new InvalidOperationException("Native service configuration size unavailable.");
+        var buffer=Marshal.AllocHGlobal(checked((int)needed));
+        try
+        {
+            if(!QueryServiceConfigW(service,buffer,needed,out _))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            var cfg=Marshal.PtrToStructure<ScmConfig>(buffer);
+            if(cfg.Type!=16||first.Type!=16)return null; // SERVICE_WIN32_OWN_PROCESS
+            var startup=cfg.Start switch {2=>"Auto",3=>"Manual",4=>"Disabled",_=>null};
+            var state=first.State switch {1=>"Stopped",2=>"Start Pending",3=>"Stop Pending",4=>"Running",
+                5=>"Continue Pending",6=>"Pause Pending",7=>"Paused",_=>null};
+            var path=Marshal.PtrToStringUni(cfg.BinaryPath);
+            var account=Marshal.PtrToStringUni(cfg.Account);
+            if(startup is null||state is null||string.IsNullOrWhiteSpace(path)||string.IsNullOrWhiteSpace(account))return null;
+            using var registry=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\"+Name(engine),false)
+                ??throw new InvalidOperationException("Native service registry definition unavailable.");
+            // PowerShell @($null) is a single null array element.
+            string?[]? Values(string key)=>registry.GetValue(key,null,RegistryValueOptions.DoNotExpandEnvironmentNames) switch
+            {
+                null=>new string?[]{null},
+                string[] values=>values,
+                string value=>new string?[]{value},
+                _=>null
+            };
+            var environment=Values("Environment");var dependencies=Values("DependOnService");
+            if(environment is null||dependencies is null)return null;
+            bool Simple(string? value)=>value is null||value.All(c=>c>=0x20&&c<=0x7e);
+            if(!Simple(path)||!Simple(account)||!environment.All(Simple)||!dependencies.All(Simple))return null;
+            // Restrict fast path to SCM and registry agreeing on the exact
+            // dependency sequence. Group dependencies are not supported here.
+            var scmDependencies=new List<string>();
+            if(cfg.Dependencies!=IntPtr.Zero)
+            {
+                int offset=0;
+                while(offset<65536)
+                {
+                    var item=Marshal.PtrToStringUni(IntPtr.Add(cfg.Dependencies,offset));
+                    if(string.IsNullOrEmpty(item))break;
+                    scmDependencies.Add(item);
+                    offset=checked(offset+(item.Length+1)*2);
+                }
+            }
+            if(!scmDependencies.SequenceEqual(dependencies.Where(x=>x is not null).Select(x=>x!)))return null;
+            var expanded=Environment.ExpandEnvironmentVariables(path);
+            var match=Regex.Match(expanded,"^\\s*\"([^\"]+)\"");
+            if(!match.Success)match=Regex.Match(expanded,"^\\s*(.+?\\.exe)(?:\\s|$)",RegexOptions.IgnoreCase);
+            if(!match.Success)return null;
+            var executable=match.Groups[1].Value;
+            var normalized=account.Equals("LocalSystem",StringComparison.OrdinalIgnoreCase)?@"NT AUTHORITY\SYSTEM":account;
+            if(normalized.StartsWith(@".\",StringComparison.Ordinal))
+                normalized=Environment.MachineName+normalized[1..];
+            var principal=((SecurityIdentifier)new NTAccount(normalized).Translate(typeof(SecurityIdentifier))).Value;
+            var scopes=environment.Where(x=>x is not null&&Regex.IsMatch(x,@"\AGATEWAYCORE_ADC_LICENSE_SCOPE=[A-F0-9]{64}\z")).ToArray();
+            var managed=environment.Count(x=>x=="GATEWAYCORE_ADC_MANAGED_RUNTIME=1");
+            var scope=scopes.Length==1&&managed==1?scopes[0]!["GATEWAYCORE_ADC_LICENSE_SCOPE=".Length..]:null;
+            var options=new JsonSerializerOptions{Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping};
+            string Definition(string mode)=>Digest(JsonSerializer.Serialize(new
+            {path,account,type="Own Process",start=mode,environment,dependencies},options));
+            var second=Snapshot();
+            if(first.State!=second.State||first.Pid!=second.Pid||first.Type!=second.Type)return null;
+            if(second.Pid>int.MaxValue)return null;
+            int pid=(int)second.Pid;
+            if(state=="Running"&&(pid<=0||WindowsProcessSid(pid)!=principal))
+                throw new InvalidOperationException("Service process principal mismatch.");
+            return new(Definition(startup),state,pid,executable,principal,startup,
+                Definition("Manual"),Definition("Auto"),scope,Definition("Disabled"));
+        }
+        finally{Marshal.FreeHGlobal(buffer);}
+    }
+
+    private static Status InspectWindowsPinned(Engine engine,Pin approved,TimeSpan timeout)
+    {
+        var native=TryInspectWindowsNative(engine);
+        if(native is not null&&native.DefinitionSha256==approved.DefinitionSha256)
+            return native;
+        return Inspect(engine,timeout);
+    }
 
     private Status WaitWindowsTransition(bool start,bool settlingStart,Stopwatch watch)
     {

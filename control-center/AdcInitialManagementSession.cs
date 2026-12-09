@@ -64,7 +64,7 @@ internal sealed class AdcInitialManagementSession
             throw new InvalidDataException("Management state or privacy revision unavailable.");
         if(version.GetString()!=approved.PrivacyVersion)
         {
-            Console.Error.WriteLine("ADC_INITIAL_STAGE privacy-version-refused");
+            AdcInitialTiming.Mark("privacy-version-refused");
             throw new AdcInitialManagementRefusal();
         }
         // Never create a second account. Existing installations must

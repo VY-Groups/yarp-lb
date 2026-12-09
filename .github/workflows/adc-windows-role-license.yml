@@ -3,6 +3,12 @@ name: ADC signed Windows role license acceptance
 # A missing run is NOT a pass; exact-source evidence is a release gate.
 on:
   workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'Focused diagnosis (integrated retains all checks)'
+        type: choice
+        options: [integrated, rollback, positive]
+        default: integrated
 permissions:
   contents: read
 jobs:
@@ -33,4 +39,6 @@ jobs:
         run: python -m pip install aiosmtpd==1.4.6
       - name: Exercise signed commercial SCM payloads on dedicated Windows VM
         shell: powershell
+        env:
+          GC_ADC_WINDOWS_ACTIVATION_SCENARIO: ${{ inputs.scenario || 'integrated' }}
         run: .\tests\AdcNative\windows_role_license.ps1
