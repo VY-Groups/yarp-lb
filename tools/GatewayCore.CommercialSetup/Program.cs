@@ -225,6 +225,24 @@ internal static class Setup
                         "ADC_INITIAL_STAGE release-fence" or
                         "ADC_INITIAL_STAGE terminal-receipt" or
                         "ADC_INITIAL_STAGE controller-boot" or
+                        "ADC_INITIAL_STAGE boot-license-recheck" or
+                        "ADC_INITIAL_STAGE boot-policy-layout" or
+                        "ADC_INITIAL_STAGE boot-service-pins" or
+                        "ADC_INITIAL_STAGE boot-storage" or
+                        "ADC_INITIAL_STAGE boot-transaction" or
+                        "ADC_INITIAL_STAGE boot-require-committed" or
+                        "ADC_INITIAL_STAGE boot-read-receipt" or
+                        "ADC_INITIAL_STAGE boot-verify-manual" or
+                        "ADC_INITIAL_STAGE boot-read-identity" or
+                        "ADC_INITIAL_STAGE boot-save-prepared" or
+                        "ADC_INITIAL_STAGE boot-enable-l4" or
+                        "ADC_INITIAL_STAGE boot-enable-gateway" or
+                        "ADC_INITIAL_STAGE boot-verify-running" or
+                        "ADC_INITIAL_STAGE boot-recheck-identity" or
+                        "ADC_INITIAL_STAGE boot-save-enabled" or
+                        "ADC_INITIAL_STAGE boot-enabled" or
+                        "ADC_INITIAL_STAGE boot-restore" or
+                        "ADC_INITIAL_STAGE boot-restored" or
                         "ADC_INITIAL_STAGE controller-timeout")
                         Console.Error.WriteLine(line);
                 }

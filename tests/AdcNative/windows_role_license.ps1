@@ -10,7 +10,7 @@ $twoVersion=$env:GC_ADC_WINDOWS_TWO_VERSION -eq 'true'
 $baselineOnly=$env:GC_ADC_WINDOWS_BASELINE_ONLY -eq 'true'
 if($baselineOnly -and (-not $twoVersion -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch')){throw 'Baseline diagnosis requires manual two-version dispatch'}
 # CI-only separately compiled previous source; see WINDOWS_CI_BASELINE_REVIEW.md.
-$previousSource='7a6451f8a396e0b6abdda6e70a68b31f149a7776'
+$previousSource='62f7a7826d3ef2b017f14766c5468474780c7ef2'
 $previousWorktree=Join-Path $env:RUNNER_TEMP 'adc-previous-windows-source'
 $fixture=Join-Path $env:RUNNER_TEMP ('adc-role-'+[Guid]::NewGuid().ToString('N'))
 if((Test-Path $install) -or (Test-Path $root)){throw 'Existing fixture root'}
