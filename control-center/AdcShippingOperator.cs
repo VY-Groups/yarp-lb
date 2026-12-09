@@ -204,9 +204,11 @@ internal static class AdcShippingOperator
 
     private static int RunUpgrade(string[] args,HostDocument cfg,AdcHostApproval approval,FleetQuorum quorum,Action requireLicense)
     {
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE policy");
         if(cfg.Management.InitialCredentials is not null)throw new InvalidDataException("Upgrade requires existing authenticated administration.");
         var a=approval.Read();var release=cfg.Upgrade!;
         var preparation=new AdcCustomerMigrationPreparation(cfg.BackupDirectory,args[3],quorum.Scope,approval);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE storage");
         var storage=AdcNativeUpgradeRuntime.Storage(cfg);
         var intent=new AdcUpgradeCoordinator.Intent(a.Transaction,a.Sequence,quorum.Scope,args[3],
             release.PreviousSource,release.TargetSource,a.Before,a.After);
@@ -252,9 +254,12 @@ internal static class AdcShippingOperator
                 b.Identity==a.Before?beforeProbes:b.Identity==a.After?afterProbes:throw new InvalidDataException("Unapproved upgrade snapshot."),
                 management,GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4),
                 cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE runtime");
             var runtime=new AdcNativeUpgradeRuntime(release,cfg,approval,preparation,storage,Active,Candidate,Host,quorum.Scope,Require);
             var coordinator=new AdcUpgradeCoordinator(cfg.JournalDirectory,intent,runtime);
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE authority");
             Require();
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE history");
             var history=new AdcDeploymentJournal(cfg.JournalDirectory);
             var existing=coordinator.Read();
             var prior=history.Read();
@@ -267,12 +272,17 @@ internal static class AdcShippingOperator
             {
                 if(coordinator.Read() is not null)throw new InvalidOperationException("Upgrade already dispatched.");
                 var before=Active();var after=Candidate();
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE grant");
                 VerifyGrant(before,after);
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE verify-pair");
                 runtime.VerifyWorkerAndPair();
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-previous");
                 var observed=runtime.Observe();
                 if(observed.Source!=release.PreviousSource||observed.Configuration!=a.Before||!observed.GatewayReady||!observed.L4Ready)
                     throw new InvalidOperationException("Healthy previous release required.");
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE validate-candidate");
                 Host(after).ValidateShippingConfigurations(after);
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE prepare-backup");
                 preparation.Prepare(before,()=>VerifyGrant(Active(),Candidate()));
                 Console.WriteLine("ADC_TWO_VERSION_UPGRADE_PREPARED");return 0;
             }
@@ -398,6 +408,7 @@ internal static class AdcShippingOperator
             if(probe.Root is not null)inputs.Add(probe.Root.Path);
         }
         if(activation)AdcInitialTiming.Mark("validate-host-layout");
+        if(boot)AdcInitialTiming.Mark("boot-policy-layout");
         AdcHostPathLayout.Validate(Paths(cfg.Active),Paths(cfg.Candidate),inputs,
             [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory]);
         var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256);
@@ -417,6 +428,7 @@ internal static class AdcShippingOperator
         var committedOnlyRecovery=false;
         if(cfg.Schema==2)
         {
+            if(boot)AdcInitialTiming.Mark("boot-service-pins");
             var allowBootMode=boot||((health||runtimeProof)&&cfg.Purpose=="initial-activation")||args[1]=="recover-activation";
             var gatewayPin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
             var l4Pin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
@@ -425,6 +437,7 @@ internal static class AdcShippingOperator
             var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30),
                 requireProvisioned?quorum.Scope:null);
             if(activation)AdcInitialTiming.Mark("inspect-active-storage");
+            if(boot)AdcInitialTiming.Mark("boot-storage");
             provisioned=new(cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,
                 identities.Gateway,identities.L4);
         }
@@ -519,6 +532,7 @@ internal static class AdcShippingOperator
             if(activation)
             {
                 AdcInitialTiming.Mark("verify-activation-grant");
+                if(boot)AdcInitialTiming.Mark("boot-history");
                 // Fresh activation consumes its own exact signed transaction;
                 // no prior live deployment journal may exist.
                 if(new AdcDeploymentJournal(cfg.JournalDirectory).Read() is not null)
@@ -536,6 +550,7 @@ internal static class AdcShippingOperator
                         throw new InvalidDataException("Initial activation grant refused.");
                     beforeProbes.RequireCoverage(before.Plan);
                 }
+                if(boot)AdcInitialTiming.Mark("boot-receipt-context");
                 var initial=new AdcInitialActivation(cfg.LockDirectory,args[3],quorum.Scope,approval,new AdcRaftFence(quorum),
                     require=>new AdcNativeHostLifecycle(new AdcActivationHostPolicy(approval,require,beforeProbes,management,
                         GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4),cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
@@ -544,6 +559,7 @@ internal static class AdcShippingOperator
                     activationMayProceed);
                 if(boot)
                 {
+                    AdcInitialTiming.Mark("boot-transaction");
                     void Majority()
                     {
                         using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
