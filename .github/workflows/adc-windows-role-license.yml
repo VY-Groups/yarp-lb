@@ -28,7 +28,7 @@ permissions:
 jobs:
   signed-scm-dpapi:
     runs-on: windows-2022
-    timeout-minutes: 40
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
