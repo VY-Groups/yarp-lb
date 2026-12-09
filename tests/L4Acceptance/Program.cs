@@ -320,6 +320,7 @@ try
     await ValidateWeightedRandom();
     await ValidateWeightedRandom(sourceHash:true);
     await ValidatePriorityFailover();
+    if(OperatingSystem.IsWindows())await ValidateUdpEchoAfterClosedPeer();
     await L4LatencyAcceptance.RunAsync(dll, scratch, stop.Token);
     await L4BackendCapacityAcceptance.RunAsync(dll,scratch,stop.Token);
     // Verify active health rejects down nodes rather than repeatedly relying on connect exceptions.
@@ -1235,13 +1236,56 @@ static async Task TcpEcho(TcpListener listener,string id,CancellationToken token
     }
     catch(SocketException) when(token.IsCancellationRequested){}
 }
+// A real unconnected fixture backend must survive a late ICMP error from
+// a retired peer and still serve an independent live client. The OS need
+// not deliver ICMP on every run; success always requires a real echo.
+async Task ValidateUdpEchoAfterClosedPeer()
+{
+    using var backend=new UdpClient(new IPEndPoint(IPAddress.Loopback,0));
+    using var closedPeer=new UdpClient(new IPEndPoint(IPAddress.Loopback,0));
+    var retired=(IPEndPoint)closedPeer.Client.LocalEndPoint!;
+    closedPeer.Close();
+    using var lifetime=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    int received=0;
+    var worker=UdpEcho(backend,"fixture",lifetime.Token,()=>Interlocked.Increment(ref received));
+    try
+    {
+        await backend.SendAsync(Encoding.UTF8.GetBytes("late-reply"),retired,lifetime.Token);
+        using var live=new UdpClient(AddressFamily.InterNetwork);
+        live.Connect((IPEndPoint)backend.Client.LocalEndPoint!);
+        await live.SendAsync(Encoding.UTF8.GetBytes("after-retired-peer"),lifetime.Token);
+        var reply=await live.ReceiveAsync(lifetime.Token);
+        Assert(Encoding.UTF8.GetString(reply.Buffer)=="fixture|after-retired-peer"&&
+            Volatile.Read(ref received)==1&&!worker.IsCompleted,
+            "Windows unconnected UDP echo remains available after retired peer");
+    }
+    finally
+    {
+        lifetime.Cancel();
+        await worker;
+    }
+}
 static async Task UdpEcho(UdpClient listener,string id,CancellationToken token,Action recordReceived,Func<bool>? probeHealthy = null, Func<string,bool>? dropResponse = null)
 {
     try
     {
         while(!token.IsCancellationRequested)
         {
-            var packet=await listener.ReceiveAsync(token);
+            UdpReceiveResult packet;
+            try { packet=await listener.ReceiveAsync(token); }
+            catch(SocketException ex) when(OperatingSystem.IsWindows() &&
+                ex.SocketErrorCode==SocketError.ConnectionReset && !listener.Client.Connected)
+            {
+                // Winsock reports a late ICMP port-unreachable on the next
+                // receive of an unconnected UDP server socket. A completed
+                // probe/retired relay may have closed its source port before
+                // our reply arrived. This is not a failure of the listener.
+                // Keep receiving for other clients; do not retry any send.
+                // Connected sockets, other errors and all traffic assertions
+                // retain their existing failure semantics.
+                if(token.IsCancellationRequested)break;
+                continue;
+            }
             if (packet.Buffer.Length > 0 && packet.Buffer[0] == 0xff)
             {
                 var prefix = Encoding.ASCII.GetBytes(id + "|");
