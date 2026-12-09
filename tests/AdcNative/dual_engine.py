@@ -4,6 +4,7 @@ and exact HTTP/3/TCP/UDP. Commercial Linux acceptance also runs with distinct
 provisioned service identities and a controller-only Raft credential.
 """
 import contextlib
+import faulthandler
 import errno
 import hashlib
 import http.server
@@ -200,10 +201,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         # ExitStack closes before the shared-origin context, so stop and join
         # serve_forever before its socket is closed and the interpreter exits.
         def stop_backend():
+            print('ADC_FIXTURE_CLEANUP http BEGIN',flush=True)
             backend.shutdown()
             backend.server_close()
             backend_thread.join(timeout=5)
             if backend_thread.is_alive():raise RuntimeError("Shared HTTP origin did not stop")
+            print('ADC_FIXTURE_CLEANUP http PASS',flush=True)
         resources.callback(stop_backend)
         def crypto(*args):run([openssl,*args])
         crypto("req","-new","-x509","-nodes","-newkey","rsa:3072","-days","7","-subj","/CN=ADC Disposable CA",
@@ -1184,12 +1187,15 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
         if licensed_windows:
+            faulthandler.dump_traceback_later(60,repeat=True)
+            print('ADC_FIXTURE_CLEANUP native BEGIN',flush=True)
             # Outer signed-role fixture owns these registrations; leave them
             # stopped and disabled for its exact cleanup, not deleted here.
             for name in names:native("stop",name)
             for name in names:
                 wait(lambda n=name:stopped(n),"licensed Windows cleanup "+name)
                 run(["sc.exe","config",name,"start=","disabled"])
+            print("ADC_FIXTURE_CLEANUP native PASS",flush=True)
         for name in created:
             native("stop",name)
         for name in created:
@@ -1202,6 +1208,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     run(["systemctl","unmask",name])
                 (pathlib.Path("/usr/lib/systemd/system" if upgrade_target else "/etc/systemd/system" if separate else "/run/systemd/system")/name).unlink()
         if created and not windows:run(["systemctl","daemon-reload"])
-        if initialized and windows:shutil.rmtree(state.parent)
+        if initialized and windows:
+            print('ADC_FIXTURE_CLEANUP state BEGIN',flush=True)
+            shutil.rmtree(state.parent)
+            print('ADC_FIXTURE_CLEANUP state PASS',flush=True)
         # Provisioning is confined to a fresh hosted VM; never remove the
         # fixed commissioned root from a customer host or reuse its state.
