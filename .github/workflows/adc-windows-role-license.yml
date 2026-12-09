@@ -9,7 +9,17 @@ jobs:
   signed-scm-dpapi:
     runs-on: [self-hosted, Windows, X64, gatewaycore-disposable-acceptance]
     timeout-minutes: 40
+    environment: gatewaycore-disposable-windows-acceptance
+    env:
+      GC_ADC_DEDICATED_VM_APPROVED: ${{ vars.GC_ADC_DEDICATED_VM_APPROVED }}
     steps:
+      - name: Require independently provisioned disposable VM
+        shell: powershell
+        run: |
+          if($env:GC_ADC_DEDICATED_VM_APPROVED -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'self-hosted' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch'){throw 'Dedicated acceptance approval required'}
+          $marker=Join-Path $env:ProgramData 'GatewayCoreAcceptance\disposable-runner.txt'
+          if(-not (Test-Path -LiteralPath $marker -PathType Leaf)){throw 'Disposable VM marker missing'}
+          if((Get-Content -LiteralPath $marker -Raw).Trim() -cne ('GatewayCore disposable acceptance VM '+$env:COMPUTERNAME)){throw 'Disposable VM marker mismatch'}
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:

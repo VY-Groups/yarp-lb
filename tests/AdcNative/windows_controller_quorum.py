@@ -24,9 +24,12 @@ ARCHIVE = f"etcd-{VERSION}-windows-amd64.zip"
 # Official etcd-io/etcd release asset digest, pinned independently of download.
 DIGEST = "f90836fe7b544ae10ab8ac7fc52475f5388db56bcab78cf2f640cc67a74fc7ea"
 SIZE = 25795167
+dedicated = (os.environ.get("RUNNER_ENVIRONMENT") == "self-hosted" and
+             os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch" and
+             os.environ.get("GC_ADC_DEDICATED_VM_APPROVED") == "true")
 if (os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true" or
-    os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" or len(sys.argv) != 3):
-    raise SystemExit("Disposable hosted Windows fixture required")
+    (os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted" and not dedicated) or len(sys.argv) != 3):
+    raise SystemExit("Disposable Windows acceptance fixture required")
 scope = sys.argv[2]
 if scope != hashlib.sha256(b"engine-ci\nci\nci").hexdigest().upper():
     raise RuntimeError("Unexpected disposable license allocation")

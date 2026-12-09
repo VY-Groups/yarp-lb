@@ -25,9 +25,13 @@ import time
 import urllib.error
 import urllib.request
 
-if os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
-    raise SystemExit("REFUSED: disposable hosted runners only")
 windows=platform.system()=="Windows"
+dedicated=(windows and os.environ.get("RUNNER_ENVIRONMENT")=="self-hosted" and
+           os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and
+           os.environ.get("GC_ADC_DEDICATED_VM_APPROVED")=="true" and
+           os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
+if os.environ.get("GITHUB_ACTIONS")!="true" or (os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" and not dedicated):
+    raise SystemExit("REFUSED: disposable acceptance runners only")
 if not windows and (platform.system()!="Linux" or os.geteuid()!=0):
     raise SystemExit("REFUSED: disposable Linux fixture requires root")
 os.umask(0o077)

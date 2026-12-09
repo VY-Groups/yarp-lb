@@ -1,7 +1,14 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 $ErrorActionPreference='Stop'
-if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'Hosted runner only'}
+# The dedicated path is restricted to an explicitly approved manual test VM.
+# No existing installation or service is accepted (checked below).
+$dedicated=$env:RUNNER_ENVIRONMENT -ceq 'self-hosted' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:GC_ADC_DEDICATED_VM_APPROVED -ceq 'true'
+if($env:GITHUB_ACTIONS -ne 'true' -or ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -and -not $dedicated)){throw 'Disposable acceptance runner only'}
+if($dedicated){
+    $marker=Join-Path $env:ProgramData 'GatewayCoreAcceptance\disposable-runner.txt'
+    if(-not (Test-Path -LiteralPath $marker -PathType Leaf) -or (Get-Content -LiteralPath $marker -Raw).Trim() -cne ('GatewayCore disposable acceptance VM '+$env:COMPUTERNAME)){throw 'Dedicated VM marker missing or mismatched'}
+}
 $install=Join-Path $env:ProgramFiles 'GatewayCore\ADC'
 $root=Join-Path $env:ProgramData 'GatewayCoreADC'
 $names=@('GatewayCoreYarp','GatewayCoreL4')

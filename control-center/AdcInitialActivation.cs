@@ -156,8 +156,13 @@ internal sealed class AdcInitialActivation
                     verifyRunning();Require();
                     outcome="activated";
                 }
+                catch(AdcInitialManagementRefusal)
+                {
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE definitive-management-refusal");
+                }
                 catch(Exception ex)
                 {
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE readiness-or-start-refused");
                     Console.Error.WriteLine("Initial activation incomplete: "+ex.GetType().Name);
                 }
             }

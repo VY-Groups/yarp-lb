@@ -2,6 +2,9 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using Microsoft.Win32.SafeHandles;
 
 /// <summary>Fixed native service names; pins must be provisioned locally from
 /// independently reviewed installed definitions, never from a deployment
@@ -91,11 +94,6 @@ internal sealed class AdcNativeServiceControl
                 "if($account -eq 'LocalSystem'){$account='NT AUTHORITY\\SYSTEM'}; "+
                 "if($account.StartsWith('.\\')){$account=$env:COMPUTERNAME+$account.Substring(1)}; "+
                 "$sid=([Security.Principal.NTAccount]::new($account)).Translate([Security.Principal.SecurityIdentifier]).Value; "+
-                "if($s.State -eq 'Running'){ "+
-                "$p=Get-CimInstance Win32_Process -Filter ('ProcessId='+[int]$s.ProcessId); "+
-                "if($null -eq $p){throw 'Missing service process'}; "+
-                "$o=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid; "+
-                "if($o.ReturnValue -ne 0 -or $o.Sid -ne $sid){throw 'Service process principal mismatch'} }; "+
                 "$scope=@($r.Environment|Where-Object {$_ -cmatch '^GATEWAYCORE_ADC_LICENSE_SCOPE=[A-F0-9]{64}$'}); "+
                 "$managed=@($r.Environment|Where-Object {$_ -cmatch '^GATEWAYCORE_ADC_MANAGED_RUNTIME=1$'}); "+
                 "$bound=if($scope.Count -eq 1 -and $managed.Count -eq 1){$scope[0].Substring($scope[0].IndexOf('=')+1)}else{$null}; "+
@@ -105,9 +103,16 @@ internal sealed class AdcNativeServiceControl
                 "[ordered]@{definition=$actual;manual=$manual;automatic=$automatic;disabled=$disabled;startup=$s.StartMode;scope=$bound;state=$s.State;pid=[int]$s.ProcessId;executable=$exe;principal=$sid}|ConvertTo-Json -Compress";
             using var json=JsonDocument.Parse(Run(Ps(),["-NoLogo","-NoProfile","-NonInteractive","-Command",script],timeout));
             var row=json.RootElement;
-            return new(Digest(row.GetProperty("definition").GetString()!),row.GetProperty("state").GetString()!,
-                row.GetProperty("pid").GetInt32(),row.GetProperty("executable").GetString()!,
-                row.GetProperty("principal").GetString()!,
+            var state=row.GetProperty("state").GetString()!;
+            var pid=row.GetProperty("pid").GetInt32();
+            var principal=row.GetProperty("principal").GetString()!;
+            // Query the actual primary process token with minimal native
+            // access rights. Avoid a second WMI query/method dispatch in
+            // every SCM observation; preserve the exact configured SID.
+            if(state=="Running"&&(pid<=0||WindowsProcessSid(pid)!=principal))
+                throw new InvalidOperationException("Service process principal mismatch.");
+            return new(Digest(row.GetProperty("definition").GetString()!),state,
+                pid,row.GetProperty("executable").GetString()!,principal,
                 row.GetProperty("startup").GetString(),Digest(row.GetProperty("manual").GetString()!),Digest(row.GetProperty("automatic").GetString()!),row.GetProperty("scope").GetString(),Digest(row.GetProperty("disabled").GetString()!));
         }
         if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
@@ -175,11 +180,36 @@ internal sealed class AdcNativeServiceControl
             uid.ToString(System.Globalization.CultureInfo.InvariantCulture),ManagedScope:bound);
     }
 
+    [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)]
+    private static extern SafeProcessHandle OpenProcess(uint access,[MarshalAs(UnmanagedType.Bool)]bool inherit,int pid);
+    [DllImport("advapi32.dll",SetLastError=true,ExactSpelling=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(SafeProcessHandle process,uint access,out SafeAccessTokenHandle token);
+
+    private static string WindowsProcessSid(int pid)
+    {
+        if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
+        using var process=OpenProcess(0x1000,false,pid); // PROCESS_QUERY_LIMITED_INFORMATION
+        if(process.IsInvalid)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        if(!OpenProcessToken(process,0x0008,out var token)) // TOKEN_QUERY
+        {
+            var error=Marshal.GetLastWin32Error();token?.Dispose();
+            throw new System.ComponentModel.Win32Exception(error);
+        }
+        using(token)
+        using(var identity=new WindowsIdentity(token.DangerousGetHandle()))
+            return identity.User?.Value??throw new InvalidDataException("Native service process SID unavailable.");
+    }
+
+    private static void RequireScope(Status observed,string scope)
+    {
+        if(!FleetRolloutJournal.IsDigest(scope)||observed.ManagedScope!=scope)
+            throw new InvalidOperationException("Approved service definition must bind the exact controller licensed scope.");
+    }
     internal static void RequireManagedScope(Engine engine,Pin approved,string scope,TimeSpan timeout)
     {
-        var s=Inspect(engine,timeout);
-        if(!FleetRolloutJournal.IsDigest(scope)||s.DefinitionSha256!=approved.DefinitionSha256||s.ManagedScope!=scope)
-            throw new InvalidOperationException("Approved service definition must bind the exact controller licensed scope.");
+        var service=new AdcNativeServiceControl(engine,approved,()=>{},timeout);
+        RequireScope(service.Read(),scope);
     }
     internal static (Pin Current,bool Enabled) BootState(Engine engine,Pin manual,TimeSpan timeout)
     {
@@ -253,12 +283,15 @@ internal sealed class AdcNativeServiceControl
         return Run("/usr/bin/id",["-u"],timeout).Trim();
     }
 
-    internal static (string Gateway,string L4) VerifyIndependentConfigured(Pin gatewayPin,Pin l4Pin,TimeSpan timeout)
+    internal static (string Gateway,string L4) VerifyIndependentConfigured(Pin gatewayPin,Pin l4Pin,TimeSpan timeout,string? managedScope=null)
     {
         var gateway=new AdcNativeServiceControl(Engine.Gateway,gatewayPin,()=>{},timeout);
         var l4=new AdcNativeServiceControl(Engine.L4,l4Pin,()=>{},timeout);
         var g=gateway.Read();var l=l4.Read();
         RequireIndependentPrincipals(g.Principal,l.Principal,CurrentPrincipal(timeout),Windows);
+        // Bind the scope to the same independently validated definition and
+        // principal snapshot, not two extra potentially divergent SCM reads.
+        if(managedScope is not null){RequireScope(g,managedScope);RequireScope(l,managedScope);}
         return(g.Principal,l.Principal);
     }
 
@@ -266,10 +299,12 @@ internal sealed class AdcNativeServiceControl
     {
         var gateway=new AdcNativeServiceControl(Engine.Gateway,gatewayPin,()=>{},timeout);
         var l4=new AdcNativeServiceControl(Engine.L4,l4Pin,()=>{},timeout);
-        var g=gateway.RunningIdentity();var l=l4.RunningIdentity();
+        var g=gateway.RunningIdentity(gateway.Read(),out var firstG);
+        var l=l4.RunningIdentity(l4.Read(),out var firstL);
         var gs=gateway.Read();var ls=l4.Read();
         if(!Running(gs)||!Running(ls)||gs.Pid!=g.Pid||ls.Pid!=l.Pid||
-            gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l)
+            gs.Principal!=firstG.Principal||ls.Principal!=firstL.Principal||
+            Identify(gs.Pid)!=g||Identify(ls.Pid)!=l)
             throw new InvalidOperationException("Service principal observation changed.");
         RequireIndependentPrincipals(gs.Principal,ls.Principal,CurrentPrincipal(timeout),Windows);
     }
@@ -298,15 +333,15 @@ internal sealed class AdcNativeServiceControl
         return Stopped(g)&&Stopped(l);
     }
     internal bool IsStopped()=>Stopped(Read());
-    internal ProcessIdentity RunningIdentity()
+    internal ProcessIdentity RunningIdentity()=>RunningIdentity(Read(),out _);
+    private ProcessIdentity RunningIdentity(Status before,out Status after)
     {
-        var before=Read();
         if(!Running(before))throw new InvalidOperationException("Native service is not running.");
         var identity=Identify(before.Pid);
         if(!string.Equals(identity.ExecutablePath,Path.GetFullPath(pin.ExecutablePath),
             Windows?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal))
             throw new InvalidOperationException("Running service executable differs from pin.");
-        var after=Read();
+        after=Read();
         if(!Running(after)||after.Pid!=identity.Pid||after.Principal!=before.Principal||Identify(after.Pid)!=identity)
             throw new InvalidOperationException("Native service identity changed during inspection.");
         return identity;
@@ -315,7 +350,7 @@ internal sealed class AdcNativeServiceControl
     private void Change(bool start)
     {
         var initial=Read();
-        if(start&&Running(initial)){_ = RunningIdentity();return;}
+        if(start&&Running(initial)){_ = RunningIdentity(initial,out _);return;}
         if(start&&!Stopped(initial))throw new InvalidOperationException("Service is not confirmed stopped.");
         if(!start)
         {
@@ -327,7 +362,7 @@ internal sealed class AdcNativeServiceControl
             while(true)
             {
                 if(Stopped(initial))return;
-                if(Running(initial)){_ = RunningIdentity();break;}
+                if(Running(initial)){_ = RunningIdentity(initial,out _);break;}
                 if(!Windows&&initial.Pid==0&&initial.State=="activating/auto-restart")
                 {
                     // No current process to identify. A manager-level stop
@@ -357,7 +392,7 @@ internal sealed class AdcNativeServiceControl
         while(watch.Elapsed<timeout)
         {
             var state=Read();
-            if(start&&Running(state)){_ = RunningIdentity();return;}
+            if(start&&Running(state)){_ = RunningIdentity(state,out _);return;}
             if(!start&&Stopped(state))return;
             if(start&&Stopped(state))throw new InvalidOperationException("Native service failed startup.");
             Thread.Sleep(150);
