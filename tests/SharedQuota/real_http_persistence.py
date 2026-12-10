@@ -139,6 +139,25 @@ def main():
             pins=[fingerprint(node) for node in nodes]
             check(pins[0]==pins[1],"Matching reviewed cluster fingerprints differ")
             redis=redis_start()
+            # A valid private authority file and authenticated Redis connection
+            # must not authorize a different reviewed cluster snapshot.
+            stale=nodes[0]
+            stale.stop()
+            stale_private=stale.root/"persistence.json"
+            wrong_pin=("0" if pins[0][0]!="0" else "1")+pins[0][1:]
+            stale_raw=json.dumps({"clusterId":"shared","clusterSha256":wrong_pin,
+                "fleetScope":"disposable-http","redis":f"localhost:{redis_port},ssl=true,sslHost=localhost,password={password}",
+                "hmacKeyBase64":secret,"capacity":1,"lifetimeMinutes":1}).encode()
+            private_write(stale_private,stale_raw)
+            stale.start({"GATEWAY_ADC_PERSISTENCE_FILE":str(stale_private),
+                "GATEWAY_ADC_PERSISTENCE_SHA256":sha(stale_raw)},
+                diagnostic_log=work/(stale.root.name+"-startup.log"))
+            traffic(stale,expected=503)
+            check(cli("KEYS","gatewaycore:persistence:v1:*")=="",
+                "Mismatched reviewed cluster created persistence state")
+            body,_=request(stale.port,"/work/ordinary")
+            check(body in (b"a",b"b"),"Snapshot mismatch affected unrelated cluster")
+            print("ADC_HTTP_SHARED_PERSISTENCE_SNAPSHOT_REFUSAL_PASS")
             envs=[]
             for node,pin in zip(nodes,pins):
                 node.stop()
