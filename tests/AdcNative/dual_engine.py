@@ -62,6 +62,11 @@ names=["GatewayCoreYarp","GatewayCoreL4"] if windows else ["gatewaycore-yarp.ser
 def run(args,check=True,timeout=60,env=None):
     r=subprocess.run([str(x) for x in args],capture_output=True,text=True,timeout=timeout,env=env)
     if check and r.returncode:
+        # Preserve every bounded sanitized upgrade-stage marker independently
+        # of the general output tail. Do not dump arbitrary credential output.
+        for line in r.stderr.splitlines():
+            if re.fullmatch(r"ADC_UPGRADE_STAGE [a-z-]{1,48}|ADC_UPGRADE_COMMAND_EXIT -?[0-9]{1,10}",line):
+                print(line,flush=True)
         raise RuntimeError(f"{args[0]} failed ({r.returncode}): {r.stdout[-4000:]} {r.stderr[-4000:]}")
     return r
 def absent(name):
@@ -635,7 +640,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     raise RuntimeError("Activation leaked approved input")
                 print(r.stdout,flush=True)
                 for line in r.stderr.splitlines():
-                    if re.fullmatch(r"ADC_INITIAL_TIMING [a-z-]{1,48} [0-9]{1,9}",line):
+                    if re.fullmatch(r"ADC_INITIAL_STAGE [a-z-]{1,48}|ADC_INITIAL_TIMING [a-z-]{1,48} [0-9]{1,9}",line):
                         print(line,flush=True)
                 if r.returncode or "ADC_NATIVE_"+op.upper().replace("-","_")+"_PASS" not in r.stdout:
                     raise RuntimeError("Signed activation acceptance failed: "+r.stderr[-4000:])

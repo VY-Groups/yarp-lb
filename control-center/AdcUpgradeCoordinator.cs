@@ -114,13 +114,17 @@ internal sealed class AdcUpgradeCoordinator
     }
     private void Apply(bool target)
     {
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE apply-stop");
         runtime.RequireAuthority();runtime.StopAndInhibitBoth();
         runtime.RequireAuthority();runtime.VerifyStoppedAndInhibited();
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE apply-exchange");
         runtime.RequireAuthority();runtime.SelectRelease(target?intent.TargetSource:intent.PreviousSource,
             target?intent.PreviousSource:intent.TargetSource);
         runtime.RequireAuthority();runtime.VerifyStoppedAndInhibited();
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE apply-configuration");
         runtime.RequireAuthority();runtime.RestoreOrMigrateConfiguration(target?intent.After:intent.Before);
         runtime.RequireAuthority();runtime.VerifyStoppedAndInhibited();
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE apply-start");
         runtime.RequireAuthority();runtime.RestoreApprovedStartupAndStart();
         runtime.RequireAuthority();
     }
@@ -132,7 +136,9 @@ internal sealed class AdcUpgradeCoordinator
         runtime.RequireAuthority();
         if(Read() is not null)throw new InvalidOperationException("Existing upgrade requires recovery.");
         runtime.VerifyPrepared(intent.PreviousSource,intent.TargetSource,intent.Before,intent.After);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-observe-before");
         _=Observe(false);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-save-prepared");
         Save(Phase.Prepared,create:true);
         try
         {
@@ -140,6 +146,7 @@ internal sealed class AdcUpgradeCoordinator
             Save(Phase.Applying);
             Apply(true);
             Save(Phase.Verifying);
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-observe-target");
             return Save(Phase.Committed,Observe(true));
         }
         catch(Exception failure)
@@ -148,6 +155,7 @@ internal sealed class AdcUpgradeCoordinator
             // No authority means no further mutations; keep intent unresolved.
             try
             {
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-compensate");
                 var terminal=Recover();
                 // A verified compensation is a terminal outcome, not an
                 // unresolved exception. The shipping operator must reconcile
