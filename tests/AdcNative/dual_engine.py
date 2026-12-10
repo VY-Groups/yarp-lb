@@ -183,11 +183,29 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 # Only the disposable CA goes in machine trust, which is
                 # available to the independently registered SCM account.
                 der=ssl.PEM_cert_to_DER_cert(mail_ca.read_text())
-                thumbprint=hashlib.sha1(der,usedforsecurity=False).hexdigest().upper()
                 cer=root/"smtp-ca.cer";cer.write_bytes(der)
                 certutil=pathlib.Path(os.environ["SystemRoot"])/"System32/certutil.exe"
+                powershell=pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+                cleanup_env=dict(os.environ)
+                cleanup_env["GC_ADC_TEST_CA_CERT"]=str(cer)
+                def remove_mail_trust():
+                    # Remove only the exact disposable certificate bytes. Do
+                    # not derive a weak SHA-1 identity for certutil cleanup.
+                    script=(
+                        "$ErrorActionPreference='Stop';"
+                        "$expected=[Convert]::ToBase64String([IO.File]::ReadAllBytes($env:GC_ADC_TEST_CA_CERT));"
+                        "$store=[Security.Cryptography.X509Certificates.X509Store]::new("
+                        "[Security.Cryptography.X509Certificates.StoreName]::Root,"
+                        "[Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine);"
+                        "$store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite);"
+                        "try{$matches=@();foreach($cert in $store.Certificates){"
+                        "if([Convert]::ToBase64String($cert.RawData) -ceq $expected){$matches+=$cert}};"
+                        "foreach($cert in $matches){$store.Remove($cert);$cert.Dispose()}}"
+                        "finally{$store.Close()}"
+                    )
+                    run([powershell,"-NoProfile","-NonInteractive","-Command",script],env=cleanup_env)
+                resources.callback(remove_mail_trust)
                 run([certutil,"-f","-addstore","Root",cer])
-                resources.callback(lambda:run([certutil,"-delstore","Root",thumbprint]))
             else:
                 trust_anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-adc-"+secrets.token_hex(8)+".crt")
                 if trust_anchor.exists() or trust_anchor.is_symlink():
