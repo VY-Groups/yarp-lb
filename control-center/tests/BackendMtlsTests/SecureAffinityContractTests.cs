@@ -8,6 +8,34 @@ internal static class SecureAffinityContractTests
             if (!ok) throw new Exception("Secure affinity: " + label);
             Console.WriteLine("PASS: " + label);
         }
+        var admission = new HttpPersistenceAdmission();
+        var hold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var active = Enumerable.Range(0, 64).Select(_ =>
+            admission.TryRunAsync(() => hold.Task, CancellationToken.None)).ToArray();
+        Check(active.All(t => !t.IsCompleted), "64 concurrent authority operations admitted");
+        var invoked = false;
+        Check(!admission.TryRunAsync(() => { invoked = true; return Task.FromResult(true); },
+            CancellationToken.None).GetAwaiter().GetResult() && !invoked,
+            "saturated authority refuses immediately without invoking lookup");
+        hold.SetResult(true);
+        Check(Task.WhenAll(active).GetAwaiter().GetResult().All(ok => ok),
+            "admitted operations complete and release reservations");
+        Check(!admission.TryRunAsync(() => { invoked = true; return Task.FromResult(true); },
+            new CancellationToken(true)).GetAwaiter().GetResult() && !invoked,
+            "cancelled request cannot invoke lookup");
+        try
+        {
+            admission.TryRunAsync(() => Task.FromException<bool>(new InvalidOperationException("fixture")),
+                CancellationToken.None).GetAwaiter().GetResult();
+            throw new Exception("Expected authority exception");
+        }
+        catch (InvalidOperationException) { }
+        var next = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = Enumerable.Range(0, 64).Select(_ =>
+            admission.TryRunAsync(() => next.Task, CancellationToken.None)).ToArray();
+        Check(recovered.All(t => !t.IsCompleted), "all slots reusable after success and exception");
+        next.SetResult(true);
+        Check(Task.WhenAll(recovered).GetAwaiter().GetResult().All(ok => ok), "admission recovers");
         var clusters = JsonNode.Parse("""
         {"app":{"Metadata":{"ADC.Persistence.Profile":"SecureCookie"},"SessionAffinity":{"Enabled":true,"Policy":"Cookie","FailurePolicy":"Redistribute","AffinityKeyName":"__Host-GatewayCore-app","Cookie":{"Path":"/","HttpOnly":true,"SecurePolicy":"Always","SameSite":"Lax","MaxAge":"00:30:00"}}}}
         """)!.AsObject();

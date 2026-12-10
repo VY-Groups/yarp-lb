@@ -17,6 +17,7 @@
     <Compile Include="../../ExpiringCookieAffinityPolicy.cs" Link="ExpiringCookieAffinityPolicy.cs" />
     <Compile Include="../../SecureAffinityDraft.cs" Link="SecureAffinityDraft.cs" />
     <Compile Include="../../SecureAffinityContract.cs" Link="SecureAffinityContract.cs" />
+    <Compile Include="../../HttpPersistenceAdmission.cs" Link="HttpPersistenceAdmission.cs" />
     <Compile Include="../../ServiceGroupCatalog.cs" Link="ServiceGroupCatalog.cs" />
     <Compile Include="../../RealServerCatalog.cs" Link="RealServerCatalog.cs" />
     <Compile Include="../../MonitorProfileRegistry.cs" Link="MonitorProfileRegistry.cs" />
