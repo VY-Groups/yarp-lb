@@ -174,7 +174,7 @@ def main():
             except BaseException:
                 stop(p)
                 raise
-        def node(label, tcp_port, udp_port, with_authority=True):
+        def node(label, tcp_port, udp_port, with_authority=True, authority_fault=None):
             def listener(name, p, targets, udp=False):
                 row = {"Name": name, "ListenHost": "127.0.0.1", "ListenPort": p,
                     "BalancingPolicy": "SourceIpHash", "RequireSharedPersistence":True, "Backends": [{"Host":"127.0.0.1","Port":t} for t in targets]}
@@ -190,21 +190,42 @@ def main():
                 "Udp":[listener("shared-udp", udp_port, [ua,ub], True)]}).encode()
             config.write_bytes(raw)
             private = work / (label + "-private.json")
-            settings = json.dumps({"fleetScope":"disposable-native", "configurationSha256":sha(raw),
+            authority = {"fleetScope":"disposable-native", "configurationSha256":sha(raw),
                 "redis":f"localhost:{redis_port},ssl=true,sslHost=localhost,password={password}",
                 "hmacKeyBase64":hmac_key, "listenerNames":["shared-tcp","shared-udp"],
-                "capacity":16,"lifetimeSeconds":45}).encode()
+                "capacity":16,"lifetimeSeconds":45}
+            check(authority_fault in (None, "configuration", "subset", "extra", "file-pin"),
+                  "Unknown authority fixture fault")
+            def different_digest(digest):
+                return ("0" if digest[0] != "0" else "1") + digest[1:]
+            if authority_fault == "configuration":
+                authority["configurationSha256"] = different_digest(authority["configurationSha256"])
+            elif authority_fault == "subset":
+                authority["listenerNames"] = ["shared-tcp"]
+            elif authority_fault == "extra":
+                authority["listenerNames"].append("unapproved")
+            settings = json.dumps(authority).encode()
             private.write_bytes(settings)
             private.chmod(0o600)
             env = {k:v for k,v in os.environ.items() if not k.startswith("GATEWAY_L4_PERSISTENCE_")}
             if with_authority:
-                env.update(GATEWAY_L4_PERSISTENCE_FILE=str(private), GATEWAY_L4_PERSISTENCE_SHA256=sha(settings))
+                pin = sha(settings)
+                if authority_fault == "file-pin":
+                    pin = different_digest(pin)
+                env.update(GATEWAY_L4_PERSISTENCE_FILE=str(private), GATEWAY_L4_PERSISTENCE_SHA256=pin)
             with (work / (label + ".log")).open("ab") as log:
                 process = subprocess.Popen(["dotnet", str(DLL), str(config)], env=env, stdout=log, stderr=log)
             try:
-                if not with_authority:
-                    check(process.wait(timeout=10)!=0,"Required shared listener started without authority")
-                    check("L4_ENGINE_READY" not in (work / (label + ".log")).read_text(),"Missing authority published readiness")
+                if not with_authority or authority_fault is not None:
+                    check(process.wait(timeout=10)!=0,"Invalid shared authority started engine: "+label)
+                    log_text = (work / (label + ".log")).read_text()
+                    check("L4_ENGINE_READY" not in log_text,"Invalid authority published readiness: "+label)
+                    check("InvalidDataException" in log_text,"Expected authority validation refusal: "+label)
+                    # Check that neither transport was left reserved after refusal.
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                        probe.bind(("127.0.0.1", tcp_port))
+                    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                        probe.bind(("127.0.0.1", udp_port))
                     return None
                 eventually(lambda: process.poll() is None and "L4_ENGINE_READY" in
                            (work / (label + ".log")).read_text())
@@ -220,6 +241,11 @@ def main():
             servers.extend([origin("TCP",ta,b"A"), origin("UDP",ua,b"A")])
             redis = redis_start()
             node("missing-authority", a_tcp, a_udp, False)
+            for fault in ("configuration", "subset", "extra", "file-pin"):
+                node("authority-"+fault, a_tcp, a_udp, authority_fault=fault)
+            check(cli("KEYS", "gatewaycore:persistence:v1:*") == "",
+                  "Rejected native authority created persistence state")
+            print("ADC_NATIVE_SHARED_PERSISTENCE_AUTHORITY_NEGATIVES_PASS")
             first = node("first", a_tcp, a_udp)
             eventually(lambda: tcp_once(tcp_peer,a_tcp,b"A"))
             eventually(lambda: udp_once(udp_peer,a_udp,b"A"))
