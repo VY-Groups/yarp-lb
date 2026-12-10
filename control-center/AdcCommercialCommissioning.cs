@@ -70,6 +70,7 @@ internal static class AdcCommercialCommissioning
             throw new InvalidOperationException("Active site-bound controller ADC entitlement required.");
         return license.FleetScope();
     }
+
     private static void RequireControllerAllocation(VerifiedLicense candidate)
     {
         if(candidate.Validity!=LicenseValidity.Active||candidate.SiteId is null||
@@ -166,7 +167,7 @@ internal static class AdcCommercialCommissioning
                 {
                     RequireDigest(bytes,pin);
                     using var license=OpenLicense();
-                    // Validate controller requirements before the signed state is committed.
+                    // Validate entitlement and site binding before the license state is published.
                     license.Import(bytes,false,RequireControllerAllocation);
                     _=Scope(license);
                 }
@@ -185,7 +186,16 @@ internal static class AdcCommercialCommissioning
                 }
                 Console.WriteLine("ADC_CONTROLLER_AUTHORITY_VERIFIED");
                 break;
-            case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation",var policy,var digest]:
+            case ["--adc-controller","complete-initial-install",var installPolicy,var installDigest]:
+                using(var license=OpenLicense())
+                using(var quorum=OpenQuorum(Scope(license),true))
+                {
+                    var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true);
+                    if(activated!=0)return activated;
+                    _=Scope(license);
+                    return AdcShippingOperator.Run(["--adc-deploy","enable-boot",installPolicy,installDigest],quorum,requireProvisioned:true);
+                }
+            case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot",var policy,var digest]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                     return AdcShippingOperator.Run(["--adc-deploy",args[1],policy,digest],quorum,requireProvisioned:true);

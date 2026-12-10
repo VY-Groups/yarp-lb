@@ -92,4 +92,183 @@ internal static class AdcNativeServiceControlTests
         // Keep the original healthy pin for the failed-candidate regression.
         Console.WriteLine("ADC_L4_PIN "+System.Text.Json.JsonSerializer.Serialize(pin));
     }
+
+    // Hosted integration check against the two real services installed by dual_engine.py.
+    // This verifies the exact native startup-mode transition and restoration without
+    // stopping either process or changing its live configuration.
+    internal static void RunDisposableBootMode()
+    {
+        if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
+            (!OperatingSystem.IsWindows()&&!OperatingSystem.IsLinux()))
+            throw new InvalidOperationException("Native boot-mode acceptance is hosted Windows/Linux CI only.");
+        var timeout=TimeSpan.FromSeconds(30);
+        foreach(var engine in new[]{AdcNativeServiceControl.Engine.Gateway,AdcNativeServiceControl.Engine.L4})
+        {
+            var before=AdcNativeServiceControl.Inspect(engine,timeout);
+            if(before.Pid<=0||before.State!=(OperatingSystem.IsWindows()?"Running":"active/running"))
+                throw new InvalidOperationException("Both real native engines must remain running.");
+            var manualDigest=OperatingSystem.IsWindows()?before.ManualDefinition:before.DefinitionSha256;
+            if(string.IsNullOrWhiteSpace(manualDigest)||!FleetRolloutJournal.IsDigest(manualDigest))
+                throw new InvalidDataException("Manual native service definition was not observed.");
+            var manual=new AdcNativeServiceControl.Pin(manualDigest,before.ConfiguredExecutablePath);
+            var baseline=AdcNativeServiceControl.BootState(engine,manual,timeout);
+            if(baseline.Enabled)throw new InvalidOperationException("Disposable service must begin with manual/disabled startup.");
+            var process=AdcNativeServiceControl.Identify(before.Pid);
+            try
+            {
+                AdcNativeServiceControl.SetBoot(engine,manual,true,timeout);
+                if(!AdcNativeServiceControl.BootState(engine,manual,timeout).Enabled)
+                    throw new InvalidOperationException("Automatic startup readback failed.");
+            }
+            finally
+            {
+                AdcNativeServiceControl.SetBoot(engine,manual,false,timeout);
+            }
+            var restored=AdcNativeServiceControl.BootState(engine,manual,timeout);
+            var after=AdcNativeServiceControl.Inspect(engine,timeout);
+            if(restored.Enabled||after.Pid!=before.Pid||AdcNativeServiceControl.Identify(after.Pid)!=process)
+                throw new InvalidOperationException("Boot-mode test did not restore disabled startup without restarting the process.");
+        }
+        Console.WriteLine("ADC_NATIVE_BOOT_MODE_ACCEPTANCE_PASS");
+    }
+
+    // Linux Process.StartTime converts kernel ticks to wall-clock time using
+    // a process-local clock conversion; comparing UTC ticks across separate
+    // controller invocations can report drift even for an unchanged process.
+    // Persist the kernel's boot ID and exact start tick instead, preserving
+    // PID reuse and reboot detection. Windows uses the native creation time.
+    private sealed record BootProcess(int Pid,string ExecutablePath,string BootId,long Start);
+    private sealed record BootFixture(AdcNativeServiceControl.Pin Gateway,AdcNativeServiceControl.Pin L4,
+        BootProcess GatewayProcess,BootProcess L4Process);
+    private static BootProcess ObserveBootProcess(int pid)
+    {
+        var identity=AdcNativeServiceControl.Identify(pid);
+        if(!OperatingSystem.IsLinux())return new(pid,identity.ExecutablePath,"windows",identity.StartUtcTicks);
+        var boot=File.ReadAllText("/proc/sys/kernel/random/boot_id").Trim();
+        if(!Guid.TryParse(boot,out _))throw new InvalidDataException("Invalid kernel boot ID.");
+        var stat=File.ReadAllText("/proc/"+pid+"/stat");
+        var close=stat.LastIndexOf(')');
+        if(close<0||close+2>=stat.Length)throw new InvalidDataException("Invalid kernel process stat.");
+        var fields=stat[(close+2)..].Split(' ',StringSplitOptions.RemoveEmptyEntries);
+        // field 22 (starttime), zero-based offset 19 after pid and comm.
+        if(fields.Length<=19||!long.TryParse(fields[19],System.Globalization.NumberStyles.None,
+            System.Globalization.CultureInfo.InvariantCulture,out var start)||start<=0)
+            throw new InvalidDataException("Invalid kernel process start tick.");
+        return new(pid,identity.ExecutablePath,boot,start);
+    }
+
+    // Exercise the real boot transaction and native service manager across an
+    // abrupt controller exit. Approval/majority callbacks are disposable test
+    // fixtures; this is not an OS reboot or licensed authority acceptance.
+    internal static int RunDisposableBootRecovery(string operation,string directory)
+    {
+        if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
+            Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true"||
+            !Path.IsPathFullyQualified(directory)||
+            (!OperatingSystem.IsWindows()&&!OperatingSystem.IsLinux()))
+            throw new InvalidOperationException("Disposable independent native service fixture only.");
+        if(operation is not ("interrupt" or "recover" or "enable"))
+            throw new ArgumentException("Unknown boot recovery scenario.");
+        var timeout=TimeSpan.FromSeconds(30);
+        const string tx="rollout_91B00A0D3141592653589793";
+        var pin=new string('A',64);
+        var proof=Path.Combine(directory,"fixture.json");
+        var options=new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web);
+        var g=AdcNativeServiceControl.Engine.Gateway;
+        var l=AdcNativeServiceControl.Engine.L4;
+        (AdcNativeServiceControl.Pin Pin,BootProcess Process) Capture(AdcNativeServiceControl.Engine engine)
+        {
+            var s=AdcNativeServiceControl.Inspect(engine,timeout);
+            var digest=OperatingSystem.IsWindows()?s.ManualDefinition:s.DefinitionSha256;
+            if(s.Pid<=0||string.IsNullOrEmpty(digest)||!FleetRolloutJournal.IsDigest(digest))
+                throw new InvalidOperationException("Expected running native service.");
+            return(new(digest,s.ConfiguredExecutablePath),ObserveBootProcess(s.Pid));
+        }
+        BootFixture baseline;
+        if(operation=="recover")
+        {
+            baseline=System.Text.Json.JsonSerializer.Deserialize<BootFixture>(File.ReadAllBytes(proof),options)
+                ??throw new InvalidDataException("Missing disposable boot proof.");
+        }
+        else
+        {
+            if(Directory.Exists(directory))throw new InvalidOperationException("Existing disposable boot state.");
+            if(OperatingSystem.IsWindows())WindowsStateProtection.CreateNewOfflinePrivateDirectory(directory);
+            else Directory.CreateDirectory(directory,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+            var gp=Capture(g);var lp=Capture(l);
+            baseline=new(gp.Pin,lp.Pin,gp.Process,lp.Process);
+            foreach(var entry in new[]{(proof,System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(baseline,options)),
+                (Path.Combine(directory,"adc-host.lock"),new byte[]{0})})
+            {
+                var create=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                if(OperatingSystem.IsLinux())create.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                using var file=new FileStream(entry.Item1,create);
+                file.Write(entry.Item2);file.Flush(true);
+            }
+        }
+        (bool Gateway,bool L4) Verify(bool expectedGateway,bool expectedL4)
+        {
+            var gb=AdcNativeServiceControl.BootState(g,baseline.Gateway,timeout);
+            var lb=AdcNativeServiceControl.BootState(l,baseline.L4,timeout);
+            AdcNativeServiceControl.VerifyIndependentRunning(gb.Current,lb.Current,timeout);
+            if(gb.Enabled!=expectedGateway||lb.Enabled!=expectedL4)
+                throw new InvalidOperationException("Boot policy differs from expected native startup mode.");
+            if(Capture(g).Process!=baseline.GatewayProcess)
+                throw new InvalidOperationException("Gateway kernel process identity changed.");
+            if(Capture(l).Process!=baseline.L4Process)
+                throw new InvalidOperationException("L4 kernel process identity changed.");
+            return(gb.Enabled,lb.Enabled);
+        }
+        void RequireCommitted()
+        {
+            var gb=AdcNativeServiceControl.BootState(g,baseline.Gateway,timeout);
+            var lb=AdcNativeServiceControl.BootState(l,baseline.L4,timeout);
+            _=Verify(gb.Enabled,lb.Enabled);
+        }
+        var calls=0;
+        void Majority()
+        {
+            if(operation=="recover")throw new InvalidOperationException("Recovery attempted an enable.");
+            if(operation=="interrupt"&&++calls==3)
+            {
+                _=Verify(false,true);
+                Environment.Exit(79); // leave actual L4 enabled and durable prepared receipt
+            }
+        }
+        var boot=new AdcBootConfiguration(directory,tx,pin,baseline.Gateway,baseline.L4,RequireCommitted,Majority);
+        if(operation=="recover")
+        {
+            _=Verify(false,true);
+            if(boot.Run(true)!=78)throw new InvalidOperationException("Interrupted boot policy did not roll back.");
+            _=Verify(false,false);
+            if(boot.Run(true)!=78)throw new InvalidOperationException("Restored receipt replay differs.");
+            _=Verify(false,false);
+            Console.WriteLine("ADC_NATIVE_BOOT_INTERRUPTION_RECOVERY_PASS");
+            return 0;
+        }
+        _=Verify(false,false);
+        if(operation=="interrupt")
+        {
+            _=boot.Run(false);
+            throw new InvalidOperationException("Expected abrupt controller exit.");
+        }
+        try
+        {
+            if(boot.Run(false)!=0)throw new InvalidOperationException("Boot enable failed.");
+            _=Verify(true,true);
+            if(boot.Run(true)!=0)throw new InvalidOperationException("Enabled receipt replay differs.");
+            _=Verify(true,true);
+            Console.WriteLine("ADC_NATIVE_BOOT_TRANSACTION_PASS");
+            return 0;
+        }
+        finally
+        {
+            // The fixture must leave its services manual for cleanup.
+            AdcNativeServiceControl.SetBoot(g,baseline.Gateway,false,timeout);
+            AdcNativeServiceControl.SetBoot(l,baseline.L4,false,timeout);
+            _=Verify(false,false);
+        }
+    }
 }
