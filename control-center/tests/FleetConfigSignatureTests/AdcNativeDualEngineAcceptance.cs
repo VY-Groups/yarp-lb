@@ -305,9 +305,16 @@ internal static class AdcNativeDualEngineAcceptance
                 {
                     var pinIndex=windows?Array.IndexOf(arguments,"-VerifierSha256")+1:4;
                     info.ArgumentList[pinIndex]=new string('0',64);
+                    info.RedirectStandardError=true;
                     using var rejected=Process.Start(info)??throw new InvalidOperationException("Finalizer did not start.");
+                    var refusedError=rejected.StandardError.ReadToEndAsync();
                     if(!rejected.WaitForExit(30000)){rejected.Kill(true);throw new TimeoutException("Finalizer refusal deadline expired.");}
+                    var refusal=refusedError.GetAwaiter().GetResult();
+                    if(windows)Must(refusal.Split('\n').Any(line=>line.Trim()=="ADC_WINDOWS_PIN_REFUSED release-verifier"),
+                        "wrong verifier pin refused for the exact input purpose");
+                    info.RedirectStandardError=false;
                     Must(rejected.ExitCode==(windows?1:78),"finalizer refuses independently wrong verifier pin");
+                    Console.WriteLine("ADC_EXPECTED_WRONG_VERIFIER_REFUSAL_PASS");
                     Must(Read(config).Identity==before.Identity&&StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,
                         "untrusted finalizer input preserves stopped baseline");
                     Must(!File.Exists(Path.Combine(journalDir,"adc-initial-activation-"+tx+".json")),
@@ -329,7 +336,8 @@ internal static class AdcNativeDualEngineAcceptance
                 using var child=Process.Start(info)??throw new InvalidOperationException("Shipping operator did not start.");
                 var output=finalizing||health||migrating?child.StandardOutput.ReadToEndAsync():null;
                 var migrationError=migrating?child.StandardError.ReadToEndAsync():null;
-                if(!child.WaitForExit(240000)){child.Kill(true);throw new TimeoutException("Shipping operator deadline expired.");}
+                var operatorBudget=finalizing&&windows?840000:240000;
+                if(!child.WaitForExit(operatorBudget)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Shipping operator deadline expired; outcome unconfirmed.");}
                 if(output is not null)
                 {
                     var observed=output.GetAwaiter().GetResult();

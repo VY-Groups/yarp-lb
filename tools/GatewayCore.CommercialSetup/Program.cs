@@ -156,8 +156,85 @@ internal static class Setup
             if(args[0] is "bind-scope" or "authority" or "role" or "stage")
                 foreach(var arg in new[]{"-RoleLicenseScript",PathFor("role.ps1"),"-RoleLicenseSha256",role})info.ArgumentList.Add(arg);
             using var child=Process.Start(info)??throw new InvalidOperationException("Setup worker unavailable.");
-            var stdout=child.StandardOutput.ReadToEndAsync();var stderr=child.StandardError.ReadToEndAsync();
-            if(!child.WaitForExit(900000))
+            var stdout=child.StandardOutput.ReadToEndAsync();
+            async Task<string> ReadWorkerError()
+            {
+                var captured=new System.Text.StringBuilder();
+                while(await child.StandardError.ReadLineAsync() is { } line)
+                {
+                    captured.AppendLine(line);
+                    var stage=line;
+                    var timing=System.Text.RegularExpressions.Regex.Match(line,@"\AADC_INITIAL_TIMING ([a-z-]{1,48}) ([0-9]{1,9})\z");
+                    if(timing.Success)stage="ADC_INITIAL_STAGE "+timing.Groups[1].Value;
+                    if(line is "ADC_WINDOWS_PIN_REFUSED release-verifier" or "ADC_WINDOWS_PIN_REFUSED release-trust" or "ADC_WINDOWS_PIN_REFUSED staged-input" or "ADC_WINDOWS_PIN_REFUSED role-script" or "ADC_WINDOWS_PIN_REFUSED provision-script")
+                        Console.Error.WriteLine(line);
+                    if(args[0]=="finalize"&&BootIdentityDiagnostics.IsSafe(line))
+                        Console.Error.WriteLine(line);
+                    if(args[0]=="finalize"&&stage is
+                        "ADC_WINDOWS_FINALIZE_STAGE verify-release" or
+                        "ADC_WINDOWS_FINALIZE_STAGE activate-controller" or
+                        "ADC_WINDOWS_FINALIZE_STAGE verify-final-release" or
+                        "ADC_INITIAL_STAGE controller-authority" or
+                        "ADC_INITIAL_STAGE controller-activation" or
+                        "ADC_INITIAL_STAGE read-policy" or
+                        "ADC_INITIAL_STAGE validate-host-layout" or
+                        "ADC_INITIAL_STAGE inspect-service-pins" or
+                        "ADC_INITIAL_STAGE inspect-active-storage" or
+                        "ADC_INITIAL_STAGE verify-activation-grant" or
+                        "ADC_INITIAL_STAGE definitive-management-refusal" or
+                        "ADC_INITIAL_STAGE privacy-version-refused" or
+                        "ADC_INITIAL_STAGE otp-required" or
+                        "ADC_INITIAL_STAGE authentication-refused" or
+                        "ADC_INITIAL_STAGE readiness-or-start-refused" or
+                        "ADC_INITIAL_STAGE stopped-preflight" or
+                        "ADC_INITIAL_STAGE fence-acquire" or
+                        "ADC_INITIAL_STAGE fence-confirmed" or
+                        "ADC_INITIAL_STAGE configuration-validation" or
+                        "ADC_INITIAL_STAGE start-l4" or
+                        "ADC_INITIAL_STAGE start-gateway" or
+                        "ADC_INITIAL_STAGE authenticated-readiness" or
+                        "ADC_INITIAL_STAGE readiness-process" or
+                        "ADC_INITIAL_STAGE readiness-sockets" or
+                        "ADC_INITIAL_STAGE readiness-management" or
+                        "ADC_INITIAL_STAGE readiness-data" or
+                        "ADC_INITIAL_STAGE readiness-isolation" or
+                        "ADC_INITIAL_STAGE readiness-recheck" or
+                        "ADC_INITIAL_STAGE verify-running" or
+                        "ADC_INITIAL_STAGE rollback-gateway" or
+                        "ADC_INITIAL_STAGE rollback-l4" or
+                        "ADC_INITIAL_STAGE forward-budget-expired" or
+                        "ADC_INITIAL_STAGE verify-stopped-baseline" or
+                        "ADC_INITIAL_STAGE publish-outcome" or
+                        "ADC_INITIAL_STAGE release-fence" or
+                        "ADC_INITIAL_STAGE terminal-receipt" or
+                        "ADC_INITIAL_STAGE controller-boot" or
+                        "ADC_INITIAL_STAGE boot-license-recheck" or
+                        "ADC_INITIAL_STAGE boot-policy-layout" or
+                        "ADC_INITIAL_STAGE boot-service-pins" or
+                        "ADC_INITIAL_STAGE boot-storage" or
+                        "ADC_INITIAL_STAGE boot-history" or
+                        "ADC_INITIAL_STAGE boot-receipt-context" or
+                        "ADC_INITIAL_STAGE boot-transaction" or
+                        "ADC_INITIAL_STAGE boot-require-committed" or
+                        "ADC_INITIAL_STAGE boot-read-receipt" or
+                        "ADC_INITIAL_STAGE boot-verify-manual" or
+                        "ADC_INITIAL_STAGE boot-read-identity" or
+                        "ADC_INITIAL_STAGE boot-save-prepared" or
+                        "ADC_INITIAL_STAGE boot-enable-l4" or
+                        "ADC_INITIAL_STAGE boot-enable-gateway" or
+                        "ADC_INITIAL_STAGE boot-verify-running" or
+                        "ADC_INITIAL_STAGE boot-recheck-identity" or
+                        "ADC_INITIAL_STAGE boot-save-enabled" or
+                        "ADC_INITIAL_STAGE boot-enabled" or
+                        "ADC_INITIAL_STAGE boot-restore" or
+                        "ADC_INITIAL_STAGE boot-restored" or
+                        "ADC_INITIAL_STAGE controller-timeout")
+                        Console.Error.WriteLine(line);
+                }
+                return captured.ToString();
+            }
+            var stderr=ReadWorkerError();
+            if(!child.WaitForExit(args[0]=="finalize"?810000:900000))
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
             var result=stdout.GetAwaiter().GetResult();
             var workerError=stderr.GetAwaiter().GetResult();

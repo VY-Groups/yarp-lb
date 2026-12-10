@@ -72,14 +72,17 @@ function Assert-Fresh {
         }
     }
 }
-function Copy-Pinned([string]$Source,[string]$Destination,[string]$Pin,[long]$Limit){
+function Copy-Pinned([string]$Source,[string]$Destination,[string]$Pin,[long]$Limit,[ValidateSet('release-verifier','release-trust','staged-input','role-script','provision-script')][string]$Purpose){
     $inputFile=[IO.File]::Open($Source,'Open','Read','Read')
     try{
         if($inputFile.Length -le 0 -or $inputFile.Length -gt $Limit){throw 'Invalid release authority size'}
         $outputFile=[IO.File]::Open($Destination,'CreateNew','Write','None')
         try{$inputFile.CopyTo($outputFile);$outputFile.Flush($true)}finally{$outputFile.Dispose()}
     }finally{$inputFile.Dispose()}
-    if((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -cne $Pin.ToUpperInvariant()){throw 'Independent release authority digest mismatch'}
+    if((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -cne $Pin.ToUpperInvariant()){
+        [Console]::Error.WriteLine('ADC_WINDOWS_PIN_REFUSED '+$Purpose)
+        throw 'Independent release authority digest mismatch'
+    }
 }
 function Invoke-Verified([string]$Action,[string]$Path,[string]$Marker){
     $info=[Diagnostics.ProcessStartInfo]::new()
@@ -176,13 +179,33 @@ function Invoke-Controller([string]$Arguments) {
     try{
         $stdout=$process.StandardOutput.ReadToEndAsync()
         $stderr=$process.StandardError.ReadToEndAsync()
-        if(-not $process.WaitForExit(240000)){
+        # Initial commissioning includes native service transitions, authenticated
+        # readiness and fenced rollback. Its supervisor must outlive this budget.
+        # Other controller commands retain their existing deadline.
+        $initial=$Arguments.StartsWith('--adc-controller complete-initial-install ',[StringComparison]::Ordinal)
+        $budget=if($initial){720000}else{240000}
+        $completed=$process.WaitForExit($budget)
+        if(-not $completed){
             $process.Kill();$process.WaitForExit()
-            throw 'Licensed finalization interrupted: reviewed controller recovery required'
         }
         $process.WaitForExit()
         $observed=$stdout.GetAwaiter().GetResult().Trim()
-        $null=$stderr.GetAwaiter().GetResult()
+        $errors=$stderr.GetAwaiter().GetResult()
+        if($initial){
+            # Only exact static stage labels cross the protected output boundary.
+            $allowed=@('ADC_INITIAL_STAGE controller-authority','ADC_INITIAL_STAGE controller-activation','ADC_INITIAL_STAGE read-policy','ADC_INITIAL_STAGE validate-host-layout','ADC_INITIAL_STAGE inspect-service-pins','ADC_INITIAL_STAGE inspect-active-storage','ADC_INITIAL_STAGE verify-activation-grant','ADC_INITIAL_STAGE definitive-management-refusal','ADC_INITIAL_STAGE privacy-version-refused','ADC_INITIAL_STAGE otp-required','ADC_INITIAL_STAGE authentication-refused','ADC_INITIAL_STAGE readiness-or-start-refused','ADC_INITIAL_STAGE stopped-preflight','ADC_INITIAL_STAGE fence-acquire','ADC_INITIAL_STAGE fence-confirmed','ADC_INITIAL_STAGE configuration-validation','ADC_INITIAL_STAGE start-l4','ADC_INITIAL_STAGE start-gateway','ADC_INITIAL_STAGE authenticated-readiness','ADC_INITIAL_STAGE readiness-process','ADC_INITIAL_STAGE readiness-sockets','ADC_INITIAL_STAGE readiness-management','ADC_INITIAL_STAGE readiness-data','ADC_INITIAL_STAGE readiness-isolation','ADC_INITIAL_STAGE readiness-recheck','ADC_INITIAL_STAGE verify-running','ADC_INITIAL_STAGE rollback-gateway','ADC_INITIAL_STAGE rollback-l4','ADC_INITIAL_STAGE forward-budget-expired','ADC_INITIAL_STAGE verify-stopped-baseline','ADC_INITIAL_STAGE publish-outcome','ADC_INITIAL_STAGE release-fence','ADC_INITIAL_STAGE terminal-receipt','ADC_INITIAL_STAGE controller-boot','ADC_INITIAL_STAGE boot-license-recheck','ADC_INITIAL_STAGE boot-policy-layout','ADC_INITIAL_STAGE boot-service-pins','ADC_INITIAL_STAGE boot-storage','ADC_INITIAL_STAGE boot-history','ADC_INITIAL_STAGE boot-receipt-context','ADC_INITIAL_STAGE boot-transaction','ADC_INITIAL_STAGE boot-require-committed','ADC_INITIAL_STAGE boot-read-receipt','ADC_INITIAL_STAGE boot-verify-manual','ADC_INITIAL_STAGE boot-read-identity','ADC_INITIAL_STAGE boot-save-prepared','ADC_INITIAL_STAGE boot-enable-l4','ADC_INITIAL_STAGE boot-enable-gateway','ADC_INITIAL_STAGE boot-verify-running','ADC_INITIAL_STAGE boot-recheck-identity','ADC_INITIAL_STAGE boot-save-enabled','ADC_INITIAL_STAGE boot-enabled','ADC_INITIAL_STAGE boot-restore','ADC_INITIAL_STAGE boot-restored')
+            foreach($line in ($errors -split '\r?\n')){
+                if($allowed -ccontains $line){[Console]::Error.WriteLine($line)}
+                elseif($line -cmatch '\AADC_BOOT_IDENTITY_QUERY_REFUSED attempt=[1-3] provider=(?:local-wmi|cim) reason=(?:invalid-output|command-refused|command-launch-refused|executable-unavailable|command-timeout|output-limit|permission-denied|query-unavailable|query-timeout|query-provider-failed|query-invalid-result|process-exit)\z'){[Console]::Error.WriteLine($line)}
+                elseif($line -cmatch '\AADC_INITIAL_TIMING ([a-z-]{1,48}) ([0-9]{1,9})\z'){
+                    if($allowed -ccontains ('ADC_INITIAL_STAGE '+$Matches[1])){
+                        [Console]::Error.WriteLine($line)
+                    }
+                }
+            }
+            if(-not $completed){[Console]::Error.WriteLine('ADC_INITIAL_STAGE controller-timeout')}
+        }
+        if(-not $completed){throw 'Licensed finalization interrupted: reviewed controller recovery required'}
         if($process.ExitCode -ne 0){throw 'Licensed controller operation refused or incomplete'}
         return $observed
     }finally{$process.Dispose()}
@@ -234,7 +257,7 @@ function Invoke-ProtectedStage {
         if($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -notin $allowed){throw 'Unprotected staging destination'}
     }
     $pinned=Join-Path $scratch 'external-input.bin'
-    Copy-Pinned $StageInput $pinned $AuthorityPin $limit
+    Copy-Pinned $StageInput $pinned $AuthorityPin $limit 'staged-input'
     $temporary=Join-Path $parent ('.adc-stage-'+[Guid]::NewGuid().ToString('N'))
     $created=$false
     try{
@@ -271,7 +294,7 @@ function Invoke-LicenseBinding {
     $scopeOutput=Invoke-Controller '--adc-controller license-scope'
     if($scopeOutput -cne ('ADC_CONTROLLER_LICENSE_SCOPE '+$ExpectedScope)){throw 'Independent controller license scope mismatch'}
     $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
-    Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
+    Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576 'role-script'
     # All three permanent identities must prove the same allocation before
     # changing a service definition. Role jobs never start traffic listeners.
     foreach($role in @('gateway','l4')){
@@ -355,9 +378,10 @@ try{
     }
     $pinnedVerifier=Join-Path $scratch 'GatewayCore.ReleasePackageVerifier.exe'
     $pinnedTrust=Join-Path $scratch 'release-trust.json'
-    Copy-Pinned $ReleaseVerifier $pinnedVerifier $VerifierSha256 536870912
-    Copy-Pinned $ReleaseTrust $pinnedTrust $ReleaseTrustSha256 16384
+    Copy-Pinned $ReleaseVerifier $pinnedVerifier $VerifierSha256 536870912 'release-verifier'
+    Copy-Pinned $ReleaseTrust $pinnedTrust $ReleaseTrustSha256 16384 'release-trust'
     if($finalizing){
+        [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE verify-release')
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
         if($RuntimeProof -and $MigrationAction){throw 'Select exactly one controller operation'}
         if($MigrationAction){
@@ -375,7 +399,11 @@ try{
                 $proof=Invoke-Controller ('--adc-controller verify-runtime-{0} "{1}" {2}' -f $RuntimeProof,$Policy,$PolicySha256)
                 if($proof -cne ('ADC_LICENSED_RUNTIME_VERIFIED '+$RuntimeProof)){throw 'Licensed runtime proof evidence absent'}
             }
-        }else{Invoke-LicensedFinalization}
+        }else{
+            [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE activate-controller')
+            Invoke-LicensedFinalization
+        }
+        [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE verify-final-release')
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
     }elseif($binding){
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
@@ -410,7 +438,7 @@ try{
             }
         }elseif($roleAction){
             $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
-            Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
+            Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576 'role-script'
             $command=$AuthorityAction.Substring(5)
             $params=@{Role=$AuthorityRole;Command=$command;ReleaseVerifier=$pinnedVerifier;
                 VerifierSha256=$VerifierSha256;ReleaseTrust=$pinnedTrust;ReleaseTrustSha256=$ReleaseTrustSha256;SourceCommit=$SourceCommit}
@@ -441,7 +469,7 @@ try{
         Assert-DisabledRoles
     }else{
         $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
-        Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576
+        Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576 'provision-script'
         $commissionStage='publish'
         Invoke-Verified 'install-windows-adc' $Payload 'ADC_WINDOWS_RELEASE_INSTALLED'
         $commissionStage='verify-publication'
