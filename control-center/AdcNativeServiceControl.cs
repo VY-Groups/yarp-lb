@@ -51,6 +51,12 @@ internal sealed class AdcNativeServiceControl
             throw new InvalidOperationException("Native service executable unavailable.");
         var info=new ProcessStartInfo(executable){UseShellExecute=false,CreateNoWindow=true,
             RedirectStandardOutput=true,RedirectStandardError=true};
+        // Always load the native Windows PowerShell 5.1 module set. In
+        // particular, a detached worker must not discover PowerShell 7 modules.
+        if(Windows&&string.Equals(executable,Ps(),StringComparison.OrdinalIgnoreCase))
+            info.Environment["PSModulePath"]=string.Join(Path.PathSeparator,
+                Path.Combine(Path.GetDirectoryName(Ps())!,"Modules"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"WindowsPowerShell","Modules"));
         foreach(var arg in args)info.ArgumentList.Add(arg);
         using var process=Process.Start(info)??throw new InvalidOperationException("Service command failed to launch.");
         var stdout=process.StandardOutput.ReadToEndAsync();

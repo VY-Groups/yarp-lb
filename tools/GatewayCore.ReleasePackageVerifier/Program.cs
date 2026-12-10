@@ -153,7 +153,7 @@ try
         // Forward only enumerated, non-sensitive stage names, never
         // unfiltered detached worker stderr or policy contents.
         foreach(var line in error.Result.Split('\n').Select(x=>x.Trim()))
-            if(line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup")
+            if(line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup" or "ADC_UPGRADE_STAGE runtime-worker-path" or "ADC_UPGRADE_STAGE runtime-worker-acl" or "ADC_UPGRADE_STAGE runtime-authority-path" or "ADC_UPGRADE_STAGE runtime-service-pins" or "ADC_UPGRADE_STAGE runtime-ready")
                 Console.Error.WriteLine(line);
         var marker=output.Result.Trim();
         var rolledBack=args[5]=="upgrade"&&child.ExitCode==78&&marker=="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK";
