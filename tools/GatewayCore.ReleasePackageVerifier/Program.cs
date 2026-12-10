@@ -3,6 +3,7 @@ using System.Diagnostics;
 using GatewayCore.Gslb.Contracts;
 using System.Text.Json;
 using GatewayCore.Licensing;
+using GatewayCore.ReleasePackageVerifier;
 
 if (!((args.Length == 5 && args[0] is "verify-adc" or "verify-private-adc" or "verify-installed-adc" or "install-windows-adc" or "install-linux-adc" or "prepare-linux-exchange" or "prepare-windows-exchange") ||
       (args.Length == 6 && args[0] is "stage-adc" or "backup-installed-adc") ||
@@ -146,18 +147,22 @@ try
         }
         foreach(var arg in new[]{"--adc-controller",args[5],policy,args[7].ToUpperInvariant()})info.ArgumentList.Add(arg);
         using var child=Process.Start(info)??throw new InvalidOperationException("Detached worker unavailable.");
-        var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
+        var output=BoundedProcessOutput.ReadAsync(child.StandardOutput,8192);
+        var error=BoundedProcessOutput.ReadAsync(child.StandardError,65536);
         using var deadline=new CancellationTokenSource(TimeSpan.FromMinutes(30));
         try{child.WaitForExitAsync(deadline.Token).GetAwaiter().GetResult();Task.WhenAll(output,error).WaitAsync(deadline.Token).GetAwaiter().GetResult();}
         catch(OperationCanceledException){if(!child.HasExited){child.Kill(true);child.WaitForExit();}throw new InvalidOperationException("Upgrade interrupted; recover the original intent.");}
+        var stdout=output.GetAwaiter().GetResult();
+        var stderr=error.GetAwaiter().GetResult();
         // Forward only enumerated, non-sensitive stage names, never
         // unfiltered detached worker stderr or policy contents.
-        foreach(var line in error.Result.Split('\n').Select(x=>x.Trim()))
+        foreach(var line in stderr.Text.Split('\n').Select(x=>x.Trim()))
             if(line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup" or "ADC_UPGRADE_STAGE runtime-worker-path" or "ADC_UPGRADE_STAGE runtime-worker-acl" or "ADC_UPGRADE_STAGE runtime-authority-path" or "ADC_UPGRADE_STAGE runtime-service-pins" or "ADC_UPGRADE_STAGE runtime-ready" or "ADC_UPGRADE_STAGE grant-snapshot-mismatch" or "ADC_UPGRADE_STAGE grant-sequence-mismatch" or "ADC_UPGRADE_STAGE grant-window-refused" or "ADC_UPGRADE_STAGE grant-window-low" or "ADC_UPGRADE_STAGE grant-signature-refused" or "ADC_UPGRADE_STAGE history-upgrade-receipt" or "ADC_UPGRADE_STAGE history-deployment-receipt" or "ADC_UPGRADE_STAGE history-baseline-refused" or "ADC_UPGRADE_STAGE prepared-archive" or "ADC_UPGRADE_STAGE dispatch-grant" or "ADC_UPGRADE_STAGE dispatch-pair" or "ADC_UPGRADE_STAGE dispatch-candidate" or "ADC_UPGRADE_STAGE dispatch-fence" or "ADC_UPGRADE_STAGE dispatch-fence-held" or "ADC_UPGRADE_STAGE fenced-grant" or "ADC_UPGRADE_STAGE transaction-run" or "ADC_UPGRADE_STAGE transaction-reconcile" or "ADC_UPGRADE_STAGE transaction-fence-release" or "ADC_UPGRADE_STAGE apply-stop" or "ADC_UPGRADE_STAGE apply-exchange" or "ADC_UPGRADE_STAGE apply-configuration" or "ADC_UPGRADE_STAGE apply-start" or "ADC_UPGRADE_STAGE transaction-observe-before" or "ADC_UPGRADE_STAGE transaction-save-prepared" or "ADC_UPGRADE_STAGE transaction-observe-target" or "ADC_UPGRADE_STAGE transaction-compensate" or "ADC_UPGRADE_STAGE observe-services" or "ADC_UPGRADE_STAGE observe-inventory" or "ADC_UPGRADE_STAGE observe-config" or "ADC_UPGRADE_STAGE observe-readiness" or "ADC_UPGRADE_STAGE observe-final-inventory" or "ADC_UPGRADE_STAGE transaction-fence-released" or "ADC_UPGRADE_STAGE transaction-completion-recovery" or "ADC_UPGRADE_STAGE verifier-worker-output-refused" or "ADC_UPGRADE_STAGE verifier-worker-marker-refused" or "ADC_UPGRADE_STAGE verifier-post-tree" or "ADC_UPGRADE_STAGE verifier-post-inventory" or "ADC_UPGRADE_STAGE verifier-terminal-confirmed")
                 Console.Error.WriteLine(line);
-        var marker=output.Result.Trim();
+        if(stderr.Truncated)Console.Error.WriteLine("ADC_UPGRADE_STAGE verifier-worker-diagnostics-truncated");
+        var marker=stdout.Text.Trim();
         var rolledBack=args[5]=="upgrade"&&child.ExitCode==78&&marker=="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK";
-        if((child.ExitCode!=0&&!rolledBack)||output.Result.Length>8192||error.Result.Length>8192)
+        if((child.ExitCode!=0&&!rolledBack)||stdout.Truncated)
         {
             Console.Error.WriteLine("ADC_UPGRADE_STAGE verifier-worker-output-refused");
             throw new InvalidOperationException("Detached upgrade worker refused or incomplete.");
