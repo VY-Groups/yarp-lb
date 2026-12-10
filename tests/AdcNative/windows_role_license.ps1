@@ -18,7 +18,11 @@ function RoleJob($role,$command,$pin,$scope,$ok){
     if($pin){$parameters.Pin=$pin}
     if($scope){$parameters.Scope=$scope}
     $passed=$false
-    try{& .\ops\adc\Invoke-RoleLicense.ps1 @parameters;$passed=$true}catch{if($ok){throw}}
+    try{& .\ops\adc\Invoke-RoleLicense.ps1 @parameters;$passed=$true}catch{
+        # Negative entitlement tests must reject for the role result, not
+        # ACL, SCM, receipt cleanup, or any other infrastructure failure.
+        if($ok -or $_.Exception.Message -ne 'Role licensing job did not confirm success'){throw}
+    }
     Must ($passed -eq $ok) "Unexpected $role $command outcome"
     $name=if($role -eq 'gateway'){'GatewayCoreYarp'}else{'GatewayCoreL4'}
     $s=Get-CimInstance Win32_Service -Filter "Name='$name'"
