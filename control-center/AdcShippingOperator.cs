@@ -292,6 +292,16 @@ internal static class AdcShippingOperator
                 Console.Error.WriteLine("ADC_UPGRADE_STAGE history-baseline-refused");
                 throw new InvalidOperationException("Previous deployment is unresolved or differs from the approved baseline.");
             }
+            int ReportTerminal(AdcUpgradeCoordinator.Receipt terminal)
+            {
+                requireLicense();
+                if(coordinator.Read()!=terminal||history.Read()!=AdcDeploymentJournal.UpgradeBaseline(terminal))
+                    throw new InvalidOperationException("Exact durable upgrade and deployment history required.");
+                fence.RequireReleasedUpgrade(terminal);
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-fence-released");
+                Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+terminal.Phase.ToString().ToUpperInvariant());
+                return terminal.Phase==AdcUpgradeCoordinator.Phase.Committed||args[1] is "recover-upgrade" or "recover-upgrade-after-reboot"?0:78;
+            }
             if(args[1]=="prepare-upgrade")
             {
                 if(coordinator.Read() is not null)throw new InvalidOperationException("Upgrade already dispatched.");
@@ -338,8 +348,8 @@ internal static class AdcShippingOperator
                     fence.Acquire(recoveryOnly:true);acquired=true;
                     Require();history.ReconcileUpgrade(existing,Require);
                 }
-                fence.CompleteUpgrade(existing);acquired=false;
-                Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+existing.Phase.ToString().ToUpperInvariant());return 0;
+                fence.CompleteUpgradeWithRecovery(existing);acquired=false;
+                return ReportTerminal(existing);
             }
             if(args[1]=="upgrade")
             {
@@ -369,9 +379,8 @@ internal static class AdcShippingOperator
                 Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-reconcile");
                 Require();history.ReconcileUpgrade(terminal,Require);
                 Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-fence-release");
-                Require();fence.CompleteUpgrade(terminal);acquired=false;
-                Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+terminal.Phase.ToString().ToUpperInvariant());
-                return terminal.Phase==AdcUpgradeCoordinator.Phase.Committed||args[1] is "recover-upgrade" or "recover-upgrade-after-reboot"?0:78;
+                Require();fence.CompleteUpgradeWithRecovery(terminal);acquired=false;
+                return ReportTerminal(terminal);
             }
             catch
             {
@@ -383,7 +392,11 @@ internal static class AdcShippingOperator
                     {
                         Require();history.ReconcileUpgrade(terminal,Require);
                     }
-                    fence.CompleteUpgrade(terminal);acquired=false;
+                    Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-completion-recovery");
+                    fence.CompleteUpgradeWithRecovery(terminal);acquired=false;
+                    // Do not discard a successfully reconciled, immutable
+                    // completion by rethrowing a lost-response exception.
+                    return ReportTerminal(terminal);
                 }
                 throw;
             }
