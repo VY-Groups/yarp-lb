@@ -16,7 +16,7 @@ $targetSource=$env:GITHUB_SHA
 $twoVersion=$env:GC_ADC_WINDOWS_TWO_VERSION -eq 'true'
 $baselineOnly=$env:GC_ADC_WINDOWS_BASELINE_ONLY -eq 'true'
 if($baselineOnly -and (-not $twoVersion -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch')){throw 'Baseline diagnosis requires manual two-version dispatch'}
-$previousSource='6561d708bc47c8aed4b950a69c724f0557af413d'
+$previousSource='8e9f69c6cc3cde29053d33f75a6baf34d4778b3c'
 $previousWorktree=Join-Path $env:RUNNER_TEMP 'adc-previous-windows-source'
 $fixture=Join-Path $env:RUNNER_TEMP ('adc-role-'+[Guid]::NewGuid().ToString('N'))
 if((Test-Path $install) -or (Test-Path $root)){throw 'Existing fixture root'}

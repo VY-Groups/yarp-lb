@@ -6,6 +6,7 @@ actually reboot the disposable VM between capture and verify, keeping real
 quorum and protocol origins available. No service starts or state edits here.
 """
 import argparse
+import base64
 import ctypes
 import hashlib
 import json
@@ -41,10 +42,31 @@ def sha(p):
 def boot():
     if os.name=="nt":
         ps=pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
-        result=subprocess.run([str(ps),"-NoLogo","-NoProfile","-NonInteractive","-Command",
-            "$ErrorActionPreference='Stop'; (Get-CimInstance Win32_OperatingSystem).LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],
-            capture_output=True,text=True,check=True,timeout=60)
-        value="windows:"+str(int(result.stdout.strip()))
+        env=dict(os.environ,PSModulePath=os.pathsep.join((str(ps.parent/"Modules"),
+            str(pathlib.Path(os.environ["ProgramFiles"])/"WindowsPowerShell/Modules"))))
+        # Match the controller's local WMI / legacy CIM provider order and UTC ticks.
+        # No wall-clock/uptime fallback and no raw errors are accepted as identity.
+        queries=(
+            r"$o=@(Get-WmiObject -Namespace 'root\cimv2' -Class Win32_OperatingSystem -Property LastBootUpTime); if($o.Count -ne 1 -or [string]::IsNullOrWhiteSpace([string]$o[0].LastBootUpTime)){exit 45}; $stamp=[System.Management.ManagementDateTimeConverter]::ToDateTime([string]$o[0].LastBootUpTime);",
+            "$o=@(Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -OperationTimeoutSec 8); if($o.Count -ne 1 -or $o[0].LastBootUpTime -isnot [datetime]){exit 45}; $stamp=$o[0].LastBootUpTime;")
+        import datetime
+        ticks=None
+        for index in (0,1,0):
+            script="$ErrorActionPreference='Stop'; "+queries[index]+" [Console]::WriteLine($stamp.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture))"
+            encoded=base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+            try:
+                result=subprocess.run([str(ps),"-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",encoded],
+                    capture_output=True,text=True,timeout=12,env=env)
+                raw=result.stdout.strip()
+                now=datetime.datetime.now(datetime.timezone.utc)-datetime.datetime(1,1,1,tzinfo=datetime.timezone.utc)
+                upper=(now.days*86400+now.seconds)*10000000+now.microseconds*10
+                if result.returncode==0 and re.fullmatch(r"[0-9]{1,19}",raw) and 0<int(raw)<=upper:
+                    ticks=int(raw)
+                    break
+            except (OSError,subprocess.TimeoutExpired):
+                pass
+        require(ticks is not None,"Windows native boot identity unavailable")
+        value="windows:"+str(ticks)
     else:
         import uuid
         value="linux:"+str(uuid.UUID(pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()))

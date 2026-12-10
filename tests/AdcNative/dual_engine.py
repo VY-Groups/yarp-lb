@@ -654,7 +654,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     raise RuntimeError("Activation leaked approved input")
                 print(r.stdout,flush=True)
                 for line in r.stderr.splitlines():
-                    if re.fullmatch(r"ADC_INITIAL_STAGE [a-z-]{1,48}|ADC_INITIAL_TIMING [a-z-]{1,48} [0-9]{1,9}|ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=[1-3] reason=(?:invalid-output|command-refused|command-launch-refused)",line):
+                    if re.fullmatch(r"ADC_INITIAL_STAGE [a-z-]{1,48}|ADC_INITIAL_TIMING [a-z-]{1,48} [0-9]{1,9}|ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=[1-3] provider=(?:local-wmi|cim) reason=(?:invalid-output|command-refused|command-launch-refused|executable-unavailable|command-timeout|output-limit|permission-denied|query-unavailable|query-timeout|query-provider-failed|query-invalid-result|process-exit)",line):
                         print(line,flush=True)
                 if r.returncode or "ADC_NATIVE_"+op.upper().replace("-","_")+"_PASS" not in r.stdout:
                     raise RuntimeError("Signed activation acceptance failed: "+r.stderr[-4000:])
