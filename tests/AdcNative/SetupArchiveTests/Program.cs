@@ -29,6 +29,8 @@ try
         Console.WriteLine("PASS "+label);
     }
     Reject("traversal",("gateway/../../escaped.dll","bad",null));
+    Reject("nested-traversal",("gateway/nested/../../escaped.dll","bad",null));
+    Reject("drive-rooted",("gateway/C:/escaped.dll","bad",null));
     Reject("rooted",("/gateway/extra.dll","bad",null));
     Reject("backslash",(@"gateway\..\escaped.dll","bad",null));
     Reject("ads",("gateway/app.dll:stream","bad",null));

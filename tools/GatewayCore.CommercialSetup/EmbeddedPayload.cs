@@ -16,10 +16,20 @@ internal static class EmbeddedPayload
         return stem is not ("CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$")&&
             !(stem.Length==4&&(stem.StartsWith("COM",StringComparison.Ordinal)||stem.StartsWith("LPT",StringComparison.Ordinal))&&char.IsAsciiDigit(stem[3]));
     }
+    private static string ResolveContainedPath(string root,string relative)
+    {
+        var full=Path.GetFullPath(Path.Combine(root,relative.Replace('/',Path.DirectorySeparatorChar)));
+        var prefix=Path.EndsInDirectorySeparator(root)?root:root+Path.DirectorySeparatorChar;
+        var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+        if(!full.StartsWith(prefix,comparison))
+            throw new InvalidDataException("Embedded entry escaped extraction root.");
+        return full;
+    }
     internal static void Extract(Stream source,string destination)
     {
+        var root=Path.GetFullPath(destination);
         if(!source.CanSeek||source.Length is <1 or >MaxFileBytes||
-            Path.Exists(destination)||new DirectoryInfo(destination).LinkTarget is not null)
+            Path.Exists(root)||new DirectoryInfo(root).LinkTarget is not null)
             throw new InvalidDataException("Invalid embedded payload workspace or archive.");
         using var zip=new ZipArchive(source,ZipArchiveMode.Read,leaveOpen:true);
         if(zip.Entries.Count is <2 or >MaxEntries)throw new InvalidDataException("Invalid embedded inventory size.");
@@ -67,13 +77,13 @@ internal static class EmbeddedPayload
         if(!directories.ContainsKey("gateway")||!directories.ContainsKey("l4")||
             files.Count==0||files.Count+directories.Count>MaxEntries)
             throw new InvalidDataException("Two complete engine inventories required.");
-        Directory.CreateDirectory(destination);
+        Directory.CreateDirectory(root);
         foreach(var dir in directories.Values.OrderBy(x=>x.Count(c=>c=='/')))
-            Directory.CreateDirectory(Path.Combine(destination,dir.Replace('/',Path.DirectorySeparatorChar)));
+            Directory.CreateDirectory(ResolveContainedPath(root,dir));
         var buffer=new byte[65536];
         foreach(var entry in zip.Entries.Where(e=>!e.FullName.EndsWith('/')))
         {
-            var target=Path.Combine(destination,entry.FullName.Replace('/',Path.DirectorySeparatorChar));
+            var target=ResolveContainedPath(root,entry.FullName);
             using var input=entry.Open();
             using var output=new FileStream(target,FileMode.CreateNew,FileAccess.Write,FileShare.None);
             long remaining=entry.Length;
