@@ -174,8 +174,10 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
     public void RestoreApprovedStartupAndStart(){RequireAuthority();services.RestoreApprovedStartupAndStart();}
     public AdcUpgradeObservation Observe()
     {
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-services");
         RequireAuthority();var identities=services.VerifyBaseline();
         string source;
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-inventory");
         var first=Invoke("verify-installed-adc",Root,release.PreviousSource);
         if(first==(0,"ADC_RELEASE_PACKAGES_VERIFIED "+release.PreviousSource))source=release.PreviousSource;
         else
@@ -184,13 +186,16 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
             Verified("verify-installed-adc",Root,release.TargetSource,"ADC_RELEASE_PACKAGES_VERIFIED "+release.TargetSource);
             source=release.TargetSource;
         }
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-config");
         var observed=readActive();
         var native=host(observed);
         native.ValidateShippingConfigurations(observed);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-readiness");
         var ready=native.Probe(observed);
         if(services.VerifyBaseline()!=identities)
             throw new InvalidOperationException("Native process identity changed during authenticated readiness.");
         if(readActive().Identity!=observed.Identity)throw new InvalidOperationException("Upgrade configuration changed during readiness.");
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-final-inventory");
         Verified("verify-installed-adc",Root,source,"ADC_RELEASE_PACKAGES_VERIFIED "+source);
         if(services.VerifyBaseline()!=identities||readActive().Identity!=observed.Identity)
             throw new InvalidOperationException("Native process or configuration changed during final signed inventory verification.");

@@ -336,9 +336,14 @@ internal static class AdcNativeDualEngineAcceptance
                 {
                     var pinIndex=windows?Array.IndexOf(arguments,"-VerifierSha256")+1:4;
                     info.ArgumentList[pinIndex]=new string('0',64);
+                    info.RedirectStandardError=true;
                     using var rejected=Process.Start(info)??throw new InvalidOperationException("Finalizer did not start.");
+                    var refusedError=rejected.StandardError.ReadToEndAsync();
                     if(!rejected.WaitForExit(30000)){rejected.Kill(true);throw new TimeoutException("Finalizer refusal deadline expired.");}
+                    _=refusedError.GetAwaiter().GetResult();
+                    info.RedirectStandardError=false;
                     Must(rejected.ExitCode==(windows?1:78),"finalizer refuses independently wrong verifier pin");
+                    Console.WriteLine("ADC_EXPECTED_WRONG_VERIFIER_REFUSAL_PASS");
                     Must(Read(config).Identity==before.Identity&&StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,
                         "untrusted finalizer input preserves stopped baseline");
                     Must(!File.Exists(Path.Combine(journalDir,"adc-initial-activation-"+tx+".json")),
@@ -509,7 +514,12 @@ internal static class AdcNativeDualEngineAcceptance
                     var output=child.StandardOutput.ReadToEndAsync();var error=child.StandardError.ReadToEndAsync();
                     if(!child.WaitForExit(1920000)){child.Kill(true);child.WaitForExit();throw new TimeoutException("Native upgrade deadline expired.");}
                     var observed=output.GetAwaiter().GetResult();var diagnostics=error.GetAwaiter().GetResult();
-                    if(child.ExitCode!=0)Console.Error.WriteLine("Native upgrade refused: "+diagnostics);
+                    // Only the fixed stage labels emitted by the signed
+                    // verifier are printed, including on a failed assertion.
+                    foreach(var line in diagnostics.Split('\n').Select(x=>x.Trim()))
+                        if(System.Text.RegularExpressions.Regex.IsMatch(line,@"\AADC_UPGRADE_STAGE [a-z-]{1,48}\z"))
+                            Console.Error.WriteLine(line);
+                    if(child.ExitCode!=0)Console.Error.WriteLine("ADC_UPGRADE_COMMAND_EXIT "+child.ExitCode);
                     if(marker is not null)Must(observed.Trim()==marker+" "+targetSource,"exact independent upgrade marker");
                     return child.ExitCode;
                 }
