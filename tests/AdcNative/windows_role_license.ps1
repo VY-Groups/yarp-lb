@@ -1,7 +1,14 @@
 #Requires -Version 5.1
 #Requires -RunAsAdministrator
 $ErrorActionPreference='Stop'
-if($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted'){throw 'Hosted runner only'}
+# The dedicated path is restricted to an explicitly approved manual test VM.
+# No existing installation or service is accepted (checked below).
+$dedicated=$env:RUNNER_ENVIRONMENT -ceq 'self-hosted' -and $env:GITHUB_EVENT_NAME -ceq 'workflow_dispatch' -and $env:GC_ADC_DEDICATED_VM_APPROVED -ceq 'true'
+if($env:GITHUB_ACTIONS -ne 'true' -or ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -and -not $dedicated)){throw 'Disposable acceptance runner only'}
+if($dedicated){
+    $marker=Join-Path $env:ProgramData 'GatewayCoreAcceptance\disposable-runner.txt'
+    if(-not (Test-Path -LiteralPath $marker -PathType Leaf) -or (Get-Content -LiteralPath $marker -Raw).Trim() -cne ('GatewayCore disposable acceptance VM '+$env:COMPUTERNAME)){throw 'Dedicated VM marker missing or mismatched'}
+}
 $install=Join-Path $env:ProgramFiles 'GatewayCore\ADC'
 $root=Join-Path $env:ProgramData 'GatewayCoreADC'
 $names=@('GatewayCoreYarp','GatewayCoreL4')
@@ -9,8 +16,7 @@ $targetSource=$env:GITHUB_SHA
 $twoVersion=$env:GC_ADC_WINDOWS_TWO_VERSION -eq 'true'
 $baselineOnly=$env:GC_ADC_WINDOWS_BASELINE_ONLY -eq 'true'
 if($baselineOnly -and (-not $twoVersion -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch')){throw 'Baseline diagnosis requires manual two-version dispatch'}
-# CI-only separately compiled previous source; see WINDOWS_CI_BASELINE_REVIEW.md.
-$previousSource='62f7a7826d3ef2b017f14766c5468474780c7ef2'
+$previousSource='3d2adcd1fef1a046064c3797b147e19a63f48487'
 $previousWorktree=Join-Path $env:RUNNER_TEMP 'adc-previous-windows-source'
 $fixture=Join-Path $env:RUNNER_TEMP ('adc-role-'+[Guid]::NewGuid().ToString('N'))
 if((Test-Path $install) -or (Test-Path $root)){throw 'Existing fixture root'}
