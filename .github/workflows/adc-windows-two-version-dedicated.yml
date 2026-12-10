@@ -17,6 +17,7 @@ jobs:
     environment: gatewaycore-disposable-windows-acceptance
     env:
       GC_ADC_DEDICATED_VM_APPROVED: ${{ vars.GC_ADC_DEDICATED_VM_APPROVED }}
+      GC_ADC_WINDOWS_SIGNED_ACTIVATION: 'true'
     steps:
       - name: Require independently provisioned disposable VM
         shell: powershell
