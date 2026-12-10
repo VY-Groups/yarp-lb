@@ -74,29 +74,38 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         }
         else if(OperatingSystem.IsWindows())
         {
-            // Preserve the established receipt's UTC tick representation.
-            // Retry only this read-only OS query, never a service mutation or
-            // a reboot inference. Fail closed if the OS identity stays unavailable.
-            long ticks=0;
-            for(int attempt=0;attempt<3;attempt++)
-            {
-                try
-                {
-                    var raw=AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
-                        ["-NoLogo","-NoProfile","-NonInteractive","-Command",
-                         "$ErrorActionPreference='Stop'; $o=Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 8; $o.LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],TimeSpan.FromSeconds(12)).Trim();
-                    if(long.TryParse(raw,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out ticks)&&
-                        ticks>0&&ticks<=DateTime.UtcNow.Ticks)break;
-                    ticks=0;
-                }
-                catch(InvalidOperationException){ticks=0;}
-                if(attempt<2)System.Threading.Thread.Sleep(200);
-            }
-            if(ticks<=0)throw new InvalidDataException("Windows boot identity unavailable.");
+            // Use the same OS source and UTC tick representation as earlier receipts.
+            // Retry only read-only queries, with a finite per-attempt deadline.
+            var ticks=ReadWindowsBootTicks(()=>AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
+                ["-NoLogo","-NoProfile","-NonInteractive","-Command",
+                 "$ErrorActionPreference='Stop'; $o=Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 8; $o.LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],TimeSpan.FromSeconds(12)),
+                ()=>System.Threading.Thread.Sleep(200),()=>DateTime.UtcNow.Ticks);
             value="windows:"+ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         else throw new PlatformNotSupportedException();
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
+    }
+
+    // No raw command output, exception text, host identity or credentials in diagnostics.
+    internal static long ReadWindowsBootTicks(Func<string> query,Action pause,Func<long> utcNow)
+    {
+        for(int attempt=1;attempt<=3;attempt++)
+        {
+            string reason;
+            try
+            {
+                var raw=query().Trim();
+                if(long.TryParse(raw,System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture,out var ticks)&&
+                    ticks>0&&ticks<=utcNow())return ticks;
+                reason="invalid-output";
+            }
+            catch(InvalidOperationException){reason="command-refused";}
+            catch(System.ComponentModel.Win32Exception){reason="command-launch-refused";}
+            Console.Error.WriteLine("ADC_BOOT_IDENTITY_QUERY_REFUSED attempt="+attempt+" reason="+reason);
+            if(attempt<3)pause();
+        }
+        throw new InvalidDataException("Windows boot identity unavailable after bounded queries.");
     }
 
     // Read-only post-install proof. Never starts services, rewrites a boot
