@@ -4,6 +4,7 @@ and exact HTTP/3/TCP/UDP. Commercial Linux acceptance also runs with distinct
 provisioned service identities and a controller-only Raft credential.
 """
 import contextlib
+import faulthandler
 import errno
 import hashlib
 import http.server
@@ -169,11 +170,29 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 # Only the disposable CA goes in machine trust, which is
                 # available to the independently registered SCM account.
                 der=ssl.PEM_cert_to_DER_cert(mail_ca.read_text())
-                thumbprint=hashlib.sha1(der,usedforsecurity=False).hexdigest().upper()
                 cer=root/"smtp-ca.cer";cer.write_bytes(der)
                 certutil=pathlib.Path(os.environ["SystemRoot"])/"System32/certutil.exe"
+                powershell=pathlib.Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+                cleanup_env=dict(os.environ)
+                cleanup_env["GC_ADC_TEST_CA_CERT"]=str(cer)
+                def remove_mail_trust():
+                    # Remove only the exact disposable certificate bytes. Do
+                    # not derive a weak SHA-1 identity for certutil cleanup.
+                    script=(
+                        "$ErrorActionPreference='Stop';"
+                        "$expected=[Convert]::ToBase64String([IO.File]::ReadAllBytes($env:GC_ADC_TEST_CA_CERT));"
+                        "$store=[Security.Cryptography.X509Certificates.X509Store]::new("
+                        "[Security.Cryptography.X509Certificates.StoreName]::Root,"
+                        "[Security.Cryptography.X509Certificates.StoreLocation]::LocalMachine);"
+                        "$store.Open([Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite);"
+                        "try{$matches=@();foreach($cert in $store.Certificates){"
+                        "if([Convert]::ToBase64String($cert.RawData) -ceq $expected){$matches+=$cert}};"
+                        "foreach($cert in $matches){$store.Remove($cert);$cert.Dispose()}}"
+                        "finally{$store.Close()}"
+                    )
+                    run([powershell,"-NoProfile","-NonInteractive","-Command",script],env=cleanup_env)
+                resources.callback(remove_mail_trust)
                 run([certutil,"-f","-addstore","Root",cer])
-                resources.callback(lambda:run([certutil,"-delstore","Root",thumbprint]))
             else:
                 trust_anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-adc-"+secrets.token_hex(8)+".crt")
                 if trust_anchor.exists() or trust_anchor.is_symlink():
@@ -187,7 +206,18 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 run(["/usr/sbin/update-ca-certificates"],timeout=90)
         threading.Thread(target=echo_tcp,args=(tcp_backend,),daemon=True).start()
         threading.Thread(target=echo_udp,args=(udp_backend,),daemon=True).start()
-        threading.Thread(target=backend.serve_forever,daemon=True).start()
+        backend_thread=threading.Thread(target=backend.serve_forever,name="adc-shared-http-origin",daemon=True)
+        backend_thread.start()
+        # ExitStack closes before the shared-origin context, so stop and join
+        # serve_forever before its socket is closed and the interpreter exits.
+        def stop_backend():
+            print('ADC_FIXTURE_CLEANUP http BEGIN',flush=True)
+            backend.shutdown()
+            backend.server_close()
+            backend_thread.join(timeout=5)
+            if backend_thread.is_alive():raise RuntimeError("Shared HTTP origin did not stop")
+            print('ADC_FIXTURE_CLEANUP http PASS',flush=True)
+        resources.callback(stop_backend)
         def crypto(*args):run([openssl,*args])
         crypto("req","-new","-x509","-nodes","-newkey","rsa:3072","-days","7","-subj","/CN=ADC Disposable CA",
                "-addext","basicConstraints=critical,CA:TRUE","-addext","keyUsage=keyCertSign,cRLSign",
@@ -1073,12 +1103,15 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         if commercial:print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
     finally:
         if licensed_windows:
+            faulthandler.dump_traceback_later(60,repeat=True)
+            print('ADC_FIXTURE_CLEANUP native BEGIN',flush=True)
             # Outer signed-role fixture owns these registrations; leave them
             # stopped and disabled for its exact cleanup, not deleted here.
             for name in names:native("stop",name)
             for name in names:
                 wait(lambda n=name:stopped(n),"licensed Windows cleanup "+name)
                 run(["sc.exe","config",name,"start=","disabled"])
+            print("ADC_FIXTURE_CLEANUP native PASS",flush=True)
         for name in created:
             native("stop",name)
         for name in created:
@@ -1089,6 +1122,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if separate:run(["systemctl","disable",name])
                 (pathlib.Path("/etc/systemd/system" if separate else "/run/systemd/system")/name).unlink()
         if created and not windows:run(["systemctl","daemon-reload"])
-        if initialized and windows:shutil.rmtree(state.parent)
+        if initialized and windows:
+            print('ADC_FIXTURE_CLEANUP state BEGIN',flush=True)
+            shutil.rmtree(state.parent)
+            print('ADC_FIXTURE_CLEANUP state PASS',flush=True)
         # Provisioning is confined to a fresh hosted VM; never remove the
         # fixed commissioned root from a customer host or reuse its state.
