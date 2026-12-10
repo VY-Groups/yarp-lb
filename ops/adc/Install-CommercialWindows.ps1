@@ -111,6 +111,8 @@ function Invoke-Verified([string]$Action,[string]$Path,[string]$Marker){
 $finalizing=$PSCmdlet.ParameterSetName -eq 'Finalize'
 $binding=$PSCmdlet.ParameterSetName -eq 'BindScope'
 $authority=$PSCmdlet.ParameterSetName -eq 'Authority'
+$commissioning=-not ($finalizing -or $binding -or $authority)
+$commissionStage='preflight'
 $ReleaseVerifier=Resolve-Local $ReleaseVerifier $false
 $ReleaseTrust=Resolve-Local $ReleaseTrust $false
 $inputs=@($ReleaseVerifier,$ReleaseTrust)
@@ -322,7 +324,7 @@ $scratch=$null
 try{
     try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true;throw 'Interrupted installation: reviewed recovery required'}
     if(-not $locked){throw 'Installation lock held'}
-    if(-not $finalizing -and -not $binding -and -not $authority){Assert-Fresh}
+    if($commissioning){Assert-Fresh;$commissionStage='workspace'}
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -414,9 +416,13 @@ try{
     }else{
         $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
         Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576
+        $commissionStage='publish'
         Invoke-Verified 'install-windows-adc' $Payload 'ADC_WINDOWS_RELEASE_INSTALLED'
+        $commissionStage='verify-publication'
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        $commissionStage='provision'
         & $pinnedProvision
+        $commissionStage='verify-commissioning'
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
         foreach($name in $names){
             $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
@@ -424,6 +430,53 @@ try{
                $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Commissioned service is not disabled/stopped under its dedicated identity'}
         }
     }
+}catch{
+    if($commissioning){
+        $reason=switch -Exact ($_.Exception.Message){
+            'ADC DACL readback differs' {'acl-readback'}
+            'ADC DACL not protected' {'acl-protection'}
+            'Unexpected registered account or startup state' {'service-identity'}
+            'Independent package verification failed' {'package-verifier'}
+            default {'operation-refused'}
+        }
+        [Console]::Error.WriteLine("ADC_WINDOWS_COMMISSION_REFUSED $commissionStage $reason")
+        if($commissionStage -eq 'provision'){
+            # Expose only the embedded script's line number, never raw child errors.
+            $location=[regex]::Match($_.ScriptStackTrace,'(?im)Provision-Identities\.ps1: line ([0-9]{1,4})\s*}finally{
+    try{
+        if($scratch){
+            $deadline=[DateTime]::UtcNow.AddSeconds(30)
+            while(Test-Path -LiteralPath $scratch){
+                Assert-NoLinks $scratch
+                try{Remove-Item -LiteralPath $scratch -Recurse -Force -ErrorAction Stop}
+                catch{
+                    $cause=$_.Exception
+                    while($cause.InnerException){$cause=$cause.InnerException}
+                    if($cause -isnot [IO.IOException] -or [DateTime]::UtcNow -ge $deadline){throw}
+                    Start-Sleep -Milliseconds 250
+                }
+                if([DateTime]::UtcNow -ge $deadline -and (Test-Path -LiteralPath $scratch)){throw 'Verifier workspace cleanup unconfirmed'}
+            }
+        }
+    }finally{if($locked){$mutex.ReleaseMutex()};$mutex.Dispose()}
+}
+if($finalizing){
+    if($MigrationAction){Write-Output ('ADC_WINDOWS_SIGNED_MIGRATION '+$SourceCommit+' '+$migrationEvidence)}
+    elseif($RuntimeProof -eq 'reboot'){Write-Output ('ADC_WINDOWS_SIGNED_REBOOT_VERIFIED '+$SourceCommit+' '+$proof)}
+    elseif($RuntimeProof){Write-Output ('ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED '+$SourceCommit+' '+$RuntimeProof)}
+    else{Write-Output ('ADC_WINDOWS_SIGNED_INSTALL_FINALIZED '+$SourceCommit)}
+}
+elseif($binding){Write-Output ('ADC_WINDOWS_LICENSE_SCOPE_BOUND '+$ExpectedScope)}
+elseif($authority){
+    if($AuthorityAction -eq 'license-scope'){Write-Output $publicScope}
+    Write-Output ('ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE '+$AuthorityAction+$(if($AuthorityRole){' '+$AuthorityRole}else{''}))
+}
+else{Write-Output ('ADC_WINDOWS_SIGNED_COMMISSIONING_READY '+$SourceCommit)}
+)
+            if($location.Success){[Console]::Error.WriteLine('ADC_WINDOWS_PROVISION_LINE '+$location.Groups[1].Value)}
+        }
+    }
+    throw
 }finally{
     try{
         if($scratch){
