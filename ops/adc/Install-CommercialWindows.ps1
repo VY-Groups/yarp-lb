@@ -187,6 +187,14 @@ function Invoke-Controller([string]$Arguments) {
         return $observed
     }finally{$process.Dispose()}
 }
+function Get-DaclBytes([Security.AccessControl.FileSecurity]$Security) {
+    $raw=[Security.AccessControl.RawSecurityDescriptor]::new($Security.GetSecurityDescriptorBinaryForm(),0)
+    $dacl=$raw.DiscretionaryAcl
+    if($null -eq $dacl){throw 'Staged file DACL absent'}
+    $bytes=[byte[]]::new($dacl.BinaryLength)
+    $dacl.GetBinaryForm($bytes,0)
+    return [Convert]::ToBase64String($bytes)
+}
 function Invoke-ProtectedStage {
     $roleSid=$null
     $limit=1048576
@@ -217,6 +225,9 @@ function Invoke-ProtectedStage {
     }
     $allowed=@($trusted)
     if($roleSid){$allowed+=@($roleSid)}
+    # The controller creates authority-import with its own elevated user SID,
+    # in addition to SYSTEM and Administrators. Keep other destinations fixed.
+    if($parent -ieq (Join-Path $state 'controller\authority-import')){$allowed+=@($operator)}
     $parentAcl=Get-Acl -LiteralPath $parent
     if($parentAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $allowed){throw 'Untrusted staging destination owner'}
     foreach($rule in $parentAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
@@ -241,7 +252,7 @@ function Invoke-ProtectedStage {
         Set-Acl -LiteralPath $temporary -AclObject $acl
         $actual=Get-Acl -LiteralPath $temporary
         if(-not $actual.AreAccessRulesProtected -or $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or
-            $actual.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access) -ne $acl.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access)){
+            (Get-DaclBytes $actual) -cne (Get-DaclBytes $acl)){
             throw 'Staged file protection readback differs'
         }
         if((Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash -cne $AuthorityPin){throw 'Staged input digest differs'}
@@ -381,7 +392,22 @@ try{
         }
         Assert-DisabledRoles
         if($AuthorityAction -eq 'stage'){
-            Invoke-ProtectedStage
+            try{Invoke-ProtectedStage}
+            catch{
+                $reason=switch -Exact ($_.Exception.Message){
+                    'Untrusted staging source owner' {'source-owner'}
+                    'External staging source is not private' {'source-acl'}
+                    'Untrusted staging destination owner' {'destination-owner'}
+                    'Unprotected staging destination' {'destination-acl'}
+                    'Independent release authority digest mismatch' {'input-pin'}
+                    'Staged file protection readback differs' {'file-acl'}
+                    'Staged file DACL absent' {'file-acl'}
+                    'Existing commissioning input refused' {'input-exists'}
+                    default {'operation-refused'}
+                }
+                [Console]::Error.WriteLine("ADC_WINDOWS_STAGE_REFUSED $reason")
+                throw
+            }
         }elseif($roleAction){
             $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
             Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
