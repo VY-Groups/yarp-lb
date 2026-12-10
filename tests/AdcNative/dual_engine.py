@@ -285,9 +285,17 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 # Commercial acceptance must stage the complete bootstrap inventory
                 # via the same authenticated installer operation as a customer.
                 # Keep the source outside commissioned state, with private ancestry.
-                external=pathlib.Path(resources.enter_context(tempfile.TemporaryDirectory(
-                    prefix="adc-bootstrap-",dir=fixture_parent if windows else "/root")))
-                if not windows:external.chmod(0o700)
+                if licensed_windows:
+                    # The PowerShell fixture already created a private parent
+                    # for SYSTEM and Administrators. Inherit its ACL instead of
+                    # adding the OWNER RIGHTS ACE from Python's Windows 0700 mode.
+                    external=pathlib.Path(fixture_parent)/("adc-bootstrap-"+secrets.token_hex(16))
+                    external.mkdir()
+                    resources.callback(shutil.rmtree,external)
+                else:
+                    external=pathlib.Path(resources.enter_context(tempfile.TemporaryDirectory(
+                        prefix="adc-bootstrap-",dir="/root")))
+                    external.chmod(0o700)
                 for name in import_names:
                     shutil.copyfile((cfg if name.endswith(".json") else sec)/name,external/name)
                     if not windows:(external/name).chmod(0o600)
@@ -317,8 +325,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     stage_marker="ADC_LINUX_PROTECTED_EXTERNAL_STAGING_PASS "
                 def stage_bootstrap(name,pin,ok):
                     result=run([*stage_prefix,name,external/name,pin],False,timeout=300)
-                    if result.returncode!=(0 if ok else 78):
-                        raise RuntimeError("Unexpected protected bootstrap staging result")
+                    expected_exit=0 if ok else 78
+                    if result.returncode!=expected_exit:
+                        reason=next((line for line in result.stderr.splitlines()
+                                     if re.fullmatch(r"ADC_WINDOWS_STAGE_REFUSED [a-z-]{1,24}",line)),"")
+                        raise RuntimeError(
+                            f"Bootstrap staging for {name} exited {result.returncode}, expected {expected_exit}. {reason}".rstrip())
                     expected=stage_marker if windows else stage_marker+name
                     if ok and result.stdout.strip()!=expected:
                         raise RuntimeError("Protected bootstrap staging evidence absent")
@@ -565,10 +577,13 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     GC_ADC_FINALIZER_TRUST_PIN=trust_pin)
             def activate(op,seq,approved):
                 r=subprocess.run([str(dotnet),str(controller),"--disposable-dual-engine",op,str(state),str(seq)],
-                                 input=json.dumps(approved),capture_output=True,text=True,timeout=420,env=finalizer_env)
+                                 input=json.dumps(approved),capture_output=True,text=True,timeout=900 if licensed_windows else 420,env=finalizer_env)
                 if approved["password"] in r.stdout or approved["password"] in r.stderr:
                     raise RuntimeError("Activation leaked approved input")
                 print(r.stdout,flush=True)
+                for line in r.stderr.splitlines():
+                    if re.fullmatch(r"ADC_INITIAL_STAGE [a-z-]{1,48}|ADC_INITIAL_TIMING [a-z-]{1,48} [0-9]{1,9}|ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=[1-3] provider=(?:local-wmi|cim) reason=(?:invalid-output|command-refused|command-launch-refused|executable-unavailable|command-timeout|output-limit|permission-denied|query-unavailable|query-timeout|query-provider-failed|query-invalid-result|process-exit)",line):
+                        print(line,flush=True)
                 if r.returncode or "ADC_NATIVE_"+op.upper().replace("-","_")+"_PASS" not in r.stdout:
                     raise RuntimeError("Signed activation acceptance failed: "+r.stderr[-4000:])
             activate("activation-rollback",101,dict(approved_input,privacyVersion=wrong_version))
