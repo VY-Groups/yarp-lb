@@ -22,6 +22,11 @@ if(args.Length==2 && args[0]=="--disposable-native-l4")
     AdcNativeServiceControlTests.RunDisposableL4(args[1]);
     return;
 }
+if(args.Length==4 && args[0]=="--disposable-real-adc-activation")
+{
+    Environment.ExitCode=AdcInitialActivationTests.RunLive(args[1],args[2],args[3]);
+    return;
+}
 if(args.Length==4 && args[0]=="--disposable-real-adc-fence")
 {
     AdcRealFenceAcceptance.Run(args[1],args[2],args[3]);
@@ -53,6 +58,7 @@ if(args.Length==1&&args[0]=="--disposable-provisioned-active-storage")
 AdcHostPathLayoutTests.Run();
 AdcNativeServiceControlTests.PrincipalContract();
 AdcFenceLifecycleTests.Run();
+AdcInitialActivationTests.Run();
 using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 var privatePem = key.ExportPkcs8PrivateKeyPem();
 var publicPem = key.ExportSubjectPublicKeyInfoPem();
