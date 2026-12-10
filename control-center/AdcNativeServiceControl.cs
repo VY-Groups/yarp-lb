@@ -45,12 +45,20 @@ internal sealed class AdcNativeServiceControl
         _=>throw new InvalidDataException("Unknown engine.")
     };
     private static string Digest(string value)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
-    internal static string Run(string executable,IEnumerable<string> args,TimeSpan timeout)
+    internal static string Run(string executable,IEnumerable<string> args,TimeSpan timeout,Action<string,int>? onFailure=null)
     {
         if(!Path.IsPathFullyQualified(executable)||!File.Exists(executable))
+        {
+            onFailure?.Invoke("executable-unavailable",0);
             throw new InvalidOperationException("Native service executable unavailable.");
+        }
         var info=new ProcessStartInfo(executable){UseShellExecute=false,CreateNoWindow=true,
             RedirectStandardOutput=true,RedirectStandardError=true};
+        // Resolve only Windows PowerShell 5.1 modules, never inherited PS7 modules.
+        if(Windows&&string.Equals(executable,Ps(),StringComparison.OrdinalIgnoreCase))
+            info.Environment["PSModulePath"]=string.Join(Path.PathSeparator,
+                Path.Combine(Path.GetDirectoryName(Ps())!,"Modules"),
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"WindowsPowerShell","Modules"));
         foreach(var arg in args)info.ArgumentList.Add(arg);
         using var process=Process.Start(info)??throw new InvalidOperationException("Service command failed to launch.");
         var stdout=process.StandardOutput.ReadToEndAsync();
@@ -65,10 +73,14 @@ internal sealed class AdcNativeServiceControl
         {
             try{if(!process.HasExited)process.Kill(entireProcessTree:true);}
             catch(Exception e) when(e is InvalidOperationException or System.ComponentModel.Win32Exception){}
+            onFailure?.Invoke("command-timeout",0);
             throw new InvalidOperationException("Native command deadline expired; service state is unconfirmed.");
         }
         if(process.ExitCode!=0 || stdout.Result.Length>262144 || stderr.Result.Length>262144)
+        {
+            onFailure?.Invoke(stdout.Result.Length>262144||stderr.Result.Length>262144?"output-limit":"process-exit",process.ExitCode);
             throw new InvalidOperationException("Native service command failed or exceeded output bound.");
+        }
         return stdout.Result;
     }
     internal static string Ps()=>Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
