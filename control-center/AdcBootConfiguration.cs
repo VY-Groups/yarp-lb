@@ -74,16 +74,38 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         }
         else if(OperatingSystem.IsWindows())
         {
-            var raw=AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
+            // Use the same OS source and UTC tick representation as earlier receipts.
+            // Retry only read-only queries, with a finite per-attempt deadline.
+            var ticks=ReadWindowsBootTicks(()=>AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
                 ["-NoLogo","-NoProfile","-NonInteractive","-Command",
-                 "$ErrorActionPreference='Stop'; $o=Get-CimInstance Win32_OperatingSystem; $o.LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],Timeout).Trim();
-            if(!long.TryParse(raw,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out var ticks)||
-                ticks<=0||ticks>DateTime.UtcNow.Ticks)
-                throw new InvalidDataException("Windows boot identity unavailable.");
+                 "$ErrorActionPreference='Stop'; $o=Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 8; $o.LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],TimeSpan.FromSeconds(12)),
+                ()=>System.Threading.Thread.Sleep(200),()=>DateTime.UtcNow.Ticks);
             value="windows:"+ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         else throw new PlatformNotSupportedException();
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
+    }
+
+    // No raw command output, exception text, host identity or credentials in diagnostics.
+    internal static long ReadWindowsBootTicks(Func<string> query,Action pause,Func<long> utcNow)
+    {
+        for(int attempt=1;attempt<=3;attempt++)
+        {
+            string reason;
+            try
+            {
+                var raw=query().Trim();
+                if(long.TryParse(raw,System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture,out var ticks)&&
+                    ticks>0&&ticks<=utcNow())return ticks;
+                reason="invalid-output";
+            }
+            catch(InvalidOperationException){reason="command-refused";}
+            catch(System.ComponentModel.Win32Exception){reason="command-launch-refused";}
+            Console.Error.WriteLine("ADC_BOOT_IDENTITY_QUERY_REFUSED attempt="+attempt+" reason="+reason);
+            if(attempt<3)pause();
+        }
+        throw new InvalidDataException("Windows boot identity unavailable after bounded queries.");
     }
 
     // Read-only post-install proof. Never starts services, rewrites a boot
