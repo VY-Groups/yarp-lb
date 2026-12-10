@@ -74,29 +74,78 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         }
         else if(OperatingSystem.IsWindows())
         {
-            // Preserve the established receipt's UTC tick representation.
-            // Retry only this read-only OS query, never a service mutation or
-            // a reboot inference. Fail closed if the OS identity stays unavailable.
-            long ticks=0;
-            for(int attempt=0;attempt<3;attempt++)
-            {
-                try
-                {
-                    var raw=AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
-                        ["-NoLogo","-NoProfile","-NonInteractive","-Command",
-                         "$ErrorActionPreference='Stop'; $o=Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 8; $o.LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],TimeSpan.FromSeconds(12)).Trim();
-                    if(long.TryParse(raw,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out ticks)&&
-                        ticks>0&&ticks<=DateTime.UtcNow.Ticks)break;
-                    ticks=0;
-                }
-                catch(InvalidOperationException){ticks=0;}
-                if(attempt<2)System.Threading.Thread.Sleep(200);
-            }
-            if(ticks<=0)throw new InvalidDataException("Windows boot identity unavailable.");
+            // Both providers read the same Win32_OperatingSystem boot property.
+            // Local WMI avoids the failing CIM cmdlet path under the controller.
+            var ticks=ReadWindowsBootTicks(QueryWindowsBootTicks,
+                ()=>System.Threading.Thread.Sleep(200),()=>DateTime.UtcNow.Ticks);
             value="windows:"+ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         else throw new PlatformNotSupportedException();
         return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(value)));
+    }
+
+    private sealed class BootQueryRefused(string reason):InvalidOperationException("Windows boot query refused.")
+    {
+        internal string Reason { get; }=reason;
+    }
+    internal static string ClassifyBootCommandFailure(string kind,int code)=>kind=="process-exit"?code switch
+    {
+        41=>"permission-denied",
+        42=>"query-unavailable",
+        43=>"query-timeout",
+        44=>"query-provider-failed",
+        45=>"query-invalid-result",
+        _=>"process-exit"
+    }:kind;
+
+    internal static string WindowsBootProvider(int attempt)=>attempt switch
+    {
+        1 or 3=>"local-wmi",
+        2=>"cim",
+        _=>throw new ArgumentOutOfRangeException(nameof(attempt))
+    };
+    internal static string QueryWindowsBootTicks(int attempt)
+    {
+        // Fixed read-only commands, no caller-supplied script, remote computer,
+        // module path or credentials. Preserve the original UTC-tick format.
+        var query=WindowsBootProvider(attempt)=="local-wmi"?
+            @"$o=@(Get-WmiObject -Namespace 'root\cimv2' -Class Win32_OperatingSystem -Property LastBootUpTime); if($o.Count -ne 1 -or [string]::IsNullOrWhiteSpace([string]$o[0].LastBootUpTime)){exit 45}; $stamp=[System.Management.ManagementDateTimeConverter]::ToDateTime([string]$o[0].LastBootUpTime);" :
+            "$o=@(Get-CimInstance -ClassName Win32_OperatingSystem -Property LastBootUpTime -OperationTimeoutSec 8); if($o.Count -ne 1 -or $o[0].LastBootUpTime -isnot [datetime]){exit 45}; $stamp=$o[0].LastBootUpTime;";
+        var script="$ErrorActionPreference='Stop'; try { "+query+
+            " [Console]::WriteLine($stamp.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)) } catch { switch ([string]$_.CategoryInfo.Category) { "+
+            "'PermissionDenied' {exit 41}; 'SecurityError' {exit 41}; 'ObjectNotFound' {exit 42}; 'ResourceUnavailable' {exit 42}; 'OperationTimeout' {exit 43}; default {exit 44} } }";
+        var encoded=Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+        string? refusal=null;
+        try
+        {
+            return AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
+                ["-NoLogo","-NoProfile","-NonInteractive","-EncodedCommand",encoded],
+                TimeSpan.FromSeconds(12),(kind,code)=>refusal=ClassifyBootCommandFailure(kind,code));
+        }
+        catch(InvalidOperationException) when(refusal is not null){throw new BootQueryRefused(refusal);}
+    }
+
+    // No raw command output, exception text, host identity or credentials in diagnostics.
+    internal static long ReadWindowsBootTicks(Func<int,string> query,Action pause,Func<long> utcNow)
+    {
+        for(int attempt=1;attempt<=3;attempt++)
+        {
+            string reason;
+            try
+            {
+                var raw=query(attempt).Trim();
+                if(long.TryParse(raw,System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture,out var ticks)&&
+                    ticks>0&&ticks<=utcNow())return ticks;
+                reason="invalid-output";
+            }
+            catch(BootQueryRefused refused){reason=refused.Reason;}
+            catch(InvalidOperationException){reason="command-refused";}
+            catch(System.ComponentModel.Win32Exception){reason="command-launch-refused";}
+            Console.Error.WriteLine("ADC_BOOT_IDENTITY_QUERY_REFUSED attempt="+attempt+" provider="+WindowsBootProvider(attempt)+" reason="+reason);
+            if(attempt<3)pause();
+        }
+        throw new InvalidDataException("Windows boot identity unavailable after bounded queries.");
     }
 
     // Read-only post-install proof. Never starts services, rewrites a boot
