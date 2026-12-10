@@ -122,14 +122,46 @@ try{
     [IO.Compression.ZipFile]::CreateFromDirectory($payload,$archive,[IO.Compression.CompressionLevel]::Optimal,$false)
     Invoke-Dotnet @('publish','tools/GatewayCore.CommercialSetup/GatewayCore.CommercialSetup.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true',"-p:IndependentVerifier=$verifier","-p:IndependentTrust=$trust","-p:ReleaseSourceFile=$sourceFile","-p:SignedPayloadArchive=$archive",'-o',$setupDir)
     $setup=Join-Path $setupDir 'GatewayCore-Commercial-Setup.exe'
+    $unsignedSetupPin=(Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
+    Write-Output 'ADC_WINDOWS_PROGRESS certificate-create-start'
     $signer=New-SelfSignedCertificate -Type CodeSigningCert -Subject ('CN=Disposable GatewayCore Setup '+[Guid]::NewGuid().ToString('N')) -CertStoreLocation 'Cert:\CurrentUser\My' -NotAfter (Get-Date).AddDays(1)
+    Write-Output 'ADC_WINDOWS_PROGRESS certificate-create-complete'
     $signerFile=Join-Path $fixture 'setup-signer.cer'
+    $signerRootPath=Join-Path 'Cert:\LocalMachine\Root' $signer.Thumbprint
     try{
         Export-Certificate -Cert $signer -FilePath $signerFile | Out-Null
-        Import-Certificate -FilePath $signerFile -CertStoreLocation 'Cert:\CurrentUser\Root' | Out-Null
+        # Use the same machine-store import as the native Windows fixture.
+        # The CurrentUser Root store can block on interactive confirmation.
+        Write-Output 'ADC_WINDOWS_PROGRESS machine-root-import-start'
+        $certutil=Join-Path $env:WINDIR 'System32\certutil.exe'
+        $importInfo=[Diagnostics.ProcessStartInfo]::new()
+        $importInfo.FileName=$certutil
+        $importInfo.Arguments='-f -addstore Root "{0}"' -f $signerFile
+        $importInfo.UseShellExecute=$false
+        $importInfo.CreateNoWindow=$true
+        $importInfo.RedirectStandardOutput=$true
+        $importInfo.RedirectStandardError=$true
+        $import=[Diagnostics.Process]::Start($importInfo)
+        try{
+            $output=$import.StandardOutput.ReadToEndAsync()
+            $errors=$import.StandardError.ReadToEndAsync()
+            if(-not $import.WaitForExit(30000)){
+                if(-not $import.HasExited){$import.Kill()}
+                throw 'Disposable signer machine-store import exceeded 30 seconds'
+            }
+            if($import.ExitCode -ne 0){
+                $details=$output.GetAwaiter().GetResult()+' '+$errors.GetAwaiter().GetResult()
+                throw ('Disposable signer machine-store import failed ('+$import.ExitCode+'): '+$details.Trim())
+            }
+        }finally{$import.Dispose()}
+        Must (Test-Path -LiteralPath $signerRootPath) 'Disposable signer missing from machine Root store'
+        Write-Output 'ADC_WINDOWS_PROGRESS machine-root-import-complete'
+        Write-Output 'ADC_WINDOWS_PROGRESS authenticode-sign-start'
         $sig=Set-AuthenticodeSignature -FilePath $setup -Certificate $signer -HashAlgorithm SHA256
+        Write-Output 'ADC_WINDOWS_PROGRESS authenticode-sign-complete'
         Must ($sig.Status -eq 'Valid' -and $sig.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Setup signing failed'
         $verified=Get-AuthenticodeSignature -LiteralPath $setup
+        Write-Output 'ADC_WINDOWS_PROGRESS setup-signature-verified'
         Must ($verified.Status -eq 'Valid' -and $verified.SignerCertificate.Thumbprint -eq $signer.Thumbprint) 'Setup signature verification failed'
         $env:GC_ADC_SIGNED_SETUP=$setup
         $env:GC_ADC_SIGNED_SETUP_SHA256=(Get-FileHash -LiteralPath $setup).Hash
@@ -155,8 +187,13 @@ try{
         }finally{Move-Item -LiteralPath $hidden -Destination $payload}
         Write-Output 'ADC_AUTHENTICODE_SINGLE_FILE_SETUP_COMMISSION_PASS'
     }finally{
-        Remove-Item -LiteralPath ('Cert:\CurrentUser\Root\'+$signer.Thumbprint) -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$signer.Thumbprint) -DeleteKey -ErrorAction SilentlyContinue
+        try{
+            if(Test-Path -LiteralPath $signerRootPath){
+                Remove-Item -LiteralPath $signerRootPath -Confirm:$false -ErrorAction Stop
+            }
+        }finally{
+            Remove-Item -LiteralPath ('Cert:\CurrentUser\My\'+$signer.Thumbprint) -DeleteKey -ErrorAction Stop
+        }
     }
     & $verifier verify-installed-adc $install $env:GITHUB_SHA $trust $trustPin
     Must ($LASTEXITCODE -eq 0) 'Independent installed payload verification refused'
