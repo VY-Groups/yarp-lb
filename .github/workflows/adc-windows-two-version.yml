@@ -1,6 +1,4 @@
 name: ADC signed Windows two-version upgrade acceptance
-# Full acceptance is intentionally manual and requires a disposable dedicated VM.
-# A missing run is NOT a pass; exact-source evidence is a release gate.
 on:
   workflow_dispatch:
     inputs:
@@ -8,23 +6,38 @@ on:
         description: 'Diagnose pinned previous signed release only (not upgrade acceptance)'
         type: boolean
         default: false
+  pull_request:
+    paths:
+      - 'control-center/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
+      - 'engines/L4/**'
+      - 'src/**'
+      - 'ops/adc/**'
+      - 'tests/AdcNative/**'
+      - 'tests/E2E/real_smtp_otp.py'
+      - 'tests/OfflineLicensing/**'
+      - '.github/workflows/adc-windows-two-version.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'control-center/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
+      - 'engines/L4/**'
+      - 'src/**'
+      - 'ops/adc/**'
+      - 'tests/AdcNative/**'
+      - 'tests/E2E/real_smtp_otp.py'
+      - 'tests/OfflineLicensing/**'
+      - '.github/workflows/adc-windows-two-version.yml'
 permissions:
   contents: read
 jobs:
   signed-two-version-scm-dpapi:
-    runs-on: [self-hosted, Windows, X64, gatewaycore-disposable-acceptance]
+    runs-on: windows-2022
     timeout-minutes: 150
-    environment: gatewaycore-disposable-windows-acceptance
-    env:
-      GC_ADC_DEDICATED_VM_APPROVED: ${{ vars.GC_ADC_DEDICATED_VM_APPROVED }}
     steps:
-      - name: Require independently provisioned disposable VM
-        shell: powershell
-        run: |
-          if($env:GC_ADC_DEDICATED_VM_APPROVED -cne 'true' -or $env:RUNNER_ENVIRONMENT -cne 'self-hosted' -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch'){throw 'Dedicated acceptance approval required'}
-          $marker=Join-Path $env:ProgramData 'GatewayCoreAcceptance\disposable-runner.txt'
-          if(-not (Test-Path -LiteralPath $marker -PathType Leaf)){throw 'Disposable VM marker missing'}
-          if((Get-Content -LiteralPath $marker -Raw).Trim() -cne ('GatewayCore disposable acceptance VM '+$env:COMPUTERNAME)){throw 'Disposable VM marker mismatch'}
       - uses: actions/checkout@v4
       - name: Validate installer syntax with Windows PowerShell 5.1
         shell: powershell
@@ -35,10 +48,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      # Standalone extraction/refusal contract is retained in role-license and hosted smoke.
+      # The standalone archive extraction/refusal contract runs in the
+      # required signed role-license workflow; this job still verifies both
+      # signed archives through actual Setup installation and upgrade.
       - name: Install pinned disposable SMTP fixture
         run: python -m pip install aiosmtpd==1.4.6
-      - name: Exercise signed commercial SCM payloads on dedicated Windows VM
+      - name: Build and exercise two distinct signed releases through target Setup
         shell: powershell
         env:
           GC_ADC_WINDOWS_TWO_VERSION: 'true'
