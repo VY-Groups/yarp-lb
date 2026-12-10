@@ -57,6 +57,18 @@ try
         try{EmbeddedPayload.Extract(replay,valid);throw new Exception("Existing destination overwritten.");}
         catch(InvalidDataException){}
     }
+    foreach(var reason in new[]{"invalid-output","command-refused","command-launch-refused"})
+        for(int attempt=1;attempt<=3;attempt++)
+            if(!BootIdentityDiagnostics.IsSafe($"ADC_BOOT_IDENTITY_QUERY_REFUSED attempt={attempt} reason={reason}"))
+                throw new Exception("Safe boot-query diagnostic was lost.");
+    foreach(var unsafeLine in new[]{"ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=0 reason=invalid-output",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=4 reason=invalid-output",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 reason=other",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 reason=command-refused secret=fixture",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 reason=command-refused\n",
+        "prefix ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 reason=command-refused"})
+        if(BootIdentityDiagnostics.IsSafe(unsafeLine))throw new Exception("Unapproved diagnostic was relayed.");
+    Console.WriteLine("ADC_BOOT_IDENTITY_DIAGNOSTIC_ALLOWLIST_PASS");
     Console.WriteLine("ADC_EMBEDDED_SETUP_ARCHIVE_BOUNDS_PASS");
 }
 finally{Directory.Delete(root,true);}
