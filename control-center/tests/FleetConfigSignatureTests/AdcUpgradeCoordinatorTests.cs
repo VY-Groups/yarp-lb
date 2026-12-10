@@ -70,8 +70,10 @@ internal static class AdcUpgradeCoordinatorTests
             {
                 intent=NewIntent();runtime=new Runtime(intent){Fail=point};
                 coordinator=new(dir,intent,runtime);
-                Refused(()=>coordinator.Run());
-                Must(coordinator.Read()?.Phase==AdcUpgradeCoordinator.Phase.RolledBack&&
+                var rolledBack=coordinator.Run();
+                Must(rolledBack.Phase==AdcUpgradeCoordinator.Phase.RolledBack&&coordinator.Read()==rolledBack&&
+                    rolledBack.Evidence is {GatewayReady:true,L4Ready:true}&&
+                    rolledBack.Evidence.Source==intent.PreviousSource&&rolledBack.Evidence.Configuration==before&&
                     runtime.Source==intent.PreviousSource&&runtime.Configuration==before&&runtime.Running,
                     "restores both exact release and configuration after "+point);
             }

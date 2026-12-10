@@ -74,12 +74,25 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         }
         else if(OperatingSystem.IsWindows())
         {
-            var raw=AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
-                ["-NoLogo","-NoProfile","-NonInteractive","-Command",
-                 "$ErrorActionPreference='Stop'; $o=Get-CimInstance Win32_OperatingSystem; $o.LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],Timeout).Trim();
-            if(!long.TryParse(raw,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out var ticks)||
-                ticks<=0||ticks>DateTime.UtcNow.Ticks)
-                throw new InvalidDataException("Windows boot identity unavailable.");
+            // Preserve the established receipt's UTC tick representation.
+            // Retry only this read-only OS query, never a service mutation or
+            // a reboot inference. Fail closed if the OS identity stays unavailable.
+            long ticks=0;
+            for(int attempt=0;attempt<3;attempt++)
+            {
+                try
+                {
+                    var raw=AdcNativeServiceControl.Run(AdcNativeServiceControl.Ps(),
+                        ["-NoLogo","-NoProfile","-NonInteractive","-Command",
+                         "$ErrorActionPreference='Stop'; $o=Get-CimInstance -ClassName Win32_OperatingSystem -OperationTimeoutSec 8; $o.LastBootUpTime.ToUniversalTime().Ticks.ToString([Globalization.CultureInfo]::InvariantCulture)"],TimeSpan.FromSeconds(12)).Trim();
+                    if(long.TryParse(raw,System.Globalization.NumberStyles.None,System.Globalization.CultureInfo.InvariantCulture,out ticks)&&
+                        ticks>0&&ticks<=DateTime.UtcNow.Ticks)break;
+                    ticks=0;
+                }
+                catch(InvalidOperationException){ticks=0;}
+                if(attempt<2)System.Threading.Thread.Sleep(200);
+            }
+            if(ticks<=0)throw new InvalidDataException("Windows boot identity unavailable.");
             value="windows:"+ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         else throw new PlatformNotSupportedException();

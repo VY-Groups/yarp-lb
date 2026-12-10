@@ -187,7 +187,7 @@ internal static class Setup
                     var stage=line;
                     var timing=System.Text.RegularExpressions.Regex.Match(line,@"\AADC_INITIAL_TIMING ([a-z-]{1,48}) ([0-9]{1,9})\z");
                     if(timing.Success)stage="ADC_INITIAL_STAGE "+timing.Groups[1].Value;
-                    if(args[0]=="upgrade"&&line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup")
+                    if(args[0]=="upgrade"&&line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup" or "ADC_UPGRADE_STAGE runtime-worker-path" or "ADC_UPGRADE_STAGE runtime-worker-acl" or "ADC_UPGRADE_STAGE runtime-authority-path" or "ADC_UPGRADE_STAGE runtime-service-pins" or "ADC_UPGRADE_STAGE runtime-ready")
                         Console.Error.WriteLine(line);
                     if(args[0]=="finalize"&&stage is
                         "ADC_WINDOWS_FINALIZE_STAGE verify-release" or
