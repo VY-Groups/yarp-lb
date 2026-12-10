@@ -153,12 +153,15 @@ try
         // Forward only enumerated, non-sensitive stage names, never
         // unfiltered detached worker stderr or policy contents.
         foreach(var line in error.Result.Split('\n').Select(x=>x.Trim()))
-            if(line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup" or "ADC_UPGRADE_STAGE runtime-worker-path" or "ADC_UPGRADE_STAGE runtime-worker-acl" or "ADC_UPGRADE_STAGE runtime-authority-path" or "ADC_UPGRADE_STAGE runtime-service-pins" or "ADC_UPGRADE_STAGE runtime-ready" or "ADC_UPGRADE_STAGE grant-snapshot-mismatch" or "ADC_UPGRADE_STAGE grant-sequence-mismatch" or "ADC_UPGRADE_STAGE grant-window-refused" or "ADC_UPGRADE_STAGE grant-window-low" or "ADC_UPGRADE_STAGE grant-signature-refused" or "ADC_UPGRADE_STAGE history-upgrade-receipt" or "ADC_UPGRADE_STAGE history-deployment-receipt" or "ADC_UPGRADE_STAGE history-baseline-refused" or "ADC_UPGRADE_STAGE prepared-archive" or "ADC_UPGRADE_STAGE dispatch-grant" or "ADC_UPGRADE_STAGE dispatch-pair" or "ADC_UPGRADE_STAGE dispatch-candidate" or "ADC_UPGRADE_STAGE dispatch-fence" or "ADC_UPGRADE_STAGE dispatch-fence-held" or "ADC_UPGRADE_STAGE fenced-grant" or "ADC_UPGRADE_STAGE transaction-run" or "ADC_UPGRADE_STAGE transaction-reconcile" or "ADC_UPGRADE_STAGE transaction-fence-release" or "ADC_UPGRADE_STAGE apply-stop" or "ADC_UPGRADE_STAGE apply-exchange" or "ADC_UPGRADE_STAGE apply-configuration" or "ADC_UPGRADE_STAGE apply-start" or "ADC_UPGRADE_STAGE transaction-observe-before" or "ADC_UPGRADE_STAGE transaction-save-prepared" or "ADC_UPGRADE_STAGE transaction-observe-target" or "ADC_UPGRADE_STAGE transaction-compensate" or "ADC_UPGRADE_STAGE observe-services" or "ADC_UPGRADE_STAGE observe-inventory" or "ADC_UPGRADE_STAGE observe-config" or "ADC_UPGRADE_STAGE observe-readiness" or "ADC_UPGRADE_STAGE observe-final-inventory")
+            if(line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup" or "ADC_UPGRADE_STAGE runtime-worker-path" or "ADC_UPGRADE_STAGE runtime-worker-acl" or "ADC_UPGRADE_STAGE runtime-authority-path" or "ADC_UPGRADE_STAGE runtime-service-pins" or "ADC_UPGRADE_STAGE runtime-ready" or "ADC_UPGRADE_STAGE grant-snapshot-mismatch" or "ADC_UPGRADE_STAGE grant-sequence-mismatch" or "ADC_UPGRADE_STAGE grant-window-refused" or "ADC_UPGRADE_STAGE grant-window-low" or "ADC_UPGRADE_STAGE grant-signature-refused" or "ADC_UPGRADE_STAGE history-upgrade-receipt" or "ADC_UPGRADE_STAGE history-deployment-receipt" or "ADC_UPGRADE_STAGE history-baseline-refused" or "ADC_UPGRADE_STAGE prepared-archive" or "ADC_UPGRADE_STAGE dispatch-grant" or "ADC_UPGRADE_STAGE dispatch-pair" or "ADC_UPGRADE_STAGE dispatch-candidate" or "ADC_UPGRADE_STAGE dispatch-fence" or "ADC_UPGRADE_STAGE dispatch-fence-held" or "ADC_UPGRADE_STAGE fenced-grant" or "ADC_UPGRADE_STAGE transaction-run" or "ADC_UPGRADE_STAGE transaction-reconcile" or "ADC_UPGRADE_STAGE transaction-fence-release" or "ADC_UPGRADE_STAGE apply-stop" or "ADC_UPGRADE_STAGE apply-exchange" or "ADC_UPGRADE_STAGE apply-configuration" or "ADC_UPGRADE_STAGE apply-start" or "ADC_UPGRADE_STAGE transaction-observe-before" or "ADC_UPGRADE_STAGE transaction-save-prepared" or "ADC_UPGRADE_STAGE transaction-observe-target" or "ADC_UPGRADE_STAGE transaction-compensate" or "ADC_UPGRADE_STAGE observe-services" or "ADC_UPGRADE_STAGE observe-inventory" or "ADC_UPGRADE_STAGE observe-config" or "ADC_UPGRADE_STAGE observe-readiness" or "ADC_UPGRADE_STAGE observe-final-inventory" or "ADC_UPGRADE_STAGE transaction-fence-released" or "ADC_UPGRADE_STAGE transaction-completion-recovery" or "ADC_UPGRADE_STAGE verifier-worker-output-refused" or "ADC_UPGRADE_STAGE verifier-worker-marker-refused" or "ADC_UPGRADE_STAGE verifier-post-tree" or "ADC_UPGRADE_STAGE verifier-post-inventory" or "ADC_UPGRADE_STAGE verifier-terminal-confirmed")
                 Console.Error.WriteLine(line);
         var marker=output.Result.Trim();
         var rolledBack=args[5]=="upgrade"&&child.ExitCode==78&&marker=="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK";
         if((child.ExitCode!=0&&!rolledBack)||output.Result.Length>8192||error.Result.Length>8192)
+        {
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE verifier-worker-output-refused");
             throw new InvalidOperationException("Detached upgrade worker refused or incomplete.");
+        }
         if(args[5]=="verify-upgrade-reboot")
         {
             var match=System.Text.RegularExpressions.Regex.Match(marker,
@@ -169,8 +172,15 @@ try
         else if(args[5]=="prepare-upgrade"?marker!="ADC_TWO_VERSION_UPGRADE_PREPARED":
             args[5]=="upgrade"?marker!=(rolledBack?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED"):
             marker is not ("ADC_TWO_VERSION_UPGRADE_COMMITTED" or "ADC_TWO_VERSION_UPGRADE_ROLLEDBACK"))
+        {
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE verifier-worker-marker-refused");
             throw new InvalidDataException("Exact detached worker terminal evidence required.");
-        PackageStage.VerifyProtectedTree(root);VerifyPayload(root);
+        }
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE verifier-post-tree");
+        PackageStage.VerifyProtectedTree(root);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE verifier-post-inventory");
+        VerifyPayload(root);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE verifier-terminal-confirmed");
         Console.WriteLine(marker+" "+commit);
         if(rolledBack)return 78;
     }

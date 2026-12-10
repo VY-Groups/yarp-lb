@@ -151,6 +151,23 @@ internal sealed class AdcFenceLifecycle
         Complete(new(3,a.Transaction,a.Sequence,committed?Phase.Committed:Phase.RolledBack,
             a.Before,a.After,new(evidence.Configuration,true,true)));
     }
+    // Recover only the immutable completion of this already verified
+    // transaction. A lost response is not permission to acquire a fence,
+    // alter the outcome or repeat the upgrade. Keep any unconfirmed
+    // completion fail-closed for explicit recovery.
+    internal void CompleteUpgradeWithRecovery(AdcUpgradeCoordinator.Receipt terminal)
+    {
+        try{CompleteUpgrade(terminal);}
+        catch(Exception e) when(e is IOException or HttpRequestException or OperationCanceledException or InvalidOperationException)
+        {
+            var a=approval.Read();
+            var r=Read(a);
+            var expected=terminal.Phase==AdcUpgradeCoordinator.Phase.Committed?"activated":"rolled-back";
+            if(r is null||r.Outcome!=expected||r.Epoch<=a.MinimumFenceEpoch)throw;
+            CompleteUpgrade(terminal);
+        }
+        RequireReleasedUpgrade(terminal);
+    }
     internal void Complete(AdcDeploymentJournal.State terminal)
     {
         var a=approval.Read();
