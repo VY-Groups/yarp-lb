@@ -83,6 +83,30 @@ internal static class AdcFenceLifecycleTests
             Reject(()=>lifecycle.Acquire());
             Reject(()=>lifecycle.Complete(terminal with {Phase=Phase.Committed,Evidence=new(after,true,true)}));
             Must(transport.Acquires==1,"terminal acquisition and conflicting completion refused");
+            // Exercise the exact shipping upgrade completion path, with a
+            // lost remote completion response after the original CAS.
+            var upgradeBefore=before with {GatewayListenerSettingsSha256=Hash('1')};
+            var upgradeAfter=after with {GatewayListenerSettingsSha256=Hash('1')};
+            const string upgradeTx="rollout_ABCDEF0123456789ABCDEF01";
+            var upgradeApproval=a with {Schema=3,Transaction=upgradeTx,Sequence=2,Before=upgradeBefore,After=upgradeAfter};
+            var upgradeBytes=JsonSerializer.SerializeToUtf8Bytes(upgradeApproval,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            var upgradePath=Path.Combine(dir,"upgrade-approval.json");
+            File.WriteAllBytes(upgradePath,upgradeBytes);
+            if(OperatingSystem.IsLinux())File.SetUnixFileMode(upgradePath,UnixFileMode.UserRead|UnixFileMode.UserWrite);
+            var upgradeAuthority=new AdcHostApproval(upgradePath,Convert.ToHexString(SHA256.HashData(upgradeBytes)));
+            var upgradeTransport=new Transport{LoseAcquireReply=false};
+            var upgradeFence=new AdcFenceLifecycle(dir,upgradeAuthority,upgradeTransport);
+            upgradeFence.Acquire();
+            var intent=new AdcUpgradeCoordinator.Intent(upgradeTx,2,Hash('2'),Hash('3'),new string('a',40),new string('b',40),upgradeBefore,upgradeAfter);
+            var upgradeTerminal=new AdcUpgradeCoordinator.Receipt(2,intent,AdcUpgradeCoordinator.Phase.RolledBack,new(intent.PreviousSource,upgradeBefore,true,true),Hash('4'));
+            upgradeFence.CompleteUpgradeWithRecovery(upgradeTerminal);
+            upgradeFence.RequireReleasedUpgrade(upgradeTerminal);
+            Must(upgradeTransport.Acquires==1&&upgradeTransport.Releases==2&&upgradeTransport.Completed=="rolled-back","upgrade completion recovers exact lost release reply");
+            upgradeFence.CompleteUpgradeWithRecovery(upgradeTerminal);
+            Must(upgradeTransport.Releases==2,"upgrade completion recovery remains idempotent");
+            Reject(()=>upgradeFence.CompleteUpgradeWithRecovery(upgradeTerminal with {
+                Phase=AdcUpgradeCoordinator.Phase.Committed,Evidence=new(intent.TargetSource,upgradeAfter,true,true)}));
+            Must(upgradeTransport.Acquires==1&&upgradeTransport.Releases==2,"upgrade completion cannot change terminal outcome");
         }
         finally{Directory.Delete(root,true);}
     }

@@ -54,15 +54,38 @@ try{
             [Security.Principal.SecurityIdentifier]::new($sid),'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
     }
     [IO.Directory]::CreateDirectory($fixture,$acl)|Out-Null
+    # Detached controller and authority roots are checked individually by
+    # AdcHostApproval.PrivateDirectory, not just by their private ancestor.
+    function Assert-PrivateFixtureDirectory([string]$path){
+        $actual=Get-Acl -LiteralPath $path
+        Must $actual.AreAccessRulesProtected 'Detached fixture root DACL is not protected'
+        Must ($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -eq 'S-1-5-32-544') 'Detached fixture root owner differs'
+        $rules=@($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+        Must ($rules.Count -eq 2) 'Detached fixture root has unexpected ACL entries'
+        foreach($rule in $rules){
+            Must ($rule.IdentityReference.Value -in @('S-1-5-18','S-1-5-32-544') -and
+                $rule.AccessControlType -eq [Security.AccessControl.AccessControlType]::Allow -and
+                -not $rule.IsInherited -and
+                $rule.FileSystemRights -eq [Security.AccessControl.FileSystemRights]::FullControl) 'Detached fixture root ACL differs'
+        }
+        Must (@($rules | ForEach-Object {$_.IdentityReference.Value} | Sort-Object -Unique).Count -eq 2) 'Detached fixture root principals differ'
+    }
+    function New-PrivateFixtureDirectory([string]$path){
+        Must (-not (Test-Path -LiteralPath $path)) 'Detached fixture root already exists'
+        [IO.Directory]::CreateDirectory($path,$acl)|Out-Null
+        Assert-PrivateFixtureDirectory $path
+    }
     $payload=Join-Path $fixture 'signed-payload'
     $issuer=Join-Path $fixture 'issuer'
     $keys=Join-Path $fixture 'entitlement'
     $release=Join-Path $fixture 'release'
+    New-PrivateFixtureDirectory $release
     Invoke-Dotnet @('build','tests/OfflineLicensing/OfflineLicensing.csproj','-c','Release','-o',$issuer)
     $dll=Join-Path $issuer 'OfflineLicensing.dll'
     Invoke-Dotnet @($dll,'--ci-engine-key',$keys)
     Invoke-Dotnet @($dll,'--ci-release-key',$release)
     $verifierDir=Join-Path $fixture 'independent-verifier'
+    New-PrivateFixtureDirectory $verifierDir
     Invoke-Dotnet @('publish','tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true','-o',$verifierDir)
     $verifier=Join-Path $verifierDir 'GatewayCore.ReleasePackageVerifier.exe'
     $verifierPin=(Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash
@@ -89,7 +112,9 @@ try{
     }
     if($twoVersion){
         $targetRoot=Join-Path $fixture 'upgrade-target'
+        New-PrivateFixtureDirectory $targetRoot
         $targetPayload=Join-Path $targetRoot 'payload'
+        New-PrivateFixtureDirectory $targetPayload
         foreach($role in @('gateway','l4')){
             $project=if($role -eq 'gateway'){'control-center/GatewayCoreYarp.csproj'}else{'engines/L4/L4Proxy.csproj'}
             $package=Join-Path $targetPayload $role
@@ -99,6 +124,10 @@ try{
                 "-p:GatewayCoreReleaseSourceCommit=$targetSource")
             Invoke-Dotnet @($dll,'--ci-release-manifest',$release,$package,$targetSource)
         }
+        Assert-PrivateFixtureDirectory $targetPayload
+        Assert-PrivateFixtureDirectory $release
+        Assert-PrivateFixtureDirectory $verifierDir
+        Write-Output 'ADC_WINDOWS_DETACHED_PRIVATE_ROOTS_PASS'
         $targetSourceFile=Join-Path $targetRoot 'source.commit'
         [IO.File]::WriteAllText($targetSourceFile,$targetSource,[Text.UTF8Encoding]::new($false))
         [IO.File]::WriteAllText((Join-Path $targetRoot 'verifier.sha256'),$verifierPin)
