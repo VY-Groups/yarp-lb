@@ -142,6 +142,52 @@ internal static class AdcInitialActivationTests
     }
     internal static void Run()
     {
+        // Pure query injection: deterministic retry and permanent-refusal checks
+        // run on both Windows and Linux without changing the host clock or boot.
+        int queries=0,pauses=0;
+        const long bootTicks=123456789;
+        var observed=AdcBootConfiguration.ReadWindowsBootTicks(attempt=>
+        {
+            queries++;
+            Must(attempt==queries&&AdcBootConfiguration.WindowsBootProvider(attempt)==(attempt==2?"cim":"local-wmi"),"independent boot query provider order");
+            if(queries==1)throw new InvalidOperationException("disposable command error");
+            return queries==2?"not-a-timestamp":"123456789";
+        },()=>pauses++,()=>bootTicks+1);
+        Must(observed==bootTicks&&queries==3&&pauses==2,"boot identity retries preserve UTC ticks");
+        queries=0;pauses=0;bool unavailable=false;
+        try
+        {
+            _=AdcBootConfiguration.ReadWindowsBootTicks(_=>
+            {
+                queries++;
+                return queries==1?"0":queries==2?"123456790":"";
+            },()=>pauses++,()=>bootTicks);
+        }
+        catch(InvalidDataException){unavailable=true;}
+        Must(unavailable&&queries==3&&pauses==2,"invalid boot identities fail closed after bounded queries");
+        queries=0;pauses=0;
+        Must(AdcBootConfiguration.ReadWindowsBootTicks(_=>{queries++;return "123456789";},
+            ()=>pauses++,()=>bootTicks)==bootTicks&&queries==1&&pauses==0,"valid boot query does not retry");
+        Must(AdcBootConfiguration.ClassifyBootCommandFailure("process-exit",41)=="permission-denied"&&
+            AdcBootConfiguration.ClassifyBootCommandFailure("process-exit",42)=="query-unavailable"&&
+            AdcBootConfiguration.ClassifyBootCommandFailure("process-exit",43)=="query-timeout"&&
+            AdcBootConfiguration.ClassifyBootCommandFailure("process-exit",44)=="query-provider-failed"&&
+            AdcBootConfiguration.ClassifyBootCommandFailure("process-exit",45)=="query-invalid-result"&&
+            AdcBootConfiguration.ClassifyBootCommandFailure("process-exit",1)=="process-exit"&&
+            AdcBootConfiguration.ClassifyBootCommandFailure("command-timeout",0)=="command-timeout",
+            "boot query errors retain precise safe refusal category");
+        if(OperatingSystem.IsWindows())
+        {
+            // Real read-only local WMI and stable native identity. Compare the
+            // legacy CIM representation if the independent provider is available.
+            var local=AdcBootConfiguration.QueryWindowsBootTicks(1).Trim();
+            Must(long.TryParse(local,out var ticks)&&ticks>0&&ticks<=DateTime.UtcNow.Ticks,"native local WMI boot time");
+            string? cim=null;
+            try{cim=AdcBootConfiguration.QueryWindowsBootTicks(2).Trim();}
+            catch(InvalidOperationException){}
+            if(cim is not null)Must(cim==local,"local WMI and legacy CIM boot ticks agree");
+            Must(AdcBootConfiguration.CurrentBootIdentity()==AdcBootConfiguration.CurrentBootIdentity(),"same native boot identity remains stable");
+        }
         int dataCalls=0,isolationCalls=0;
         (bool GatewayReady,bool L4Ready) Data(){dataCalls++;return(true,true);}
         bool Isolation(){isolationCalls++;return true;}
