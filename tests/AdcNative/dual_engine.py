@@ -541,14 +541,19 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         licensed_initial=bool(commercial and separate)
         approved_input=None
         if licensed_initial:
-            # Approve the exact public privacy revision from this source
-            # before services start. Confirm it against the live API later.
-            raw=(repo/"control-center/ManagementPrivacyPolicy.cs").read_text().split('private const string RawText = """\n',1)[1].split('\n        """;',1)[0]
+            # Match the signed installed source; Windows default ANSI decoding
+            # corrupts the non-ASCII em dash and produces a wrong privacy digest.
+            policy_source=(repo/"control-center/ManagementPrivacyPolicy.cs").read_text(encoding="utf-8")
+            # Match ManagementPrivacyPolicy.Text.ReplaceLineEndings("\\n").
+            policy_source=policy_source.replace("\r\n","\n").replace("\r","\n")
+            raw=policy_source.split('private const string RawText = """\n',1)[1].split('\n        """;',1)[0]
             if any(line and not line.startswith("        ") for line in raw.splitlines()):
                 raise RuntimeError("Unexpected policy literal indentation")
             notice="\n".join(line[8:] if line else "" for line in raw.split("\n"))
+            approved_version=hashlib.sha256(notice.encode("utf-8")).hexdigest().upper()
+            print("ADC_APPROVED_PRIVACY_VERSION "+approved_version,flush=True)
             approved_input={"username":"native_ci_admin","password":secrets.token_hex(24),
-                            "email":"native-ci@example.invalid","privacyVersion":hashlib.sha256(notice.encode()).hexdigest().upper()}
+                            "email":"native-ci@example.invalid","privacyVersion":approved_version}
             wrong_version=("1" if approved_input["privacyVersion"][0]=="0" else "0")+approved_input["privacyVersion"][1:]
             files(candidate,tcp,vip,"signed-initial-activation")
             rewrite(candidate)
