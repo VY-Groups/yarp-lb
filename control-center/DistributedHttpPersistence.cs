@@ -27,6 +27,7 @@ internal sealed class DistributedHttpPersistence : IDisposable
 
     private readonly ConnectionMultiplexer connection;
     private readonly BoundedDistributedPersistence store;
+    private readonly HttpPersistenceAdmission admission = new();
     private readonly byte[] secret;
     private readonly string clusterId, clusterPin, scope;
     private readonly ConditionalWeakTable<ClusterConfig, Match> matches = new();
@@ -141,14 +142,17 @@ internal sealed class DistributedHttpPersistence : IDisposable
         var proposed = ids[LoadBalancingCore.PickRendezvousIndex(key, ids, weights)];
         try
         {
-            var resolved = await store.ResolveOrAssignAsync(key, proposed).ConfigureAwait(false);
-            if (resolved.State == BoundedDistributedPersistence.Outcome.Full ||
-                context.RequestAborted.IsCancellationRequested) return false;
-            var chosen = eligible.SingleOrDefault(d => d.DestinationId == resolved.Destination);
-            if (chosen is null || TrafficLifecycle.IsDraining(chosen) ||
-                !feature.AvailableDestinations.Contains(chosen)) return false;
-            feature.AvailableDestinations = new[] { chosen };
-            return true;
+            return await admission.TryRunAsync(async () =>
+            {
+                var resolved = await store.ResolveOrAssignAsync(key, proposed).ConfigureAwait(false);
+                if (resolved.State == BoundedDistributedPersistence.Outcome.Full ||
+                    context.RequestAborted.IsCancellationRequested) return false;
+                var chosen = eligible.SingleOrDefault(d => d.DestinationId == resolved.Destination);
+                if (chosen is null || TrafficLifecycle.IsDraining(chosen) ||
+                    !feature.AvailableDestinations.Contains(chosen)) return false;
+                feature.AvailableDestinations = new[] { chosen };
+                return true;
+            }, context.RequestAborted).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is RedisException or TimeoutException or InvalidDataException or InvalidOperationException)
         {
