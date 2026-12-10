@@ -149,10 +149,13 @@ internal sealed class AdcUpgradeCoordinator
             try
             {
                 var terminal=Recover();
-                if(terminal.Phase==Phase.Committed)return terminal;
+                // A verified compensation is a terminal outcome, not an
+                // unresolved exception. The shipping operator must reconcile
+                // history and release the original fence before reporting 78.
+                if(terminal.Phase is Phase.Committed or Phase.RolledBack)return terminal;
+                throw new InvalidOperationException("Recovery did not produce terminal evidence.");
             }
             catch(Exception recovery){throw new AggregateException("Upgrade failed; recovery unresolved.",failure,recovery);}
-            throw new InvalidOperationException("Upgrade failed; previous release and configuration restored.",failure);
         }
     }
     // Recovery after a crash between the durable Raft acquisition and local
