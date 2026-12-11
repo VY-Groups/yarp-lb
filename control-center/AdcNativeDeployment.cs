@@ -14,6 +14,10 @@ internal interface IAdcDeploymentHostPolicy
     void ValidateShippingConfigurations(AdcDeploymentBundle bundle);
     AdcProtocolReadiness ReadinessFor(AdcDeploymentBundle bundle);
     bool VerifyManagement(AdcDeploymentBundle bundle);
+    // Existing policies cannot accept authority-bearing transactions by
+    // accidentally omitting the additional runtime proof.
+    bool VerifyPersistence(AdcDeploymentBundle bundle,AdcNativeServiceControl.ProcessIdentity l4)
+        => !bundle.Identity.HasPersistence;
 }
 
 internal sealed class AdcNativeHostLifecycle : IAdcHostLifecycle
@@ -111,6 +115,8 @@ internal sealed class AdcNativeHostLifecycle : IAdcHostLifecycle
         // Avoid repeated expensive native inspections on an already failed
         // attempt; the next attempt observes fresh identities under the fence.
         if(!result.GatewayReady||!result.L4Ready)return(false,false);
+        if(observed.Identity.HasPersistence&&!policy.VerifyPersistence(observed,l))
+            return(false,false);
         AdcInitialTiming.Mark("readiness-recheck");
         if(gateway.RunningIdentity()!=g||l4.RunningIdentity()!=l)
             throw new InvalidOperationException("Engine process changed during application probes.");
@@ -142,10 +148,11 @@ internal sealed class AdcNativeDeployment
     internal AdcNativeDeployment(string journalDirectory,string backupDirectory,
         string manifestPath,string gatewayPath,string l4Path,string listenerSettingsPath,string localNode,
         IReadOnlyDictionary<string,string> pinnedKeys,IAdcDeploymentHostPolicy policy,
-        Pin gatewayPin,Pin l4Pin,TimeSpan nativeTimeout,AdcProvisionedActiveStorage? provisioned=null)
+        Pin gatewayPin,Pin l4Pin,TimeSpan nativeTimeout,AdcProvisionedActiveStorage? provisioned=null,
+        AdcPersistenceDeploymentFiles? persistence=null)
     {
         var host=new AdcNativeHostLifecycle(policy,gatewayPin,l4Pin,nativeTimeout);
-        var files=new AdcFileDeploymentRuntime(host,manifestPath,gatewayPath,l4Path,listenerSettingsPath,provisioned);
+        var files=new AdcFileDeploymentRuntime(host,manifestPath,gatewayPath,l4Path,listenerSettingsPath,provisioned,persistence);
         coordinator=new(new AdcDeploymentJournal(journalDirectory),new AdcDeploymentBackupStore(backupDirectory),
             files,localNode,new Dictionary<string,string>(pinnedKeys,StringComparer.Ordinal));
     }

@@ -75,3 +75,30 @@ PING proves current connectivity, not capacity or successful persistence
 assignment; real signed HTTP/TCP/UDP binding/rollback acceptance remains
 mandatory. Shipping schema enrollment and use of the new L4 proof in the
 signed coordinator remain separate integration gates.
+
+
+## Dedicated licensed shipping rotation candidate
+
+The new operator policy uses schema 3 and purpose `persistence-rotation`
+with exactly two additional controller-private candidate paths in the
+`persistence` object (`gateway` and `l4`). Only licensed controller
+`deploy` / `recover` accepts this policy. Approval schema 4 and the
+external signed grant bind both authority digests for before and after.
+The fixed commissioned role files and derived pins are the four additional
+active paths. Candidate, active and control paths must be distinct.
+The existing local lock, fleet fence, signature, signed configuration,
+management mTLS and all protocol probes remain mandatory. A missing or
+stale role-loaded proof prevents terminal commit. The ordinary forward
+legacy deployment/migration/upgrade path refuses commissioned authority
+inputs rather than silently ignoring them. Previously journaled recovery
+remains available.
+
+An existing legacy deployment history cannot be implicitly promoted to
+schema 4. A reviewed signed enrollment transition and installer integration
+are still required for existing installations. New schema-4 history must
+start from independently approved, actually ready authority-bearing
+baseline; do not delete prior history to bypass this restriction. Real
+licensed dual-engine Redis assignment, crash/reboot and rotation acceptance
+must pass before this draft can be shipped. Rotation does not revoke old
+Redis credentials; keep the old authority usable until commit and rollback
+window closure under the site's credential lifecycle procedure.
