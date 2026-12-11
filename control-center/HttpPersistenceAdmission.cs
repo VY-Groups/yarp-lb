@@ -2,16 +2,31 @@
 // when the shared persistence authority is saturated.
 internal sealed class HttpPersistenceAdmission
 {
-    private readonly SemaphoreSlim slots = new(64, 64);
+    internal const int Limit = 64;
+    private readonly SemaphoreSlim slots = new(Limit, Limit);
+    private long rejected, cancelled;
+
+    internal int InFlight => Limit - slots.CurrentCount;
+    internal long Rejected => Interlocked.Read(ref rejected);
+    internal long Cancelled => Interlocked.Read(ref cancelled);
 
     internal async Task<bool> TryRunAsync(Func<Task<bool>> operation, CancellationToken cancellation)
     {
-        if (cancellation.IsCancellationRequested || !slots.Wait(0)) return false;
+        if (cancellation.IsCancellationRequested) return false;
+        if (!slots.Wait(0))
+        {
+            Interlocked.Increment(ref rejected);
+            return false;
+        }
         try
         {
             if (cancellation.IsCancellationRequested) return false;
             return await operation().ConfigureAwait(false);
         }
-        finally { slots.Release(); }
+        finally
+        {
+            if (cancellation.IsCancellationRequested) Interlocked.Increment(ref cancelled);
+            slots.Release();
+        }
     }
 }
