@@ -415,7 +415,8 @@ internal static class AdcShippingOperator
         if(args[1]=="activate")AdcInitialTiming.Mark("read-policy");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
         bool rotation=cfg.Schema==3;
-        if(rotation?(!requireProvisioned||cfg.Purpose!="persistence-rotation"||cfg.Persistence is null||
+        bool enrollment=rotation&&cfg.Purpose=="persistence-enrollment";
+        if(rotation?(!requireProvisioned||cfg.Purpose is not ("persistence-rotation" or "persistence-enrollment")||cfg.Persistence is null||
             args[1] is not ("deploy" or "recover")):cfg.Persistence is not null)
             throw new InvalidDataException("Dedicated licensed authority rotation policy required.");
         var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot";
@@ -474,9 +475,9 @@ internal static class AdcShippingOperator
         }
         AdcHostPathLayout.Validate(activePaths,candidatePaths,inputs,
             [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory],rotation);
-        var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256,allowPersistence:rotation);
+        var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256,allowPersistence:rotation,allowEnrollment:enrollment);
         var approved=approval.Read();
-        if(approved.Schema!=(rotation?4:3)||approved.Node!=cfg.Node)
+        if(approved.Schema!=(enrollment?5:rotation?4:3)||approved.Node!=cfg.Node)
             throw new InvalidDataException("Node-bound matching deployment approval required.");
         // No forward legacy operation may ignore already commissioned
         // authority files. Keep recovery of previously journaled work
@@ -696,9 +697,23 @@ internal static class AdcShippingOperator
                 persistenceProof:rotation?VerifyLoadedL4:null);
             var runtime=new AdcProtectedDeployment(approval,policy,cfg.JournalDirectory,cfg.BackupDirectory,
                 cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,cfg.Node,
-                cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30),provisioned,persistence);
+                cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30),provisioned,persistence,enrollment);
             AdcDeploymentJournal.State state;
-            if(args[1] is "deploy" or "migrate-state")
+            if(enrollment)
+            {
+                // No candidate is activated. The active bytes must already
+                // be the exact enrolled snapshot; candidate paths remain
+                // distinct and supply independently pinned matching bytes.
+                var after=RotationBundle(true);
+                var candidate=RotationBundle(false);
+                if(after.Identity!=approved.After||candidate.Identity!=approved.After)
+                    throw new InvalidDataException("Enrollment active or candidate differs from approved baseline.");
+                var before=new AdcDeploymentBundle(after.PlanBytes(),after.GatewayBytes(),after.L4Bytes(),
+                    after.Identity.ApprovedRevision,after.GatewayListenerSettingsBytes());
+                var grant=Parse<FleetConfigSignature.SignedV2>(Read(cfg.GrantFile,16384));
+                state=runtime.Enroll(approved.Transaction,before,after,grant,args[1]=="recover");
+            }
+            else if(args[1] is "deploy" or "migrate-state")
             {
                 var before=RotationBundle(true);
                 var after=RotationBundle(false);

@@ -102,3 +102,7 @@ licensed dual-engine Redis assignment, crash/reboot and rotation acceptance
 must pass before this draft can be shipped. Rotation does not revoke old
 Redis credentials; keep the old authority usable until commit and rollback
 window closure under the site's credential lifecycle procedure.
+
+## Signed history enrollment
+
+A distinct licensed schema-3 purpose `persistence-enrollment` uses approval and terminal journal schema 5 and a separate signature purpose. It attests already commissioned, running paired authority inputs without changing routing bytes, credentials, pins or service state. A prior exact terminal schema-3 journal is required; it is archived verbatim before publishing the new terminal baseline. The next ordinary schema-4 rotation follows that baseline and monotonically increasing sequence. Interrupted enrollment before publication can be retried only with the original fence and a valid grant; after publication recovery completes the exact durable fence receipt. Do not use enrollment to activate a candidate, delete history or bypass offline commissioning. Real licensed traffic and reboot acceptance remain outstanding.
