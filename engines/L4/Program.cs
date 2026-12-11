@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Collections.Concurrent;
 using System.Net;
@@ -40,9 +41,9 @@ if (args.Length != 1 || !File.Exists(args[0]))
 }
 using var stop = new CancellationTokenSource();
 await using var windowsService = await WindowsL4ServiceHost.StartIfServiceAsync(stop);
-var configBytes = File.ReadAllBytes(args[0]);
-using var configText = new StreamReader(new MemoryStream(configBytes), detectEncodingFromByteOrderMarks: true);
-var config = JsonSerializer.Deserialize<L4Config>(configText.ReadToEnd(), new JsonSerializerOptions
+var configurationBytes = File.ReadAllBytes(args[0]);
+using var configurationReader = new StreamReader(new MemoryStream(configurationBytes), detectEncodingFromByteOrderMarks: true);
+var config = JsonSerializer.Deserialize<L4Config>(configurationReader.ReadToEnd(), new JsonSerializerOptions
 {
     PropertyNameCaseInsensitive = true
 }) ?? throw new InvalidDataException("Missing L4 config");
@@ -67,17 +68,36 @@ foreach (var listener in listeners)
         ((listener.UdpProbePayload is null) != (listener.UdpProbeExpectedResponse is null)) ||
         (listener.UdpProbePayload is { } probePayload && Encoding.UTF8.GetByteCount(probePayload) is < 1 or > 512) ||
         (listener.UdpProbeExpectedResponse is { } probeResponse && Encoding.UTF8.GetByteCount(probeResponse) is < 1 or > 512) ||
-        listener.BalancingPolicy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedLeastConnections") ||
+        listener.BalancingPolicy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections" or "PrimaryBackup" or "FastestResponse" or "Adaptive") ||
         (config.Udp.Contains(listener) && listener.BalancingPolicy == "WeightedLeastConnections") ||
-        listener.Backends.Any(b => b.Weight is < 1 or > 100 || b.Port is < 1 or > 65535 ||
+        listener.Backends.Any(b => b.Weight is < 1 or > 100 || b.MaxActiveFlows is < 0 or > 4096 || b.Port is < 1 or > 65535 ||
             !IPAddress.TryParse(b.Host, out var ip) ||
             ip.AddressFamily != AddressFamily.InterNetwork))
         throw new InvalidDataException($"Invalid listener {listener.Name}; addresses must be IPv4 literals and public binds require explicit opt-in.");
+    if (((listener.BalancingPolicy is "SourceIpHash" or "PrimaryBackup" or "FastestResponse" or "Adaptive") ||
+         listener.Backends.Any(b=>b.MaxActiveFlows>0)) &&
+        listener.Backends.Select(b => new IPEndPoint(IPAddress.Parse(b.Host), b.Port)).Distinct().Count() != listener.Backends.Length)
+        throw new InvalidDataException("Selected policy requires distinct backend endpoints.");
+    if (listener.Backends.Any(b => b.Priority is < 0 or > 15 ||
+        (listener.BalancingPolicy != "PrimaryBackup" && b.Priority != 0)))
+        throw new InvalidDataException("Priority must be 0..15 and requires PrimaryBackup.");
+    if (listener.SlowStartSeconds is < 0 or > 600 ||
+        (listener.SlowStartSeconds != 0 && !L4LatencySample.Uses(listener.BalancingPolicy)))
+        throw new InvalidDataException("SlowStartSeconds must be 0..600 and requires a latency policy.");
+    if (listener.RequireSharedPersistence && listener.BalancingPolicy != "SourceIpHash")
+        throw new InvalidDataException("Required shared persistence requires SourceIpHash.");
+    if ((listener.RequireSharedPersistence || listener.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(listener.BalancingPolicy)) &&
+        config.Udp.Contains(listener) &&
+        (string.IsNullOrWhiteSpace(listener.UdpProbePayload) || string.IsNullOrWhiteSpace(listener.UdpProbeExpectedResponse)))
+        throw new InvalidDataException("UDP priority and latency policies require application probes.");
 }
 var plan = AdcListenerPlan.ReadFromEnvironment();
 if (plan is not null)
     plan.RequireExact(config.Tcp.Select(x => new AdcListenerPlan.Entry(x.Name,x.ListenHost,x.ListenPort,"TCP"))
         .Concat(config.Udp.Select(x => new AdcListenerPlan.Entry(x.Name,x.ListenHost,x.ListenPort,"UDP"))), true);
+using var sharedPersistence = L4SharedPersistence.FromFile(
+    Environment.GetEnvironmentVariable("GATEWAY_L4_PERSISTENCE_FILE"),
+    Environment.GetEnvironmentVariable("GATEWAY_L4_PERSISTENCE_SHA256"), configurationBytes, config);
 // Bind every socket before starting any forwarding loop. A failed bind disposes
 // all earlier reservations and never publishes partial engine readiness.
 using var reserved = new L4SocketReservations();
@@ -120,7 +140,7 @@ L4ProbeEvidence? health = null;
 // Neither the Gateway role nor an unauthenticated network caller can read it.
 if (managedScope is not null)
     health = new L4ProbeEvidence(Path.GetDirectoryName(AdcRoleLicense.DirectoryFor("l4"))!,
-        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(configBytes)), config);
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(configurationBytes)), config);
 #endif
 var loops = new List<Task>();
 foreach (var tcp in config.Tcp)
@@ -172,7 +192,8 @@ async Task RunTcp(L4Listener cfg, TcpListener listener, CancellationToken token)
     long cursor = -1;
     int admitted = 0;
     long rejected = 0;
-    var targets = cfg.Backends.Select(b => new TcpTarget(b)).ToArray();
+    var targets = cfg.Backends.Select(b => new TcpTarget(b)
+        { Healthy = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
     async Task ForwardAdmitted(TcpClient client, long chosen)
     {
         try { await ProxyTcp(client, cfg, targets, chosen, token, forceTcpStop.Token); }
@@ -233,15 +254,22 @@ async Task ProbeTcpTargets(L4Listener cfg, TcpTarget[] targets, CancellationToke
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                 timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
                 var healthy = 0;
+                var probeStarted = Stopwatch.GetTimestamp();
                 try
                 {
                     await client.ConnectAsync(IPAddress.Parse(target.Backend.Host), target.Backend.Port, timeout.Token);
-                    healthy = 1;
+                    healthy = timeout.IsCancellationRequested ? 0 : 1;
                 }
                 catch (Exception e) when (e is SocketException or OperationCanceledException) { }
-                Volatile.Write(ref target.Healthy, healthy);
+                if (L4LatencySample.Uses(cfg.BalancingPolicy))
+                    target.Latency.Record(healthy == 1 && !timeout.IsCancellationRequested
+                        ? Stopwatch.GetElapsedTime(probeStarted).TotalMilliseconds : null,
+                        Environment.TickCount64, cfg.ProbeIntervalSeconds);
                 if (!token.IsCancellationRequested)
                     health?.Observe("TCP", cfg.Name, Array.IndexOf(targets, target), healthy == 1);
+                var previous = Interlocked.Exchange(ref target.Healthy, healthy);
+                if ((cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy)) && previous != healthy)
+                    Console.WriteLine($"L4_TCP_HEALTH {cfg.Name} {target.Backend.Host}:{target.Backend.Port} healthy={healthy == 1}");
             }
             await Task.Delay(TimeSpan.FromSeconds(cfg.ProbeIntervalSeconds), token);
         }
@@ -263,9 +291,32 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
         var available = targets.Where(t => !t.Backend.DrainNewConnections).ToArray();
         if (available.Length == 0) return;
         var healthy = available.Where(t => Volatile.Read(ref t.Healthy) == 1).ToArray();
-        var candidates = healthy.Length > 0 ? healthy : available;
+        // PrimaryBackup is deliberately strict: an unverified or all-down
+        // priority pool cannot bypass health admission. Other policies retain
+        // their existing availability-first fallback.
+        var candidates = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? healthy :
+            healthy.Length > 0 ? healthy : available;
+        candidates=candidates.Where(t=>L4FlowCapacity.HasCapacity(ref t.ActiveConnections,t.Backend.MaxActiveFlows)).ToArray();
+        if (candidates.Length == 0) return;
         // Try another target only during CONNECT, before any application payload is sent.
-        var ordered = OrderTcpCandidates(candidates, cfg.BalancingPolicy, chosen);
+        var ordered = L4LatencySample.Uses(cfg.BalancingPolicy)
+            ? L4LatencySample.Rank(candidates, chosen, t => t.Latency, t => t.Backend.Weight,
+                t => Volatile.Read(ref t.ActiveConnections), cfg.BalancingPolicy == "Adaptive",
+                cfg.ProbeIntervalSeconds, cfg.SlowStartSeconds, Environment.TickCount64)
+            : cfg.BalancingPolicy == "PrimaryBackup"
+            ? candidates.GroupBy(t => t.Backend.Priority).OrderBy(g => g.Key)
+                .SelectMany(g => OrderTcpCandidates(g.ToArray(), "WeightedRoundRobin", chosen)).ToArray()
+            : cfg.BalancingPolicy == "SourceIpHash"
+            ? L4SourceHash.Rank(((IPEndPoint)downstream.Client.RemoteEndPoint!).Address, candidates,
+                t => new IPEndPoint(IPAddress.Parse(t.Backend.Host), t.Backend.Port), t => t.Backend.Weight)
+            : OrderTcpCandidates(candidates, cfg.BalancingPolicy, chosen);
+        if (sharedPersistence?.Applies(cfg) == true)
+        {
+            var binding = await sharedPersistence.SelectAsync(cfg, ((IPEndPoint)downstream.Client.RemoteEndPoint!).Address,
+                ordered, t => t.Backend, stopToken);
+            if (binding is null) return;
+            ordered = new[] { binding }; // No alternate connect for a live shared binding.
+        }
         for (var i = 0; i < ordered.Length; i++)
         {
             if (stopToken.IsCancellationRequested) return;
@@ -273,22 +324,33 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
             if(!engineLicense.Allows("l4"))return;
 #endif
             var selected = ordered[i];
+            if (sharedPersistence?.Applies(cfg) == true && Volatile.Read(ref selected.Healthy) != 1) return;
+            if (L4LatencySample.Uses(cfg.BalancingPolicy) &&
+                !selected.Latency.TryScore(Environment.TickCount64, cfg.ProbeIntervalSeconds, cfg.SlowStartSeconds,
+                    selected.Backend.Weight, Volatile.Read(ref selected.ActiveConnections),
+                    cfg.BalancingPolicy == "Adaptive", out _))
+                continue; // A stale or newly failed probe cannot authorize a later connect attempt.
             var target = selected.Backend;
-            var next = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
-            Interlocked.Increment(ref selected.ActiveConnections);
+            if (!L4FlowCapacity.TryReserve(ref selected.ActiveConnections,target.MaxActiveFlows)) continue;
             reserved = selected;
+            TcpClient? next = null;
             try
             {
+                next = new TcpClient(AddressFamily.InterNetwork) { NoDelay = true };
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(2));
                 await next.ConnectAsync(IPAddress.Parse(target.Host), target.Port, timeout.Token);
                 upstream = next; break;
             }
-            catch (Exception ex) when (ex is SocketException or OperationCanceledException)
+            catch (Exception ex) when (ex is SocketException or OperationCanceledException) { }
+            finally
             {
-                next.Dispose();
-                Interlocked.Decrement(ref selected.ActiveConnections);
-                reserved = null;
+                if (upstream is null)
+                {
+                    next?.Dispose();
+                    Interlocked.Decrement(ref selected.ActiveConnections);
+                    reserved = null;
+                }
             }
         }
         if (upstream is null) return;
@@ -325,9 +387,11 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
     }
 }
 
-static int WeightedIndex(int[] weights, long cursor)
+static int WeightedIndex(int[] weights, long cursor, bool random = false)
 {
-    var ticket = (int)((ulong)cursor % (ulong)weights.Sum());
+    var total = weights.Sum();
+    var ticket = random ? System.Security.Cryptography.RandomNumberGenerator.GetInt32(total)
+        : (int)(unchecked((ulong)cursor) % (ulong)total);
     for (var i = 0; i < weights.Length; i++)
     {
         if (ticket < weights[i]) return i;
@@ -337,8 +401,8 @@ static int WeightedIndex(int[] weights, long cursor)
 }
 static TcpTarget[] OrderTcpCandidates(TcpTarget[] candidates, string policy, long cursor)
 {
-    var start = policy == "WeightedRoundRobin"
-        ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), cursor)
+    var start = policy is "WeightedRoundRobin" or "WeightedRandom"
+        ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), cursor, policy == "WeightedRandom")
         : (int)((ulong)cursor % (ulong)candidates.Length);
     var ordered = Enumerable.Range(0, candidates.Length)
         .Select(i => candidates[(start + i) % candidates.Length]);
@@ -379,7 +443,8 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
 {
     Console.WriteLine($"L4_UDP_READY {cfg.Name} {cfg.ListenHost}:{cfg.ListenPort}");
     var sessions = new Dictionary<string, UdpSession>();
-    var targets = cfg.Backends.Select(b => new UdpTarget(b)).ToArray();
+    var targets = cfg.Backends.Select(b => new UdpTarget(b)
+        { Healthy = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
     long cursor = -1;
     var buffer = new byte[65_535];
     var idleMs = cfg.UdpIdleTimeoutSeconds * 1000L;
@@ -435,19 +500,76 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
             var healthyBackends = eligibleBackends.Where(t => Volatile.Read(ref t.Healthy) == 1).ToArray();
             // Keep the same availability-first contract as TCP: if every probe fails,
             // try configured non-draining targets rather than creating a probe-only outage.
-            var candidates = healthyBackends.Length > 0 ? healthyBackends : eligibleBackends;
+            var candidates = (sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy)
+                ? healthyBackends : healthyBackends.Length > 0 ? healthyBackends : eligibleBackends)
+                .Where(t=>L4FlowCapacity.HasCapacity(ref t.ActiveSessions,t.Backend.MaxActiveFlows)).ToArray();
+            if(cfg.BalancingPolicy=="PrimaryBackup")
+                candidates=candidates.GroupBy(t=>t.Backend.Priority).OrderBy(g=>g.Key)
+                    .FirstOrDefault()?.ToArray()??Array.Empty<UdpTarget>();
             if (session is null && sessions.Count < cfg.UdpMaxSessions && candidates.Length != 0)
             {
                 var ticket = Interlocked.Increment(ref cursor);
-                var index = cfg.BalancingPolicy == "WeightedRoundRobin"
-                    ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), ticket)
+                if (L4LatencySample.Uses(cfg.BalancingPolicy))
+                {
+                    candidates = L4LatencySample.Rank(candidates, ticket, t => t.Latency, t => t.Backend.Weight,
+                        t => Volatile.Read(ref t.ActiveSessions), cfg.BalancingPolicy == "Adaptive",
+                        cfg.UdpProbeIntervalSeconds, cfg.SlowStartSeconds, Environment.TickCount64);
+                    if (candidates.Length == 0) { receive = Receive(); continue; }
+                }
+                var index = cfg.BalancingPolicy is "WeightedRoundRobin" or "WeightedRandom" or "PrimaryBackup"
+                    ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), ticket, cfg.BalancingPolicy == "WeightedRandom")
                     : (int)((ulong)ticket % (ulong)candidates.Length);
-                var selected = candidates[index].Backend;
-                var peer = new UdpClient(AddressFamily.InterNetwork);
-                peer.Connect(IPAddress.Parse(selected.Host), selected.Port);
-                session = new UdpSession(peer, remote, now);
-                sessions.Add(key, session);
-                _ = RelayUdpResponse(session, listener, idleMs, ct);
+                var selected = L4LatencySample.Uses(cfg.BalancingPolicy) ? candidates[0]
+                    : cfg.BalancingPolicy == "SourceIpHash"
+                    ? L4SourceHash.Rank(remote.Address, candidates,
+                        t => new IPEndPoint(IPAddress.Parse(t.Backend.Host), t.Backend.Port), t => t.Backend.Weight)[0]
+                    : candidates[index];
+                if (sharedPersistence?.Applies(cfg) == true)
+                {
+                    var binding = await sharedPersistence.SelectAsync(cfg, remote.Address, new[] { selected }.Concat(candidates.Where(t => !ReferenceEquals(t, selected))).ToArray(), t => t.Backend, ct);
+                    if (binding is null || Volatile.Read(ref binding.Healthy) != 1) { receive = Receive(); continue; }
+#if GATEWAYCORE_COMMERCIAL
+                    if (!engineLicense.Allows("l4")) { receive = Receive(); continue; }
+#endif
+                    selected = binding;
+                    now = Environment.TickCount64;
+                }
+                if (L4LatencySample.Uses(cfg.BalancingPolicy) &&
+                    !selected.Latency.TryScore(Environment.TickCount64, cfg.UdpProbeIntervalSeconds,
+                        cfg.SlowStartSeconds, selected.Backend.Weight, Volatile.Read(ref selected.ActiveSessions),
+                        cfg.BalancingPolicy == "Adaptive", out _))
+                { receive = Receive(); continue; }
+                if(!L4FlowCapacity.TryReserve(ref selected.ActiveSessions,selected.Backend.MaxActiveFlows))
+                { receive=Receive();continue; }
+                UdpClient? peer=null;
+                try
+                {
+                    peer=new UdpClient(AddressFamily.InterNetwork);
+                    peer.Connect(IPAddress.Parse(selected.Backend.Host),selected.Backend.Port);
+                    session=new UdpSession(peer,remote,now,selected);
+                    peer=null; // reservation and socket ownership transferred
+                    sessions.Add(key,session);
+                    _=RelayUdpResponse(session,listener,idleMs,ct);
+                }
+                catch(SocketException)
+                {
+                    if(session is null)
+                    {
+                        peer?.Dispose();
+                        Interlocked.Decrement(ref selected.ActiveSessions);
+                    }
+                    else {session.Close();sessions.Remove(key);session=null;}
+                }
+                catch
+                {
+                    if(session is null)
+                    {
+                        peer?.Dispose();
+                        Interlocked.Decrement(ref selected.ActiveSessions);
+                    }
+                    else {session.Close();sessions.Remove(key);}
+                    throw;
+                }
             }
             if (session is not null)
             {
@@ -489,17 +611,22 @@ async Task ProbeUdpTargets(L4Listener cfg, UdpTarget[] targets, CancellationToke
             {
                 if (target.Backend.DrainNewConnections) continue;
                 var healthy = false;
+                var probeStarted = Stopwatch.GetTimestamp();
                 try
                 {
                     using var probe = new UdpClient(AddressFamily.InterNetwork);
                     probe.Connect(IPAddress.Parse(target.Backend.Host), target.Backend.Port);
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
+                    probeStarted = Stopwatch.GetTimestamp();
                     await probe.SendAsync(payload, timeout.Token);
                     var response = await probe.ReceiveAsync(timeout.Token);
-                    healthy = response.Buffer.AsSpan().SequenceEqual(expected);
+                    healthy = !timeout.IsCancellationRequested && response.Buffer.AsSpan().SequenceEqual(expected);
                 }
                 catch (Exception ex) when (ex is SocketException or OperationCanceledException or ObjectDisposedException) { }
+                if (L4LatencySample.Uses(cfg.BalancingPolicy))
+                    target.Latency.Record(healthy ? Stopwatch.GetElapsedTime(probeStarted).TotalMilliseconds : null,
+                        Environment.TickCount64, cfg.UdpProbeIntervalSeconds);
                 if (!token.IsCancellationRequested)
                     health?.Observe("UDP", cfg.Name, Array.IndexOf(targets, target), healthy);
                 var previous = Interlocked.Exchange(ref target.Healthy, healthy ? 1 : 0);
@@ -532,6 +659,8 @@ sealed record L4Config(bool AllowNonLoopbackListeners, L4Listener[] Tcp, L4Liste
 sealed record L4Listener(string Name, string ListenHost, int ListenPort, L4Backend[] Backends)
 {
     public string BalancingPolicy { get; init; } = "RoundRobin";
+    public bool RequireSharedPersistence { get; init; }
+    public int SlowStartSeconds { get; init; }
     public int TcpMaxConnections { get; init; } = 1024;
     public int UdpMaxSessions { get; init; } = 1024;
     public int TcpIdleTimeoutSeconds { get; init; } = 300;
@@ -545,6 +674,8 @@ sealed record L4Listener(string Name, string ListenHost, int ListenPort, L4Backe
 sealed record L4Backend(string Host, int Port)
 {
     public int Weight { get; init; } = 1;
+    public int Priority { get; init; } = 0;
+    public int MaxActiveFlows { get; init; }
     public bool DrainNewConnections { get; init; }
 }
 // Diagnostic only. The availability-first forwarding policy is unchanged.
@@ -641,18 +772,25 @@ sealed class TcpTarget
     public TcpTarget(L4Backend backend) => Backend = backend;
     public L4Backend Backend { get; }
     public int ActiveConnections;
+    public L4LatencySample Latency { get; } = new();
     public int Healthy = 1; // unknown until first probe; connect-time fallback still applies
 }
 sealed class UdpTarget
 {
     public UdpTarget(L4Backend backend) => Backend = backend;
     public L4Backend Backend { get; }
+    public L4LatencySample Latency { get; } = new();
+    public int ActiveSessions;
     public int Healthy = 1;
 }
 sealed class UdpSession
 {
-    public UdpSession(UdpClient upstream, IPEndPoint client, long now) =>
+    private readonly UdpTarget target;
+    public UdpSession(UdpClient upstream, IPEndPoint client, long now, UdpTarget target)
+    {
         (Upstream, Client, LastSeenMs) = (upstream, client, now);
+        this.target = target; // caller has already reserved exactly one slot
+    }
     public UdpClient Upstream { get; }
     public IPEndPoint Client { get; }
     public long LastSeenMs;
@@ -660,7 +798,9 @@ sealed class UdpSession
     public bool IsClosed => Volatile.Read(ref closed) != 0;
     public void Close()
     {
-        if (Interlocked.Exchange(ref closed, 1) == 0) Upstream.Dispose();
+        if (Interlocked.Exchange(ref closed, 1) != 0) return;
+        try { Upstream.Dispose(); }
+        finally { Interlocked.Decrement(ref target.ActiveSessions); }
     }
 }
 
