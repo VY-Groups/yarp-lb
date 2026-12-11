@@ -184,18 +184,25 @@ internal static class AdcCommissioningImport
     // overwrite, rotation or live configuration mutation is performed here.
     internal static int ImportPersistence(string[] args)
     {
-        if (!OperatingSystem.IsLinux() ||
-            AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!="0" ||
-            args.Length!=3 || args[1] is not ("gateway" or "l4") ||
+        if (args.Length!=3 || args[1] is not ("gateway" or "l4") ||
             !FleetRolloutJournal.IsDigest(args[2]))
-            throw new InvalidDataException("Root Linux persistence import requires role and independent SHA256.");
+            throw new InvalidDataException("Persistence import requires role and independent SHA256.");
+        if (Windows)
+        {
+            using var identity=WindowsIdentity.GetCurrent();
+            if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new InvalidDataException("Elevated persistence controller required.");
+        }
+        else if(!OperatingSystem.IsLinux()||AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!="0")
+            throw new InvalidDataException("Root persistence controller required.");
         void RequireStopped()
         {
             foreach(var (engine,account) in new[]{
                 (AdcNativeServiceControl.Engine.Gateway,Gw),(AdcNativeServiceControl.Engine.L4,L4)})
             {
                 var status=AdcNativeServiceControl.Inspect(engine,TimeSpan.FromSeconds(10));
-                if(status.State!="inactive/dead"||status.Pid!=0||status.Principal!=Id("-u",account))
+                var principal=Windows?Sid(engine==AdcNativeServiceControl.Engine.Gateway?"GatewayCoreYarp":"GatewayCoreL4"):Id("-u",account);
+                if(status.State!=(Windows?"Stopped":"inactive/dead")||status.Pid!=0||status.Principal!=principal)
                     throw new InvalidDataException("Both registered dedicated services must be stopped.");
             }
         }
@@ -225,20 +232,31 @@ internal static class AdcCommissioningImport
             using(var document=JsonDocument.Parse(bytes))
                 if(document.RootElement.ValueKind!=JsonValueKind.Object)
                     throw new InvalidDataException("Persistence input must be an object.");
-            uint group=Gid(account);
+            uint group=Windows?0:Gid(account);
             void Create(string path,byte[] data)
             {
                 CheckDestinationParent(entry,path);
-                using(var output=new FileStream(path,new FileStreamOptions{
-                    Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None,
-                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite}))
+                var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                if(!Windows)options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                using(var output=new FileStream(path,options))
                 {
                     created.Add(path);
                     output.Write(data);output.Flush(true);
                 }
-                if(Chown(path,0,group)!=0)throw new IOException("Persistence role ownership failed.");
-                File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead);
-                using var verified=PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group);
+                if(Windows)
+                {
+                    var info=new FileInfo(path);
+                    var acl=info.GetAccessControl(AccessControlSections.Owner);
+                    acl.SetOwner(new SecurityIdentifier("S-1-5-32-544"));
+                    info.SetAccessControl(acl);
+                }
+                else
+                {
+                    if(Chown(path,0,group)!=0)throw new IOException("Persistence role ownership failed.");
+                    File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead);
+                }
+                using var verified=Windows?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(role,path)
+                    :PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group);
                 if(verified.Length!=data.Length)throw new InvalidDataException("Persistence readback length differs.");
                 var actual=new byte[data.Length];
                 try
