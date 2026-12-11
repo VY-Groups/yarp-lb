@@ -138,6 +138,14 @@ if(args.Length>0&&args[0]=="--adc-import-bootstrap")
     return;
 }
 
+// Separate protected Linux persistence authority import; never a routing write.
+if(args.Length>0&&args[0]=="--adc-import-persistence")
+{
+    try{Environment.ExitCode=AdcCommissioningImport.ImportPersistence(args);}
+    catch(Exception ex){Console.Error.WriteLine("ADC persistence import refused: "+ex.GetType().Name);Environment.ExitCode=78;}
+    return;
+}
+
 // Initial TLS cannot depend on a web dashboard that has not started yet.
 // This local command validates existing host-provisioned credentials and
 // writes only a new configuration file; no listeners or runtime state start.
@@ -338,7 +346,7 @@ using var sharedOidcRevocation = SharedOidcRevocation.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_OIDC_REVOCATION_REDIS_FILE"), oidcPolicy);
 using var distributedHttpPersistence = DistributedHttpPersistence.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_FILE"),
-    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_SHA256"));
+    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_SHA256"), adcManaged && OperatingSystem.IsLinux());
 using var externalAuditIntent = ExternalAuditIntent.FromEnvironment(
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_INTENT_URL"),
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_NODE_ID"),

@@ -74,8 +74,9 @@ internal sealed class L4SharedPersistence : IDisposable
         }
     }
 
-    internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config)
+    internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config, bool managedLinux = false)
     {
+        if (managedLinux) (path,pin) = AdcManagedPersistenceAuthority.Resolve("l4",path,pin);
         var required = config.Tcp.Concat(config.Udp).Where(l => l.RequireSharedPersistence)
             .Select(l => l.Name).ToHashSet(StringComparer.Ordinal);
         if (path is null && pin is null && required.Count == 0) return null;
@@ -85,7 +86,8 @@ internal sealed class L4SharedPersistence : IDisposable
         try
         {
             if (OperatingSystem.IsWindows()) CheckWindows(path);
-            bytes = PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
+            bytes = managedLinux ? AdcManagedPersistenceAuthority.Read(path,16384)
+                : PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
             if (Convert.ToHexString(SHA256.HashData(bytes)) != pin) throw new InvalidDataException();
             var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web)
             {
