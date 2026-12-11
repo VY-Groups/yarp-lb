@@ -121,6 +121,14 @@ internal static class AdcHostApprovalTests
             Reject(()=>new AdcHostApproval(path,downgradePin),"authority fields refused in legacy schema");
             Reject(()=>new AdcHostApproval(path,downgradePin,allowPersistence:true),"rotation refuses downgraded approval");
             Console.WriteLine("PASS: exact separately authorized paired authority rotation");
+            var enrollment=rotation with {Schema=5,Before=oldAuthority.Identity with
+                {GatewayAuthoritySha256=null,L4AuthoritySha256=null},After=oldAuthority.Identity};
+            var enrollmentPin=WriteApproval(enrollment);
+            Reject(()=>new AdcHostApproval(path,enrollmentPin,allowPersistence:true),"rotation cannot enroll history implicitly");
+            var enrollmentPolicy=new AdcHostApproval(path,enrollmentPin,allowPersistence:true,allowEnrollment:true);
+            enrollmentPolicy.RequireBundle(oldAuthority);
+            var changedRouting=WriteApproval(enrollment with {Before=enrollment.Before with {GatewayConfigSha256=new string('F',64)}});
+            Reject(()=>new AdcHostApproval(path,changedRouting,allowPersistence:true,allowEnrollment:true),"enrollment cannot change routing bytes");
 
         }
         finally{Directory.Delete(root,true);}

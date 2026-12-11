@@ -141,6 +141,39 @@ internal static class AdcDeploymentCoordinatorTests
                 runtime.Active.Identity==after.Identity&&runtime.Restarts==mutations,
                 "verified no-dispatch recovery records rollback without service or file mutation");
             Must(!runtime.Held,"authority released on all paths");
+            // Use independent four-file history: enrollment never mutates
+            // service or routing files and cannot skip prior terminal history.
+            var enrollmentDir=Path.Combine(dir,"enrollment");
+            if(OperatingSystem.IsWindows())WindowsStateProtection.CreateNewOfflinePrivateDirectory(enrollmentDir);
+            else Directory.CreateDirectory(enrollmentDir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+            var enrollmentJournal=new AdcDeploymentJournal(enrollmentDir);
+            var enrollmentRuntime=new Fixture(fourBefore);
+            var enrollmentCoordinator=new AdcDeploymentCoordinator(enrollmentJournal,new AdcDeploymentBackupStore(enrollmentDir),
+                enrollmentRuntime,node,pinned);
+            var seedGrant=AdcDeploymentAuthorization.Sign(privatePem,id,node,fourBefore,fourAfter,1,now+120);
+            Must(enrollmentCoordinator.Deploy(id,fourBefore,fourAfter,[],seedGrant).Phase==Phase.Committed,
+                "four-file history established");
+            var old=enrollmentJournal.Read();
+            var enrolled=new AdcDeploymentBundle(fourAfter.PlanBytes(),fourAfter.GatewayBytes(),fourAfter.L4Bytes(),
+                revision,fourAfter.GatewayListenerSettingsBytes(),Encoding.UTF8.GetBytes("{}"),Encoding.UTF8.GetBytes("{ }"));
+            var enrollGrant=AdcDeploymentAuthorization.Sign(privatePem,second,node,fourAfter,enrolled,2,now+120);
+            enrollmentRuntime.Active=enrolled;
+            enrollmentRuntime.Ready=false;
+            int changes=enrollmentRuntime.Restarts;
+            Reject(()=>enrollmentCoordinator.Enroll(second,fourAfter,enrolled,enrollGrant),"unready enrollment refused");
+            Must(enrollmentJournal.Read()==old&&enrollmentRuntime.Restarts==changes,"refusal preserves prior history and files");
+            enrollmentRuntime.Ready=true;
+            Reject(()=>enrollmentCoordinator.Enroll(second,fourAfter,enrolled,enrollGrant with {Sequence=3}),"enrollment sequence tamper refused");
+            var enrolledState=enrollmentCoordinator.Enroll(second,fourAfter,enrolled,enrollGrant);
+            Must(enrolledState.Schema==5&&enrolledState.Phase==Phase.Committed&&enrollmentRuntime.Restarts==changes&&
+                File.Exists(Path.Combine(enrollmentDir,"adc-pre-enrollment-"+second+".json")),
+                "signed enrollment archives prior journal without restarting services");
+            Must(new AdcDeploymentJournal(enrollmentDir).Read()==enrolledState,"enrollment terminal survives reopen");
+            var rotated=new AdcDeploymentBundle(enrolled.PlanBytes(),enrolled.GatewayBytes(),enrolled.L4Bytes(),
+                revision,enrolled.GatewayListenerSettingsBytes(),Encoding.UTF8.GetBytes("{\"new\":true}"),Encoding.UTF8.GetBytes("{ }"));
+            var rotationGrant=AdcDeploymentAuthorization.Sign(privatePem,third,node,enrolled,rotated,3,now+120);
+            Must(enrollmentCoordinator.Deploy(third,enrolled,rotated,[],rotationGrant).Schema==4,
+                "authority rotation continues exact enrolled history");
         }
         finally { Directory.Delete(root,true); }
     }
