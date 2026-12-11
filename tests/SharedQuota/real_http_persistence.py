@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Disposable two shipping HTTP gateways sharing authenticated TLS Redis."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 from http.server import ThreadingHTTPServer
 import json
@@ -175,6 +176,28 @@ def main():
             check(len(keys)==1 and cli("ZCARD",keys[0])=="1","Expected exactly one shared HTTP binding")
             initial=int(cli("ZRANGE",keys[0],"0","0","WITHSCORES").splitlines()[1])
             traffic(nodes[1],"127.0.0.2",expected=503)
+            # A full shared table must preserve an existing binding while
+            # concurrently refusing new peers on both shipping gateways.
+            barrier=threading.Barrier(8, timeout=5)
+            def concurrent_traffic(i):
+                node=nodes[(i//2)%2]
+                barrier.wait()
+                if i%2==0:
+                    check(traffic(node)==selected,"Concurrent existing binding changed")
+                else:
+                    traffic(node,"127.0.0."+str(i+2),expected=503)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                pending=[pool.submit(concurrent_traffic,i) for i in range(8)]
+                for result in pending:
+                    result.result(timeout=15)
+            check(cli("KEYS","gatewaycore:persistence:v1:*:expiry").splitlines()==keys,
+                "Concurrent full-table traffic created an unexpected scope")
+            check(cli("ZCARD",keys[0])=="1","Concurrent traffic exceeded shared capacity")
+            check(int(cli("ZRANGE",keys[0],"0","0","WITHSCORES").splitlines()[1])==initial,
+                "Concurrent traffic extended or replaced binding expiry")
+            check(all(traffic(node)==selected for node in nodes),
+                "Existing binding unavailable after concurrent refusal")
+            print("ADC_HTTP_SHARED_PERSISTENCE_CONCURRENT_CAPACITY_PASS")
             nodes[1].stop()
             nodes[1].start(envs[1],diagnostic_log=work/(nodes[1].root.name+"-startup.log"))
             check(traffic(nodes[1])==selected,"Shared binding lost after gateway restart")
