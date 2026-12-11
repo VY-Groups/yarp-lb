@@ -189,10 +189,17 @@ internal static class AdcCommissioningImport
             args.Length!=3 || args[1] is not ("gateway" or "l4") ||
             !FleetRolloutJournal.IsDigest(args[2]))
             throw new InvalidDataException("Root Linux persistence import requires role and independent SHA256.");
-        foreach(var service in new[]{"gatewaycore-yarp.service","gatewaycore-l4.service"})
-            if(AdcNativeServiceControl.Run("/usr/bin/systemctl",["show",service,"--property=ActiveState","--value"],
-                TimeSpan.FromSeconds(5)).Trim()!="inactive")
-                throw new InvalidDataException("Stop both commissioned services before persistence import.");
+        void RequireStopped()
+        {
+            foreach(var (engine,account) in new[]{
+                (AdcNativeServiceControl.Engine.Gateway,Gw),(AdcNativeServiceControl.Engine.L4,L4)})
+            {
+                var status=AdcNativeServiceControl.Inspect(engine,TimeSpan.FromSeconds(10));
+                if(status.State!="inactive/dead"||status.Pid!=0||status.Principal!=Id("-u",account))
+                    throw new InvalidDataException("Both registered dedicated services must be stopped.");
+            }
+        }
+        RequireStopped();
         var role=args[1];
         var account=role=="gateway"?Gw:L4;
         var directory=Path.Combine(Root,account,"config");
@@ -242,8 +249,10 @@ internal static class AdcCommissioningImport
                 }
                 finally{CryptographicOperations.ZeroMemory(actual);}
             }
+            RequireStopped();
             Create(settings,bytes);
             Create(pin,System.Text.Encoding.ASCII.GetBytes(args[2]));
+            RequireStopped();
             Console.WriteLine("ADC_MANAGED_PERSISTENCE_IMPORTED_NO_SERVICE_START");
             return 0;
         }

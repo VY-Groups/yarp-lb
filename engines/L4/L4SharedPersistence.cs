@@ -88,7 +88,8 @@ internal sealed class L4SharedPersistence : IDisposable
             if (OperatingSystem.IsWindows()) CheckWindows(path);
             bytes = managedLinux ? AdcManagedPersistenceAuthority.Read(path,16384)
                 : PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
-            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin) throw new InvalidDataException();
+            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin ||
+                !StrictJsonPropertyNames.HasNoDuplicates(bytes)) throw new InvalidDataException();
             var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web)
             {
                 UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, PropertyNameCaseInsensitive = false

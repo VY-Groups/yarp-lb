@@ -8,6 +8,7 @@
   <ItemGroup><PackageReference Include="Microsoft.Extensions.Hosting.WindowsServices" Version="10.0.15" /></ItemGroup>
   <ItemGroup>
     <Compile Include="../GslbHealthContracts/PrivateKeyFileSecurity.cs" Link="PrivateKeyFileSecurity.cs" />
+    <Compile Include="../GslbHealthContracts/StrictJsonPropertyNames.cs" Link="StrictJsonPropertyNames.cs" />
     <Compile Include="../../control-center/BoundedDistributedPersistence.cs" Link="BoundedDistributedPersistence.cs" />
     <Compile Include="../../control-center/AdcManagedPersistenceAuthority.cs" Link="AdcManagedPersistenceAuthority.cs" />
     <PackageReference Include="StackExchange.Redis" Version="2.9.32" />

@@ -66,7 +66,9 @@ internal sealed class DistributedHttpPersistence : IDisposable
                 : OperatingSystem.IsLinux()
                     ? GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"HTTP persistence settings",16384,requireSingleLink:true)
                     : EnterpriseOidcPolicy.ReadPrivate(path, 16384);
-            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin) throw new InvalidDataException();
+            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin ||
+                !GatewayCore.Gslb.Contracts.StrictJsonPropertyNames.HasNoDuplicates(bytes))
+                throw new InvalidDataException();
             var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web)
             {
                 UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,

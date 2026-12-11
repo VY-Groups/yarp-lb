@@ -1,7 +1,11 @@
 # Managed Linux distributed persistence authority (Phase 3 candidate)
 
 The offline import is a separate, no-overwrite operation, not a signed deployment
-or an installer activation. Stop both commissioned native services before import.
+or an installer activation. Both commissioned native services must be registered, bound to their expected
+independent accounts, stopped and prevented from concurrent activation by the
+site's offline maintenance procedure before import. This one-shot importer
+checks stopped service state before and after writing; it is not a replacement
+for the signed coordinator's deployment lock or a live rotation transaction.
 Use the independently approved uppercase SHA-256 digest of the exact settings
 bytes, not a digest computed from an untrusted staging file by the import process.
 The controller-private directory is `/var/lib/gatewaycore-adc/controller/persistence-import`
@@ -20,7 +24,8 @@ runtime checks for TLS authentication, required policy, lifetime, capacity and
 snapshot binding remain mandatory. Staging credentials remain controller-private
 and must be handled according to the site's credential retention procedure.
 
-Managed Linux uses the fixed pair and refuses environment overrides, an incomplete
+Managed Linux verifies the exact role identity, uses the fixed pair and refuses
+environment overrides, an incomplete
 pair or an invalid pin. A completely absent pair is opt-out; existing required-policy
 refusal still applies. The controller must reconcile a partial import after a crash
 offline; do not overwrite or automatically delete existing authority files.

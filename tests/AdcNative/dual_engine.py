@@ -112,9 +112,9 @@ def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
 def write(path,value):
     path.write_bytes(json.dumps(value,separators=(",",":")).encode())
     if not windows:path.chmod(0o600)
-PHASE3_POLICY_PAYLOAD=b"adc-phase3-policy"
+PHASE3_POLICY_PAYLOAD=b"\xA7"
 def policy_echo(data,tag):
-    # Preserve every existing signed readiness and HTTP/3 fixture assertion.
+    # One byte is indivisible on TCP; normal readiness echo is unchanged.
     return tag+data if tag and data==PHASE3_POLICY_PAYLOAD else data
 def echo_tcp(s,tag=b""):
     s.listen()
