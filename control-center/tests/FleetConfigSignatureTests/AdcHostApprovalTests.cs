@@ -17,6 +17,19 @@ internal static class AdcHostApprovalTests
         else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
         try
         {
+            if(OperatingSystem.IsWindows())
+            {
+                var inherited=Path.Combine(dir,"inherited-worker");
+                Directory.CreateDirectory(inherited);
+                bool refused=false;
+                try{AdcHostApproval.PrivateDirectory(inherited);}
+                catch(InvalidOperationException){refused=true;}
+                if(!refused)throw new InvalidOperationException("FAIL: inherited detached worker ACL accepted");
+                var worker=Path.Combine(dir,"protected-worker");
+                WindowsStateProtection.CreateNewOfflinePrivateDirectory(worker);
+                AdcHostApproval.PrivateDirectory(worker);
+                Console.WriteLine("ADC_WINDOWS_DETACHED_ROOT_ACL_REGRESSION_PASS");
+            }
             var path=Path.Combine(dir,"approval.json");
             var revision=new string('A',64);
             var rows=new AdcListenerPlan.Entry[]{

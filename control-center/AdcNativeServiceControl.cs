@@ -407,6 +407,21 @@ internal sealed class AdcNativeServiceControl
     // included by the original PowerShell 5.1 pin contract. Only support the
     // unambiguous own-process service representation; all other encodings/
     // service types stay on the existing full inspection. No new pin format.
+    // Decode only within the actual returned allocation; no unbounded
+    // PtrToStringUni scans or dereferences of out-of-range SCM pointers.
+    internal static bool TryReadScmString(byte[] bytes,int offset,out string value,out int next)
+    {
+        value="";next=offset;
+        if(offset<0||(offset&1)!=0||offset>bytes.Length-2)return false;
+        for(int i=offset;i<=bytes.Length-2;i+=2)
+        {
+            if(bytes[i]!=0||bytes[i+1]!=0)continue;
+            value=Encoding.Unicode.GetString(bytes,offset,i-offset);
+            next=i+2;
+            return true;
+        }
+        return false;
+    }
     internal static Status? TryInspectWindowsNative(Engine engine)
     {
         if(!OperatingSystem.IsWindows())return null;
@@ -429,13 +444,21 @@ internal sealed class AdcNativeServiceControl
         {
             if(!QueryServiceConfigW(service,buffer,needed,out _))
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            if(needed<(uint)Marshal.SizeOf<ScmConfig>())return null;
             var cfg=Marshal.PtrToStructure<ScmConfig>(buffer);
+            var bytes=new byte[checked((int)needed)];
+            Marshal.Copy(buffer,bytes,0,bytes.Length);
+            int Offset(IntPtr pointer)
+            {
+                long delta=pointer.ToInt64()-buffer.ToInt64();
+                return delta>=Marshal.SizeOf<ScmConfig>()&&delta<bytes.Length?(int)delta:-1;
+            }
             if(cfg.Type!=16||first.Type!=16)return null; // SERVICE_WIN32_OWN_PROCESS
             var startup=cfg.Start switch {2=>"Auto",3=>"Manual",4=>"Disabled",_=>null};
             var state=first.State switch {1=>"Stopped",2=>"Start Pending",3=>"Stop Pending",4=>"Running",
                 5=>"Continue Pending",6=>"Pause Pending",7=>"Paused",_=>null};
-            var path=Marshal.PtrToStringUni(cfg.BinaryPath);
-            var account=Marshal.PtrToStringUni(cfg.Account);
+            if(!TryReadScmString(bytes,Offset(cfg.BinaryPath),out var path,out _)||
+                !TryReadScmString(bytes,Offset(cfg.Account),out var account,out _))return null;
             if(startup is null||state is null||string.IsNullOrWhiteSpace(path)||string.IsNullOrWhiteSpace(account))return null;
             using var registry=Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\"+Name(engine),false)
                 ??throw new InvalidOperationException("Native service registry definition unavailable.");
@@ -456,13 +479,13 @@ internal sealed class AdcNativeServiceControl
             var scmDependencies=new List<string>();
             if(cfg.Dependencies!=IntPtr.Zero)
             {
-                int offset=0;
-                while(offset<65536)
+                int offset=Offset(cfg.Dependencies);
+                while(true)
                 {
-                    var item=Marshal.PtrToStringUni(IntPtr.Add(cfg.Dependencies,offset));
-                    if(string.IsNullOrEmpty(item))break;
+                    if(!TryReadScmString(bytes,offset,out var item,out var next))return null;
+                    if(item.Length==0)break;
                     scmDependencies.Add(item);
-                    offset=checked(offset+(item.Length+1)*2);
+                    offset=next;
                 }
             }
             if(!scmDependencies.SequenceEqual(dependencies.Where(x=>x is not null).Select(x=>x!)))return null;

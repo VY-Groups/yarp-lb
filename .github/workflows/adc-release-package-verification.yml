@@ -9,6 +9,7 @@ on:
       - 'engines/L4/**'
       - 'tests/OfflineLicensing/**'
       - 'tests/AdcNative/verify_release_packages.py'
+      - 'tests/AdcNative/ReleaseVerifierOutputTests/**'
       - '.github/workflows/adc-release-package-verification.yml'
   push:
     branches: [main]
@@ -20,6 +21,7 @@ on:
       - 'engines/L4/**'
       - 'tests/OfflineLicensing/**'
       - 'tests/AdcNative/verify_release_packages.py'
+      - 'tests/AdcNative/ReleaseVerifierOutputTests/**'
       - '.github/workflows/adc-release-package-verification.yml'
 permissions:
   contents: read
@@ -42,4 +44,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: Test bounded release-worker output capture
+        run: dotnet run --project tests/AdcNative/ReleaseVerifierOutputTests/ReleaseVerifierOutputTests.csproj --configuration Release
       - run: python tests/AdcNative/verify_release_packages.py

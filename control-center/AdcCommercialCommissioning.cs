@@ -197,6 +197,9 @@ internal static class AdcCommercialCommissioning
                 using(var quorum=OpenQuorum(Scope(license),true))
                 {
                     AdcInitialTiming.Mark("controller-activation");
+                    // Reserve time for fenced rollback before the outer
+                    // Windows supervisor's hard deadline. This is cooperative
+                    // at stage boundaries, not cancellation of a mutation.
                     var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true,
                         activationMayProceed:OperatingSystem.IsWindows()?()=>activationWatch.Elapsed<TimeSpan.FromSeconds(360):null);
                     if(activated!=0)return activated;
@@ -239,7 +242,7 @@ internal static class AdcCommercialCommissioning
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),false))
                     return AdcShippingOperator.Run(["--adc-deploy","health",healthPolicy,healthDigest],quorum,requireProvisioned:true);
-            case ["--adc-controller","prepare-upgrade" or "upgrade" or "recover-upgrade",var upgradePolicy,var upgradePin]:
+            case ["--adc-controller","prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot",var upgradePolicy,var upgradePin]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                     return AdcShippingOperator.Run(["--adc-deploy",args[1],upgradePolicy,upgradePin],quorum,

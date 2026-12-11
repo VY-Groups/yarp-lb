@@ -20,6 +20,15 @@ internal sealed class SetupWizard : Form
     private readonly Button perform=new(){Text="Run selected commissioning operation",AutoSize=true};
     private readonly Label instructions=new(){AutoSize=true,MaximumSize=new Size(620,0)};
     private readonly Button finalize=new(){Text="4. Activate and verify",AutoSize=true};
+    private readonly TextBox upgradeWorker=new(){Width=450,ReadOnly=true};
+    private readonly TextBox upgradePolicy=new(){Width=450,ReadOnly=true};
+    private readonly TextBox upgradePin=new(){Width=450,MaxLength=64,CharacterCasing=CharacterCasing.Upper};
+    private readonly Button workerBrowse=new(){Text="Browse…",AutoSize=true};
+    private readonly Button upgradeBrowse=new(){Text="Browse…",AutoSize=true};
+    private readonly Button upgradeStage=new(){Text="1. Stage target release",AutoSize=true};
+    private readonly Button upgradePrepare=new(){Text="2. Verify and prepare",AutoSize=true};
+    private readonly Button upgradeApply=new(){Text="3. Upgrade",AutoSize=true};
+    private readonly Button upgradeRecover=new(){Text="Recover interrupted upgrade",AutoSize=true};
     private readonly Button close=new(){Text="Close",AutoSize=true};
     private readonly TextBox scope=new(){MaxLength=64,Width=450,CharacterCasing=CharacterCasing.Upper};
     private readonly TextBox policy=new(){Width=450,ReadOnly=true};
@@ -64,6 +73,16 @@ internal sealed class SetupWizard : Form
         Note("Select the protected activation policy and enter its independently supplied SHA-256 digest. Do not derive approval from an untrusted file.");
         var picker=new FlowLayoutPanel{AutoSize=true,WrapContents=false};picker.Controls.Add(policy);picker.Controls.Add(browse);flow.Controls.Add(picker);
         flow.Controls.Add(pin);flow.Controls.Add(finalize);
+        Heading("Upgrade an existing commissioned installation");
+        Note("Use the independently approved target Setup, complete detached target payload and protected two-version policy. Keep the worker and its release authority outside the installation tree until recovery is complete. Do not use the fresh-install controls for an upgrade.");
+        var workerPicker=new FlowLayoutPanel{AutoSize=true,WrapContents=false};
+        workerPicker.Controls.Add(upgradeWorker);workerPicker.Controls.Add(workerBrowse);flow.Controls.Add(workerPicker);
+        var upgradePicker=new FlowLayoutPanel{AutoSize=true,WrapContents=false};
+        upgradePicker.Controls.Add(upgradePolicy);upgradePicker.Controls.Add(upgradeBrowse);flow.Controls.Add(upgradePicker);
+        Note("Independent SHA-256 of the approved upgrade policy:");
+        flow.Controls.Add(upgradePin);
+        flow.Controls.Add(upgradeStage);flow.Controls.Add(upgradePrepare);flow.Controls.Add(upgradeApply);flow.Controls.Add(upgradeRecover);
+        Note("If execution is interrupted, select the original detached payload and policy and use recovery. Never rerun the upgrade to bypass unresolved intent.");
         Heading("Operation result");
         flow.Controls.Add(status);flow.Controls.Add(progress);flow.Controls.Add(close);
         commission.Click+=async (_,_)=>await Execute(["commission"],"Signed files installed. Complete offline licensing before activation.");
@@ -84,6 +103,22 @@ internal sealed class SetupWizard : Form
         };
         bind.Click+=async (_,_)=>await Execute(["bind-scope",scope.Text],"All three license identities match the approved scope. Services remain stopped.");
         finalize.Click+=async (_,_)=>await Execute(["finalize",policy.Text,pin.Text],"Initial activation and authenticated readiness verified. Both services are configured for startup.");
+        workerBrowse.Click+=(_,_) =>
+        {
+            using var dialog=new FolderBrowserDialog{Description="Select the private detached target payload",ShowNewFolderButton=false};
+            if(dialog.ShowDialog(this)==DialogResult.OK){upgradeWorker.Text=dialog.SelectedPath;upgradePolicy.Clear();upgradePin.Clear();}
+        };
+        upgradeBrowse.Click+=(_,_) =>
+        {
+            using var dialog=new OpenFileDialog{CheckFileExists=true,CheckPathExists=true,Multiselect=false,
+                Filter="Approved upgrade policy (*.json)|*.json",RestoreDirectory=true};
+            if(dialog.ShowDialog(this)==DialogResult.OK){upgradePin.Clear();upgradePolicy.Text=dialog.FileName;}
+        };
+        upgradeWorker.TextChanged+=(_,_)=>UpdateControls();upgradePolicy.TextChanged+=(_,_)=>UpdateControls();upgradePin.TextChanged+=(_,_)=>UpdateControls();
+        upgradeStage.Click+=async (_,_)=>await Execute(["upgrade-stage",upgradeWorker.Text],"Target release staged and independently verified. Prepare the approved transaction next.");
+        upgradePrepare.Click+=async (_,_)=>await Execute(UpgradeArgs("prepare-upgrade"),"Upgrade preparation verified. The existing release remains active.");
+        upgradeApply.Click+=async (_,_)=>await Execute(UpgradeArgs("upgrade"),"Target release and authenticated runtime verified; upgrade committed.");
+        upgradeRecover.Click+=async (_,_)=>await Execute(UpgradeArgs("recover-upgrade"),"Original transaction resolved.");
         close.Click+=(_,_)=>Close();
         browse.Click+=(_,_)=>
         {
@@ -107,6 +142,7 @@ internal sealed class SetupWizard : Form
         14=>["authority","bootstrap-import",importPin.Text],
         _=>throw new InvalidOperationException("Select commissioning operation.")
     };
+    private string[] UpgradeArgs(string action)=>["upgrade",action,upgradeWorker.Text,upgradePolicy.Text,upgradePin.Text];
     private void UpdateControls()
     {
         commission.Enabled=!busy;scope.Enabled=!busy;bind.Enabled=!busy&&Digest(scope.Text);
@@ -127,6 +163,9 @@ internal sealed class SetupWizard : Form
         stagePin.Enabled=!busy&&stageItem.SelectedIndex>=0;
         stage.Enabled=!busy&&stageItem.SelectedIndex>=0&&stageSource.Text.Length>0&&Digest(stagePin.Text);
         policy.Enabled=!busy;pin.Enabled=!busy;browse.Enabled=!busy;finalize.Enabled=!busy&&policy.Text.Length>0&&Digest(pin.Text);
+        workerBrowse.Enabled=!busy;upgradeBrowse.Enabled=!busy;upgradePin.Enabled=!busy;
+        upgradeStage.Enabled=!busy&&upgradeWorker.Text.Length>0;
+        upgradePrepare.Enabled=upgradeApply.Enabled=upgradeRecover.Enabled=!busy&&upgradeWorker.Text.Length>0&&upgradePolicy.Text.Length>0&&Digest(upgradePin.Text);
         close.Enabled=!busy;progress.MarqueeAnimationSpeed=busy?30:0;
     }
     private async Task Execute(string[] args,string success)
@@ -137,11 +176,14 @@ internal sealed class SetupWizard : Form
         busy=true;UpdateControls();status.Text="Executing the independently verified installer operation…";
         try
         {
-            var code=await Task.Run(()=>Setup.Run(args));
+            string? evidence=null;
+            var code=await Task.Run(()=>Setup.Run(args,marker=>evidence=marker));
             failed=code!=0;
             if(!failed&&args[0]=="stage"){stageSource.Clear();stagePin.Clear();}
-            if(args[0]=="finalize")activated=code==0;
-            else activated=false;
+            activated=!failed&&(args[0]=="finalize"||args[0]=="upgrade"&&args[1]!="prepare-upgrade");
+            if(!failed&&args[0]=="upgrade"&&args[1]=="recover-upgrade")
+                success=evidence?.StartsWith("ADC_TWO_VERSION_UPGRADE_ROLLEDBACK ",StringComparison.Ordinal)==true?
+                    "Recovery verified: previous release and configuration restored.": "Recovery verified: target release committed.";
             status.Text=failed?"Operation refused or incomplete. Do not bypass checks; inspect the protected commissioning state and recover before retrying.":success;
         }
         catch(Exception){failed=true;activated=false;status.Text="Operation interrupted. Reviewed recovery required.";}

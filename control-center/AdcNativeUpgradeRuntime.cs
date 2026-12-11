@@ -38,21 +38,26 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
         if(!Commit(release.PreviousSource)||!Commit(release.TargetSource)||release.PreviousSource==release.TargetSource||
             !Path.IsPathFullyQualified(release.WorkerPayload)||release.Verifier is null||release.Trust is null)
             throw new InvalidDataException("Invalid independently pinned two-version release policy.");
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE runtime-worker-path");
         var worker=Path.GetFullPath(release.WorkerPayload);
         if(Contains(Path.GetDirectoryName(Root)!,worker)||Contains(worker,Root)||
             !string.Equals(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory),Path.Combine(worker,"gateway"),Compare))
             throw new InvalidDataException("Upgrade controller must execute from a separately authenticated detached package.");
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE runtime-worker-acl");
         AdcHostApproval.PrivateDirectory(worker);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE runtime-authority-path");
         foreach(var f in new[]{release.Verifier,release.Trust})
         {
             if(!Path.IsPathFullyQualified(f.Path)||!FleetRolloutJournal.IsDigest(f.Sha256)||
                 Contains(Path.GetDirectoryName(Root)!,Path.GetFullPath(f.Path))||Contains(worker,Path.GetFullPath(f.Path)))
                 throw new InvalidDataException("Independent external release authority required.");
         }
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE runtime-service-pins");
         if(!string.Equals(Path.GetFullPath(cfg.GatewayService.ExecutablePath),Path.Combine(Root,"gateway",Windows?"GatewayCoreYarp.exe":"GatewayCoreYarp"),Compare)||
             !string.Equals(Path.GetFullPath(cfg.L4Service.ExecutablePath),Path.Combine(Root,"l4",Windows?"L4Proxy.exe":"L4Proxy"),Compare))
             throw new InvalidDataException("Fixed installed native apphosts required for upgrade.");
         services=new(cfg.GatewayService,cfg.L4Service,release.GatewayBoot,release.L4Boot,scope,authority);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE runtime-ready");
     }
     internal static AdcProvisionedActiveStorage Storage(AdcShippingOperator.HostDocument cfg)
     {
@@ -169,8 +174,10 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
     public void RestoreApprovedStartupAndStart(){RequireAuthority();services.RestoreApprovedStartupAndStart();}
     public AdcUpgradeObservation Observe()
     {
-        RequireAuthority();services.VerifyBaseline();
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-services");
+        RequireAuthority();var identities=services.VerifyBaseline();
         string source;
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-inventory");
         var first=Invoke("verify-installed-adc",Root,release.PreviousSource);
         if(first==(0,"ADC_RELEASE_PACKAGES_VERIFIED "+release.PreviousSource))source=release.PreviousSource;
         else
@@ -179,13 +186,19 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
             Verified("verify-installed-adc",Root,release.TargetSource,"ADC_RELEASE_PACKAGES_VERIFIED "+release.TargetSource);
             source=release.TargetSource;
         }
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-config");
         var observed=readActive();
         var native=host(observed);
         native.ValidateShippingConfigurations(observed);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-readiness");
         var ready=native.Probe(observed);
-        services.VerifyBaseline();
+        if(services.VerifyBaseline()!=identities)
+            throw new InvalidOperationException("Native process identity changed during authenticated readiness.");
         if(readActive().Identity!=observed.Identity)throw new InvalidOperationException("Upgrade configuration changed during readiness.");
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-final-inventory");
         Verified("verify-installed-adc",Root,source,"ADC_RELEASE_PACKAGES_VERIFIED "+source);
+        if(services.VerifyBaseline()!=identities||readActive().Identity!=observed.Identity)
+            throw new InvalidOperationException("Native process or configuration changed during final signed inventory verification.");
         RequireAuthority();return new(source,observed.Identity,ready.GatewayReady,ready.L4Ready);
     }
 }

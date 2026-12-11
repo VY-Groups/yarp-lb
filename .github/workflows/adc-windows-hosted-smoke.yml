@@ -1,0 +1,41 @@
+name: ADC Windows hosted Setup archive smoke
+on:
+  pull_request:
+    paths:
+      - 'control-center/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
+      - 'engines/L4/**'
+      - 'src/**'
+      - 'ops/adc/**'
+      - 'tests/AdcNative/**'
+      - 'tests/OfflineLicensing/**'
+      - '.github/workflows/adc-windows-*.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'control-center/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
+      - 'engines/L4/**'
+      - 'src/**'
+      - 'ops/adc/**'
+      - 'tests/AdcNative/**'
+      - 'tests/OfflineLicensing/**'
+      - '.github/workflows/adc-windows-*.yml'
+permissions:
+  contents: read
+jobs:
+  setup-archive-smoke:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate installer syntax with Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\AdcNative\Assert-WindowsScriptSyntax.ps1
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Verify embedded payload extraction and refusal contract
+        run: dotnet run --project tests/AdcNative/SetupArchiveTests/SetupArchiveTests.csproj -c Release

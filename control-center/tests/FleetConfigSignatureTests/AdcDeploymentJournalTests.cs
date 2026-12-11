@@ -144,6 +144,37 @@ internal static class AdcDeploymentJournalTests
                 }
                 Must(j.Read()?.Phase==c,"original protected Windows journal remains readable");
             }
+            // A terminal two-version transaction advances the same sequence
+            // high-water and exact snapshot, retaining the previous receipt.
+            const string upgradeTx="rollout_5123456789ABCDEF01234567";
+            var upgradeAfter=objectAfter with { GatewayConfigSha256=new string('3',64) };
+            var intent=new AdcUpgradeCoordinator.Intent(upgradeTx,5,new string('4',64),new string('5',64),
+                new string('a',40),new string('b',40),objectAfter,upgradeAfter);
+            var receipt=new AdcUpgradeCoordinator.Receipt(1,intent,AdcUpgradeCoordinator.Phase.Committed,
+                new(intent.TargetSource,upgradeAfter,true,true));
+            var oldBytes=File.ReadAllBytes(Path.Combine(dir,"adc-deployment.json"));
+            bool authority=true;
+            void Require(){if(!authority)throw new InvalidOperationException("Fence lost.");}
+            Reject(()=>j.ReconcileUpgrade(receipt with {Evidence=new(intent.PreviousSource,upgradeAfter,true,true)},Require),
+                "wrong binary version cannot reconcile history");
+            Reject(()=>j.ReconcileUpgrade(receipt with {Phase=AdcUpgradeCoordinator.Phase.Applying,Evidence=null},Require),
+                "unresolved upgrade cannot reconcile history");
+            authority=false;
+            Reject(()=>j.ReconcileUpgrade(receipt,Require),"history reconciliation requires original authority");
+            Must(File.ReadAllBytes(Path.Combine(dir,"adc-deployment.json")).SequenceEqual(oldBytes),"refusals preserve prior history");
+            authority=true;j.ReconcileUpgrade(receipt,Require);
+            var archive=Path.Combine(dir,"adc-pre-upgrade-"+upgradeTx+".json");
+            Must(File.ReadAllBytes(archive).SequenceEqual(oldBytes),"prior deployment evidence preserved exactly");
+            j=new AdcDeploymentJournal(dir);
+            Must(j.Read()==AdcDeploymentJournal.UpgradeBaseline(receipt),"reconciled upgrade survives reopen");
+            j.ReconcileUpgrade(receipt,Require);
+            Must(File.ReadAllBytes(archive).SequenceEqual(oldBytes),"reconciliation replay preserves archive");
+            const string subsequent="rollout_6123456789ABCDEF01234567";
+            Reject(()=>j.Begin(subsequent,6,afterPlan,afterPlan,[],objectAfter,upgradeAfter),"pre-upgrade baseline cannot be reused");
+            j.Begin(subsequent,6,afterPlan,afterPlan,[],upgradeAfter,objectAfter);
+            Reject(()=>j.ReconcileUpgrade(receipt,Require),"stale upgrade cannot overwrite newer deployment intent");
+            j.Advance(subsequent,6,p,b,new(upgradeAfter,true,true));
+            Must(j.Read()?.Evidence?.Snapshot==upgradeAfter,"normal deployment continues from upgraded baseline");
             File.WriteAllText(Path.Combine(dir,"adc-deployment.json"),"{broken");
             Reject(()=>j.Read(),"corrupt state fails closed");
             Reject(()=>j.Begin("rollout_2123456789ABCDEF01234567",3,beforePlan,afterPlan,[],before,after),"corrupt journal not overwritten");

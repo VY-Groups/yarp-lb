@@ -123,6 +123,18 @@ internal sealed class AdcFenceLifecycle
         if(r.Epoch<=0||r.Outcome is not null)throw new InvalidOperationException("No active persisted fence.");
         transport.Assert(a.Transaction,r.Epoch);
     }
+    // Read-only: post-reboot verification may not acquire, release, or
+    // repair distributed ownership; it requires prior completed evidence.
+    internal void RequireReleasedUpgrade(AdcUpgradeCoordinator.Receipt terminal)
+    {
+        var a=approval.Read();
+        var r=Read(a)??throw new InvalidOperationException("Missing original fence receipt.");
+        var expected=AdcDeploymentJournal.UpgradeBaseline(terminal);
+        if(expected.Transaction!=a.Transaction||expected.Sequence!=a.Sequence||
+            expected.Before!=a.Before||expected.After!=a.After||
+            !r.Released||r.Outcome!=(expected.Phase==Phase.Committed?"activated":"rolled-back"))
+            throw new InvalidOperationException("Original upgrade fence completion not verified.");
+    }
     internal void CompleteUpgrade(AdcUpgradeCoordinator.Receipt terminal)
     {
         var a=approval.Read();
@@ -138,6 +150,23 @@ internal sealed class AdcFenceLifecycle
         // journal is fabricated or rewritten by the binary upgrade.
         Complete(new(3,a.Transaction,a.Sequence,committed?Phase.Committed:Phase.RolledBack,
             a.Before,a.After,new(evidence.Configuration,true,true)));
+    }
+    // Recover only the immutable completion of this already verified
+    // transaction. A lost response is not permission to acquire a fence,
+    // alter the outcome or repeat the upgrade. Keep any unconfirmed
+    // completion fail-closed for explicit recovery.
+    internal void CompleteUpgradeWithRecovery(AdcUpgradeCoordinator.Receipt terminal)
+    {
+        try{CompleteUpgrade(terminal);}
+        catch(Exception e) when(e is IOException or HttpRequestException or OperationCanceledException or InvalidOperationException)
+        {
+            var a=approval.Read();
+            var r=Read(a);
+            var expected=terminal.Phase==AdcUpgradeCoordinator.Phase.Committed?"activated":"rolled-back";
+            if(r is null||r.Outcome!=expected||r.Epoch<=a.MinimumFenceEpoch)throw;
+            CompleteUpgrade(terminal);
+        }
+        RequireReleasedUpgrade(terminal);
     }
     internal void Complete(AdcDeploymentJournal.State terminal)
     {

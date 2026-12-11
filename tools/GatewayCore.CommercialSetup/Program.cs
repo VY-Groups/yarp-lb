@@ -68,7 +68,7 @@ internal static class Setup
         using var file=File.OpenRead(destination);
         return Convert.ToHexString(SHA256.HashData(file));
     }
-    internal static int Run(string[] args)
+    internal static int Run(string[] args,Action<string>? completed=null)
     {
         string? scratch=null;
         int status=78;
@@ -81,6 +81,11 @@ internal static class Setup
             if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))throw new UnauthorizedAccessException();
             string[] operation=args switch
             {
+                ["upgrade-stage",var worker]=>[Local(worker,true)],
+                ["upgrade",var action,var worker,var policy,var pin] when
+                    (action is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot")&&Hex(pin,64)&&pin==pin.ToUpperInvariant()=>
+                    [action,Local(worker,true),Local(policy,false),pin],
+                ["verify-release"]=>[],
                 ["commission"]=>[],
                 ["commission",var payload]=>["-Payload",Local(payload,true)],
                 ["bind-scope",var scope] when Hex(scope,64)&&scope==scope.ToUpperInvariant()=>["-BindScope","-ExpectedScope",scope],
@@ -127,18 +132,19 @@ internal static class Setup
             var role=Extract("role.ps1",PathFor("role.ps1"),1048576);
             _=Extract("installer.ps1",PathFor("installer.ps1"),1048576);
             _=Extract("source.commit",PathFor("source.commit"),128);
-            if(args is ["commission"])
+            if(args is ["commission"] or ["verify-release"])
             {
                 var embedded=PathFor("payload");
                 using var archive=Assembly.GetExecutingAssembly().GetManifestResourceStream("payload.zip")
                     ??throw new InvalidDataException("Missing signed embedded release payload.");
                 EmbeddedPayload.Extract(archive,embedded);
-                operation=["-Payload",embedded];
+                operation=args[0]=="verify-release"?[embedded]:["-Payload",embedded];
             }
             var commit=File.ReadAllText(PathFor("source.commit")).Trim();
             if(!Hex(commit,40)||commit!=commit.ToLowerInvariant())throw new InvalidDataException("Invalid signed source.");
             var powershell=Path.Combine(Environment.SystemDirectory,"WindowsPowerShell","v1.0","powershell.exe");
-            var info=new ProcessStartInfo(powershell){UseShellExecute=false,WorkingDirectory=directory,
+            var upgrading=args[0] is "upgrade-stage" or "upgrade" or "verify-release";
+            var info=new ProcessStartInfo(upgrading?PathFor("verifier.exe"):powershell){UseShellExecute=false,WorkingDirectory=directory,
                 RedirectStandardOutput=true,RedirectStandardError=true};
             info.Environment.Clear();
             foreach(var key in new[]{"SystemRoot","WINDIR","SystemDrive","USERPROFILE","LOCALAPPDATA","APPDATA","USERDOMAIN","USERNAME","ProgramFiles","ProgramData","ALLUSERSPROFILE","COMPUTERNAME"})
@@ -147,7 +153,19 @@ internal static class Setup
             info.Environment["PSModulePath"]=string.Join(Path.PathSeparator,Path.Combine(Path.GetDirectoryName(powershell)!,"Modules"),
                 Path.Combine(programFiles,"WindowsPowerShell","Modules"));
             info.Environment["TEMP"]=directory;info.Environment["TMP"]=directory;
-            foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",PathFor("installer.ps1"),
+            if(upgrading)
+            {
+                // The signed Setup embeds the independent verifier and trust
+                // inventory. Detached worker and pinned policy must survive
+                // Setup cleanup and a reboot; never extract them into scratch.
+                string[] native=args[0]=="verify-release"?
+                    ["verify-private-adc",operation[0],commit,PathFor("trust.json"),trust]:
+                    args[0]=="upgrade-stage"?
+                    ["prepare-windows-exchange",operation[0],commit,PathFor("trust.json"),trust]:
+                    ["run-upgrade-worker",operation[1],commit,PathFor("trust.json"),trust,operation[0],operation[2],operation[3]];
+                foreach(var arg in native)info.ArgumentList.Add(arg);
+            }
+            else foreach(var arg in new[]{"-NoLogo","-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",PathFor("installer.ps1"),
                 "-SourceCommit",commit,"-ReleaseVerifier",PathFor("verifier.exe"),"-VerifierSha256",verifier,
                 "-ReleaseTrust",PathFor("trust.json"),"-ReleaseTrustSha256",trust}.Concat(operation))
                 info.ArgumentList.Add(arg);
@@ -157,6 +175,9 @@ internal static class Setup
                 foreach(var arg in new[]{"-RoleLicenseScript",PathFor("role.ps1"),"-RoleLicenseSha256",role})info.ArgumentList.Add(arg);
             using var child=Process.Start(info)??throw new InvalidOperationException("Setup worker unavailable.");
             var stdout=child.StandardOutput.ReadToEndAsync();
+            // Forward only fixed, non-sensitive progress markers as they arrive.
+            // Buffering all stderr until worker exit hides the blocked operation
+            // when an outer supervisor enforces its deadline.
             async Task<string> ReadWorkerError()
             {
                 var captured=new System.Text.StringBuilder();
@@ -166,6 +187,8 @@ internal static class Setup
                     var stage=line;
                     var timing=System.Text.RegularExpressions.Regex.Match(line,@"\AADC_INITIAL_TIMING ([a-z-]{1,48}) ([0-9]{1,9})\z");
                     if(timing.Success)stage="ADC_INITIAL_STAGE "+timing.Groups[1].Value;
+                    if(args[0]=="upgrade"&&line is "ADC_UPGRADE_STAGE policy" or "ADC_UPGRADE_STAGE storage" or "ADC_UPGRADE_STAGE runtime" or "ADC_UPGRADE_STAGE authority" or "ADC_UPGRADE_STAGE history" or "ADC_UPGRADE_STAGE grant" or "ADC_UPGRADE_STAGE verify-pair" or "ADC_UPGRADE_STAGE observe-previous" or "ADC_UPGRADE_STAGE validate-candidate" or "ADC_UPGRADE_STAGE prepare-backup" or "ADC_UPGRADE_STAGE runtime-worker-path" or "ADC_UPGRADE_STAGE runtime-worker-acl" or "ADC_UPGRADE_STAGE runtime-authority-path" or "ADC_UPGRADE_STAGE runtime-service-pins" or "ADC_UPGRADE_STAGE runtime-ready" or "ADC_UPGRADE_STAGE grant-snapshot-mismatch" or "ADC_UPGRADE_STAGE grant-sequence-mismatch" or "ADC_UPGRADE_STAGE grant-window-refused" or "ADC_UPGRADE_STAGE grant-window-low" or "ADC_UPGRADE_STAGE grant-signature-refused" or "ADC_UPGRADE_STAGE history-upgrade-receipt" or "ADC_UPGRADE_STAGE history-deployment-receipt" or "ADC_UPGRADE_STAGE history-baseline-refused" or "ADC_UPGRADE_STAGE prepared-archive" or "ADC_UPGRADE_STAGE dispatch-grant" or "ADC_UPGRADE_STAGE dispatch-pair" or "ADC_UPGRADE_STAGE dispatch-candidate" or "ADC_UPGRADE_STAGE dispatch-fence" or "ADC_UPGRADE_STAGE dispatch-fence-held" or "ADC_UPGRADE_STAGE fenced-grant" or "ADC_UPGRADE_STAGE transaction-run" or "ADC_UPGRADE_STAGE transaction-reconcile" or "ADC_UPGRADE_STAGE transaction-fence-release" or "ADC_UPGRADE_STAGE apply-stop" or "ADC_UPGRADE_STAGE apply-exchange" or "ADC_UPGRADE_STAGE apply-configuration" or "ADC_UPGRADE_STAGE apply-start" or "ADC_UPGRADE_STAGE transaction-observe-before" or "ADC_UPGRADE_STAGE transaction-save-prepared" or "ADC_UPGRADE_STAGE transaction-observe-target" or "ADC_UPGRADE_STAGE transaction-compensate" or "ADC_UPGRADE_STAGE observe-services" or "ADC_UPGRADE_STAGE observe-inventory" or "ADC_UPGRADE_STAGE observe-config" or "ADC_UPGRADE_STAGE observe-readiness" or "ADC_UPGRADE_STAGE observe-final-inventory" or "ADC_UPGRADE_STAGE transaction-fence-released" or "ADC_UPGRADE_STAGE transaction-completion-recovery" or "ADC_UPGRADE_STAGE verifier-worker-output-refused" or "ADC_UPGRADE_STAGE verifier-worker-marker-refused" or "ADC_UPGRADE_STAGE verifier-post-tree" or "ADC_UPGRADE_STAGE verifier-post-inventory" or "ADC_UPGRADE_STAGE verifier-terminal-confirmed")
+                        Console.Error.WriteLine(line);
                     if(line is "ADC_WINDOWS_PIN_REFUSED release-verifier" or "ADC_WINDOWS_PIN_REFUSED release-trust" or "ADC_WINDOWS_PIN_REFUSED staged-input" or "ADC_WINDOWS_PIN_REFUSED role-script" or "ADC_WINDOWS_PIN_REFUSED provision-script")
                         Console.Error.WriteLine(line);
                     if(args[0]=="finalize"&&BootIdentityDiagnostics.IsSafe(line))
@@ -234,7 +257,7 @@ internal static class Setup
                 return captured.ToString();
             }
             var stderr=ReadWorkerError();
-            if(!child.WaitForExit(args[0]=="finalize"?810000:900000))
+            if(!child.WaitForExit(upgrading?1860000:args[0]=="finalize"?810000:900000))
             {child.Kill(true);child.WaitForExit();throw new TimeoutException("Interrupted setup requires reviewed recovery.");}
             var result=stdout.GetAwaiter().GetResult();
             var workerError=stderr.GetAwaiter().GetResult();
@@ -271,6 +294,9 @@ internal static class Setup
                 }
             }
             var expected=args[0] switch{
+                "verify-release"=>"ADC_RELEASE_PACKAGES_VERIFIED "+commit,
+                "upgrade-stage"=>"ADC_WINDOWS_EXCHANGE_PREPARED "+commit,
+                "upgrade"=>(args[1]=="prepare-upgrade"?"ADC_TWO_VERSION_UPGRADE_PREPARED ":"ADC_TWO_VERSION_UPGRADE_COMMITTED ")+commit,
                 "commission"=>"ADC_WINDOWS_SIGNED_COMMISSIONING_READY "+commit,
                 "bind-scope"=>"ADC_WINDOWS_LICENSE_SCOPE_BOUND "+args[1],
                 "authority"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[1],
@@ -280,10 +306,23 @@ internal static class Setup
                 "verify-reboot"=>"ADC_WINDOWS_SIGNED_REBOOT_VERIFIED "+commit,
                 "verify-runtime"=>"ADC_WINDOWS_SIGNED_RUNTIME_VERIFIED "+commit+" "+args[1],
                 _=>"ADC_WINDOWS_SIGNED_INSTALL_FINALIZED "+commit};
+            if(args is ["upgrade","recover-upgrade" or "recover-upgrade-after-reboot",_,_,_])
+            {
+                var rollback="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK "+commit;
+                if(result.Split('\n').Any(line=>line.Trim()==rollback))expected=rollback;
+            }
             if(args is ["migration","recover-migration",_,_])
             {
                 var rollback="ADC_WINDOWS_SIGNED_MIGRATION "+commit+" ADC_CUSTOMER_MIGRATION_ROLLEDBACK";
                 if(result.Split('\n').Any(line=>line.Trim()==rollback))expected=rollback;
+            }
+            if(args is ["upgrade","verify-upgrade-reboot",_,_,_])
+            {
+                var rows=result.Split('\n').Select(line=>line.Trim()).Where(line=>line.StartsWith("ADC_UPGRADE_POST_REBOOT_VERIFIED ",StringComparison.Ordinal)).ToArray();
+                if(rows.Length!=1)throw new InvalidDataException("Missing signed upgrade reboot evidence.");
+                var match=System.Text.RegularExpressions.Regex.Match(rows[0],@"\AADC_UPGRADE_POST_REBOOT_VERIFIED previous=([A-F0-9]{64}) current=([A-F0-9]{64}) "+commit+@"\z");
+                if(!match.Success||match.Groups[1].Value==match.Groups[2].Value)throw new InvalidDataException("Distinct native boot identities required.");
+                expected=rows[0];
             }
             if(args[0]=="verify-reboot")
             {
@@ -295,7 +334,17 @@ internal static class Setup
                     throw new InvalidDataException("Distinct operating-system boot identities required.");
                 expected=rows[0];
             }
-            if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))
+            // Preserve a verified rollback as a distinct non-success result.
+            // The authenticated verifier already rechecked the signed worker.
+            // All other refusal outcomes remain generic and fail closed.
+            if(args is ["upgrade","upgrade",_,_,_]&&child.ExitCode==78&&
+                result.Trim()=="ADC_TWO_VERSION_UPGRADE_ROLLEDBACK "+commit)
+            {
+                successMarker=result.Trim();
+                // Do not invoke the success callback for a rolled-back upgrade.
+                status=78;
+            }
+            else if(child.ExitCode!=0||!result.Split('\n').Any(line=>line.Trim()==expected))
                 throw new InvalidOperationException("Signed setup operation refused or incomplete.");
             if(args is ["authority","license-scope"])
             {
@@ -304,7 +353,12 @@ internal static class Setup
                     throw new InvalidDataException("Public scope evidence invalid.");
                 expected=rows[0]+Environment.NewLine+expected;
             }
-            successMarker=expected;status=0;
+            if(successMarker is null)
+            {
+                successMarker=args[0]=="verify-release"?
+                    "ADC_SETUP_EMBEDDED_RELEASE_VERIFIED "+commit+" "+verifier+" "+trust:expected;
+                status=0;
+            }
         }
         catch(Exception e){Console.Error.WriteLine("Commercial Setup refused: "+e.GetType().Name);}
         finally
@@ -316,11 +370,17 @@ internal static class Setup
                 {
                     try{Directory.Delete(scratch,true);}
                     catch(IOException) when(DateTime.UtcNow<deadline){Thread.Sleep(250);}
-                    catch(Exception e){Console.Error.WriteLine("Setup cleanup incomplete: "+e.GetType().Name);status=78;break;}
+                    catch(Exception e){Console.Error.WriteLine("Setup cleanup incomplete: "+e.GetType().Name);status=78;successMarker=null;break;}
                 }
             }
         }
-        if(status==0)Console.WriteLine(successMarker);
+        if(status==0)
+        {
+            Console.WriteLine(successMarker);
+            completed?.Invoke(successMarker!);
+        }
+        else if(successMarker is not null&&args is ["upgrade","upgrade",_,_,_])
+            Console.WriteLine(successMarker);
         return status;
     }
 }

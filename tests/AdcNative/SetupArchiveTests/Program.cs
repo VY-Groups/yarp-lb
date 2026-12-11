@@ -29,6 +29,8 @@ try
         Console.WriteLine("PASS "+label);
     }
     Reject("traversal",("gateway/../../escaped.dll","bad",null));
+    Reject("nested-traversal",("gateway/nested/../../escaped.dll","bad",null));
+    Reject("drive-rooted",("gateway/C:/escaped.dll","bad",null));
     Reject("rooted",("/gateway/extra.dll","bad",null));
     Reject("backslash",(@"gateway\..\escaped.dll","bad",null));
     Reject("ads",("gateway/app.dll:stream","bad",null));
@@ -55,6 +57,20 @@ try
         try{EmbeddedPayload.Extract(replay,valid);throw new Exception("Existing destination overwritten.");}
         catch(InvalidDataException){}
     }
+    foreach(var reason in new[]{"invalid-output","command-refused","command-launch-refused","executable-unavailable","command-timeout","output-limit","permission-denied","query-unavailable","query-timeout","query-provider-failed","query-invalid-result","process-exit"})
+        foreach(var provider in new[]{"local-wmi","cim"})
+            for(int attempt=1;attempt<=3;attempt++)
+                if(!BootIdentityDiagnostics.IsSafe($"ADC_BOOT_IDENTITY_QUERY_REFUSED attempt={attempt} provider={provider} reason={reason}"))
+                    throw new Exception("Safe boot-query diagnostic was lost.");
+    foreach(var unsafeLine in new[]{"ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=0 provider=cim reason=invalid-output",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=4 provider=cim reason=invalid-output",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 provider=remote reason=invalid-output",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 provider=cim reason=other",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 provider=cim reason=command-refused secret=fixture",
+        "ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 provider=cim reason=command-refused\n",
+        "prefix ADC_BOOT_IDENTITY_QUERY_REFUSED attempt=1 provider=cim reason=command-refused"})
+        if(BootIdentityDiagnostics.IsSafe(unsafeLine))throw new Exception("Unapproved diagnostic was relayed.");
+    Console.WriteLine("ADC_BOOT_IDENTITY_DIAGNOSTIC_ALLOWLIST_PASS");
     Console.WriteLine("ADC_EMBEDDED_SETUP_ARCHIVE_BOUNDS_PASS");
 }
 finally{Directory.Delete(root,true);}

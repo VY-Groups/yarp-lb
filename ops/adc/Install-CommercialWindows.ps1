@@ -37,6 +37,8 @@ $programData=[Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApp
 if($programFiles -ne $env:ProgramFiles -or $programData -ne $env:ProgramData){throw 'Unexpected installer environment'}
 $installed=Join-Path $programFiles 'GatewayCore\ADC'
 $state=Join-Path $programData 'GatewayCoreADC'
+$transactionDir=Join-Path $programFiles 'GatewayCoreADC-fresh-transaction'
+$transactionFile=Join-Path $transactionDir 'intent.txt'
 $names=@('GatewayCoreYarp','GatewayCoreL4')
 $trusted=@('S-1-5-18','S-1-5-32-544')
 function Assert-NoLinks([string]$Path){
@@ -62,7 +64,10 @@ function Resolve-Local([string]$Path,[bool]$Directory){
 }
 function Assert-Fresh {
     foreach($p in @($installed,$state)){Assert-NoLinks $p;if(Test-Path -LiteralPath $p){throw 'Existing installation or state: reviewed migration required'}}
-    foreach($name in $names){if(Get-Service -Name $name -ErrorAction SilentlyContinue){throw 'Existing service: reviewed migration required'}}
+    foreach($name in $names){
+        if((Get-Service -Name $name -ErrorAction SilentlyContinue) -or
+           (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")){throw 'Existing service: reviewed migration required'}
+    }
     foreach($old in Get-ChildItem -LiteralPath $programData -Directory -Force){
         if($old.Name.EndsWith('Yarp',[StringComparison]::OrdinalIgnoreCase)){
             Assert-NoLinks $old.FullName
@@ -349,16 +354,129 @@ function Invoke-LicenseBinding {
         throw
     }
 }
+# A pending record authorizes only recovery of the same fresh attempt,
+# never uninstalling a pre-existing or already activated customer installation.
+function Assert-FreshTransaction {
+    Assert-NoLinks $transactionDir
+    Assert-NoLinks $transactionFile
+    if(-not (Test-Path -LiteralPath $transactionDir -PathType Container) -or
+       -not (Test-Path -LiteralPath $transactionFile -PathType Leaf)){throw 'Incomplete fresh transaction'}
+    $folderAcl=Get-Acl -LiteralPath $transactionDir
+    if(-not $folderAcl.AreAccessRulesProtected -or $folderAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Unprotected fresh transaction'}
+    foreach($rule in $folderAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+        if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted){throw 'Unexpected fresh transaction principal'}
+    }
+    $fileAcl=Get-Acl -LiteralPath $transactionFile
+    foreach($rule in $fileAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])){
+        if($rule.AccessControlType -eq 'Allow' -and $rule.IdentityReference.Value -notin $trusted){throw 'Unexpected fresh intent principal'}
+    }
+    $entries=@(Get-ChildItem -LiteralPath $transactionDir -Force)
+    if($entries.Count -ne 1 -or $entries[0].FullName -ne $transactionFile -or
+       $entries[0].Length -gt 1024 -or [IO.File]::ReadAllText($transactionFile) -cne $transactionRecord){throw 'Unrecognized fresh transaction: reviewed recovery required'}
+}
+function Clear-FreshTransaction {
+    Assert-FreshTransaction
+    [IO.File]::Delete($transactionFile)
+    [IO.Directory]::Delete($transactionDir,$false)
+}
+function Undo-FreshCommissioning {
+    Assert-FreshTransaction
+    # Validate every service before any mutation. A partial registration can
+    # still have LocalSystem as its account, but must remain disabled/stopped
+    # with the exact expected executable and no running process.
+    $remove=@()
+    foreach($name in $names){
+        $service=Get-CimInstance Win32_Service -Filter "Name='$name'" -OperationTimeoutSec 10
+        $key="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
+        if(-not $service){
+            # The provisioner's own catch may have just requested deletion.
+            # Wait only for that absence to settle; never delete a registry key.
+            $settle=[DateTime]::UtcNow.AddSeconds(15)
+            while(Test-Path -LiteralPath $key){
+                if([DateTime]::UtcNow -ge $settle){throw 'Unconfirmed service absence'}
+                Start-Sleep -Milliseconds 250
+                if(Get-CimInstance Win32_Service -Filter "Name='$name'" -OperationTimeoutSec 10){throw 'Unexpected service reappeared during recovery'}
+            }
+            continue
+        }
+        $image=if($name -eq 'GatewayCoreYarp'){ '"{0}"' -f (Join-Path $installed 'gateway\GatewayCoreYarp.exe') }
+            else{ '"{0}" "{1}"' -f (Join-Path $installed 'l4\L4Proxy.exe'),(Join-Path $state 'l4\config\l4.json') }
+        if($service.PathName -cne $image -or $service.StartName -notin @('LocalSystem',('NT SERVICE\'+$name)) -or
+           $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Unexpected service during fresh recovery'}
+        $remove+=@($name)
+    }
+    # Collect only the exact, empty commissioning layout; never recursively
+    # remove customer state, unknown files, or reparse-point trees.
+    $directories=@()
+    if(Test-Path -LiteralPath $state){
+        Assert-NoLinks $state
+        $allowed=@('','controller','controller\journal','controller\backup','controller\candidate','controller\secrets','controller\import',
+            'shared','gateway','gateway\config','gateway\secrets','gateway\state','l4','l4\config','l4\secrets','l4\state')
+        $pending=@($state)
+        while($pending.Count -gt 0){
+            $path=$pending[0]
+            $pending=@($pending | Select-Object -Skip 1)
+            $relative=$path.Substring($state.Length).TrimStart('\')
+            if($relative -cnotin $allowed){throw 'Unexpected fresh state directory'}
+            Assert-NoLinks $path
+            $directoryAcl=Get-Acl -LiteralPath $path
+            if(-not $directoryAcl.AreAccessRulesProtected -or $directoryAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted){throw 'Unexpected fresh state owner or protection'}
+            $directories+=@($path)
+            foreach($child in Get-ChildItem -LiteralPath $path -Force){
+                if(-not $child.PSIsContainer -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Nonempty or linked fresh state: reviewed recovery required'}
+                $pending+=@($child.FullName)
+            }
+        }
+    }
+    Assert-NoLinks $installed
+    if(Test-Path -LiteralPath $installed){Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'}
+    $sc=Join-Path $env:SystemRoot 'System32\sc.exe'
+    foreach($name in $remove){
+        & $sc delete $name | Out-Null
+        if($LASTEXITCODE -ne 0){throw 'Fresh service rollback refused'}
+    }
+    $deadline=[DateTime]::UtcNow.AddSeconds(30)
+    foreach($name in $names){
+        $key="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
+        do {
+            $remaining=Get-CimInstance Win32_Service -Filter "Name='$name'" -OperationTimeoutSec 10
+            if(-not $remaining -and -not (Test-Path -LiteralPath $key)){break}
+            if([DateTime]::UtcNow -ge $deadline){throw 'Fresh service removal unconfirmed'}
+            Start-Sleep -Milliseconds 250
+        } while($true)
+    }
+    foreach($path in @($directories | Sort-Object Length -Descending)){
+        Assert-NoLinks $path
+        [IO.Directory]::Delete($path,$false)
+    }
+    if(Test-Path -LiteralPath $installed){
+        Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
+        [IO.Directory]::Delete($installed,$true)
+    }
+    Assert-Fresh
+    Clear-FreshTransaction
+    [Console]::Error.WriteLine('ADC_WINDOWS_FRESH_ROLLBACK_PASS')
+}
 Assert-NoLinks $programFiles
-# Serialize cooperating fresh installers. An abandoned mutex is not an
-# authorization to resume; existing installation/state remains untouched.
+# Serialize cooperating fresh installers. An abandoned mutex alone never
+# authorizes recovery; the exact independently pinned intent must also match.
 $mutex=[Threading.Mutex]::new($false,'Global\GatewayCoreADC-FreshCommissioning')
 $locked=$false
 $scratch=$null
+$transactionActive=$false
+$transactionRecord=$null
+$abandoned=$false
 try{
-    try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true;throw 'Interrupted installation: reviewed recovery required'}
+    try{$locked=$mutex.WaitOne(0)}catch [Threading.AbandonedMutexException]{$locked=$true;$abandoned=$true}
     if(-not $locked){throw 'Installation lock held'}
-    if($commissioning){Assert-Fresh;$commissionStage='workspace'}
+    Assert-NoLinks $transactionDir
+    $hasTransaction=Test-Path -LiteralPath $transactionDir
+    if(($abandoned -and -not $hasTransaction) -or ($hasTransaction -and -not $commissioning)){throw 'Interrupted installation: reviewed recovery required'}
+    if($commissioning){
+        if(-not $hasTransaction){Assert-Fresh}
+        $transactionRecord='ADC_FRESH_V1 '+$SourceCommit+' '+$VerifierSha256.ToUpperInvariant()+' '+$ReleaseTrustSha256.ToUpperInvariant()+' '+$ProvisionSha256.ToUpperInvariant()
+        $commissionStage='workspace'
+    }
     $acl=[Security.AccessControl.DirectorySecurity]::new()
     $acl.SetAccessRuleProtection($true,$false)
     $acl.SetOwner([Security.Principal.SecurityIdentifier]::new('S-1-5-32-544'))
@@ -470,6 +588,18 @@ try{
     }else{
         $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
         Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576 'provision-script'
+        if($hasTransaction){Undo-FreshCommissioning}
+        Assert-Fresh
+        if(Test-Path -LiteralPath $transactionDir){throw 'Existing fresh transaction'}
+        [IO.Directory]::CreateDirectory($transactionDir,$acl)|Out-Null
+        $stream=[IO.FileStream]::new($transactionFile,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None,4096,[IO.FileOptions]::WriteThrough)
+        try{
+            $bytes=[Text.Encoding]::ASCII.GetBytes($transactionRecord)
+            $stream.Write($bytes,0,$bytes.Length)
+            $stream.Flush($true)
+        }finally{$stream.Dispose()}
+        Assert-FreshTransaction
+        $transactionActive=$true
         $commissionStage='publish'
         Invoke-Verified 'install-windows-adc' $Payload 'ADC_WINDOWS_RELEASE_INSTALLED'
         $commissionStage='verify-publication'
@@ -483,6 +613,8 @@ try{
             if(-not $service -or $service.StartName -ne ('NT SERVICE\'+$name) -or
                $service.State -ne 'Stopped' -or $service.StartMode -ne 'Disabled' -or $service.ProcessId -ne 0){throw 'Commissioned service is not disabled/stopped under its dedicated identity'}
         }
+        Clear-FreshTransaction
+        $transactionActive=$false
     }
 }catch{
     if($commissioning){
@@ -498,6 +630,13 @@ try{
             # Expose only the embedded script's line number, never raw child errors.
             $location=[regex]::Match($_.ScriptStackTrace,'(?im)Provision-Identities\.ps1: line ([0-9]{1,4})\s*$')
             if($location.Success){[Console]::Error.WriteLine('ADC_WINDOWS_PROVISION_LINE '+$location.Groups[1].Value)}
+        }
+        if($transactionActive){
+            try{Undo-FreshCommissioning}
+            catch{
+                [Console]::Error.WriteLine('ADC_WINDOWS_FRESH_RECOVERY_REQUIRED')
+                throw 'Fresh installation rollback unconfirmed: reviewed recovery required'
+            }
         }
     }
     throw

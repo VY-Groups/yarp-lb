@@ -204,9 +204,11 @@ internal static class AdcShippingOperator
 
     private static int RunUpgrade(string[] args,HostDocument cfg,AdcHostApproval approval,FleetQuorum quorum,Action requireLicense)
     {
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE policy");
         if(cfg.Management.InitialCredentials is not null)throw new InvalidDataException("Upgrade requires existing authenticated administration.");
         var a=approval.Read();var release=cfg.Upgrade!;
         var preparation=new AdcCustomerMigrationPreparation(cfg.BackupDirectory,args[3],quorum.Scope,approval);
+        Console.Error.WriteLine("ADC_UPGRADE_STAGE storage");
         var storage=AdcNativeUpgradeRuntime.Storage(cfg);
         var intent=new AdcUpgradeCoordinator.Intent(a.Transaction,a.Sequence,quorum.Scope,args[3],
             release.PreviousSource,release.TargetSource,a.Before,a.After);
@@ -233,9 +235,28 @@ internal static class AdcShippingOperator
         {
             Require();
             var grant=Parse<FleetConfigSignature.SignedV2>(Read(cfg.GrantFile,16384));
-            if(before.Identity!=a.Before||after.Identity!=a.After||grant.Sequence!=a.Sequence||
-                !AdcDeploymentAuthorization.Verify(cfg.SigningKeys,a.Transaction,cfg.Node,before,after,grant,DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
-                throw new InvalidOperationException("Exact unexpired signed upgrade configuration grant required.");
+            var now=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            if(before.Identity!=a.Before||after.Identity!=a.After)
+            {
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE grant-snapshot-mismatch");
+                throw new InvalidOperationException("Exact approved upgrade snapshot required.");
+            }
+            if(grant.Sequence!=a.Sequence)
+            {
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE grant-sequence-mismatch");
+                throw new InvalidOperationException("Exact approved upgrade sequence required.");
+            }
+            if(!FleetConfigSignature.ValidExpiration(grant.ExpiresUnixSeconds,now))
+            {
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE grant-window-refused");
+                throw new InvalidOperationException("Unexpired signed upgrade grant required.");
+            }
+            if(grant.ExpiresUnixSeconds-now<=30)Console.Error.WriteLine("ADC_UPGRADE_STAGE grant-window-low");
+            if(!AdcDeploymentAuthorization.Verify(cfg.SigningKeys,a.Transaction,cfg.Node,before,after,grant,now))
+            {
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE grant-signature-refused");
+                throw new InvalidOperationException("Signed upgrade configuration grant refused.");
+            }
             approval.RequireGatewayTransition(before,after);
         }
         var owned=new List<X509Certificate2>();
@@ -252,61 +273,131 @@ internal static class AdcShippingOperator
                 b.Identity==a.Before?beforeProbes:b.Identity==a.After?afterProbes:throw new InvalidDataException("Unapproved upgrade snapshot."),
                 management,GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4),
                 cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE runtime");
             var runtime=new AdcNativeUpgradeRuntime(release,cfg,approval,preparation,storage,Active,Candidate,Host,quorum.Scope,Require);
             var coordinator=new AdcUpgradeCoordinator(cfg.JournalDirectory,intent,runtime);
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE authority");
             Require();
-            var prior=new AdcDeploymentJournal(cfg.JournalDirectory).Read();
-            if(prior is not null&&(prior.Phase is not (AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack)||
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE history");
+            var history=new AdcDeploymentJournal(cfg.JournalDirectory);
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE history-upgrade-receipt");
+            var existing=coordinator.Read();
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE history-deployment-receipt");
+            var prior=history.Read();
+            var alreadyReconciled=existing is {Phase:AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack}&&
+                prior==AdcDeploymentJournal.UpgradeBaseline(existing);
+            if(!alreadyReconciled&&prior is not null&&(prior.Phase is not (AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack)||
                 prior.Sequence>=a.Sequence||(prior.Phase==AdcDeploymentJournal.Phase.Committed?prior.After:prior.Before)!=a.Before))
+            {
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE history-baseline-refused");
                 throw new InvalidOperationException("Previous deployment is unresolved or differs from the approved baseline.");
+            }
+            int ReportTerminal(AdcUpgradeCoordinator.Receipt terminal)
+            {
+                requireLicense();
+                if(coordinator.Read()!=terminal||history.Read()!=AdcDeploymentJournal.UpgradeBaseline(terminal))
+                    throw new InvalidOperationException("Exact durable upgrade and deployment history required.");
+                fence.RequireReleasedUpgrade(terminal);
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-fence-released");
+                Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+terminal.Phase.ToString().ToUpperInvariant());
+                return terminal.Phase==AdcUpgradeCoordinator.Phase.Committed||args[1] is "recover-upgrade" or "recover-upgrade-after-reboot"?0:78;
+            }
             if(args[1]=="prepare-upgrade")
             {
                 if(coordinator.Read() is not null)throw new InvalidOperationException("Upgrade already dispatched.");
                 var before=Active();var after=Candidate();
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE grant");
                 VerifyGrant(before,after);
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE verify-pair");
                 runtime.VerifyWorkerAndPair();
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE observe-previous");
                 var observed=runtime.Observe();
                 if(observed.Source!=release.PreviousSource||observed.Configuration!=a.Before||!observed.GatewayReady||!observed.L4Ready)
                     throw new InvalidOperationException("Healthy previous release required.");
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE validate-candidate");
                 Host(after).ValidateShippingConfigurations(after);
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE prepare-backup");
                 preparation.Prepare(before,()=>VerifyGrant(Active(),Candidate()));
                 Console.WriteLine("ADC_TWO_VERSION_UPGRADE_PREPARED");return 0;
             }
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE prepared-archive");
             preparation.RequirePrepared();
-            var existing=coordinator.Read();
+            if(args[1]=="verify-upgrade-reboot")
+            {
+                if(!alreadyReconciled||existing is null||!release.GatewayBoot||!release.L4Boot)
+                    throw new InvalidOperationException("Reconciled terminal upgrade with both automatic startup policies required.");
+                fence.RequireReleasedUpgrade(existing);
+                var boot=coordinator.VerifyAfterReboot();
+                fence.RequireReleasedUpgrade(existing);
+                if(history.Read()!=prior)throw new InvalidOperationException("Deployment history changed during reboot proof.");
+                Console.WriteLine("ADC_UPGRADE_POST_REBOOT_VERIFIED previous="+boot.Previous+" current="+boot.Current);
+                return 0;
+            }
+            if(args[1]=="recover-upgrade-after-reboot")
+            {
+                // Must have a durable dispatch intent from an earlier OS
+                // boot, not merely a service restart or a fabricated PID.
+                _=coordinator.RequireChangedBoot();
+            }
             if(existing is {Phase:AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack})
             {
-                if(args[1]!="recover-upgrade")throw new InvalidOperationException("Upgrade already terminal.");
-                requireLicense();fence.CompleteUpgrade(existing);
-                Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+existing.Phase.ToString().ToUpperInvariant());return 0;
+                if(args[1] is not ("recover-upgrade" or "recover-upgrade-after-reboot"))throw new InvalidOperationException("Upgrade already terminal.");
+                requireLicense();
+                if(!alreadyReconciled)
+                {
+                    fence.Acquire(recoveryOnly:true);acquired=true;
+                    Require();history.ReconcileUpgrade(existing,Require);
+                }
+                fence.CompleteUpgradeWithRecovery(existing);acquired=false;
+                return ReportTerminal(existing);
             }
             if(args[1]=="upgrade")
             {
                 if(existing is not null)throw new InvalidOperationException("Interrupted upgrade requires recovery.");
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE dispatch-grant");
                 VerifyGrant(Active(),Candidate());
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE dispatch-pair");
                 runtime.VerifyWorkerAndPair();
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE dispatch-candidate");
                 Host(Candidate()).ValidateShippingConfigurations(Candidate());
             }
-            fence.Acquire(recoveryOnly:args[1]=="recover-upgrade");acquired=true;
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE dispatch-fence");
+            fence.Acquire(recoveryOnly:args[1] is "recover-upgrade" or "recover-upgrade-after-reboot");acquired=true;
+            Console.Error.WriteLine("ADC_UPGRADE_STAGE dispatch-fence-held");
             try
             {
                 Require();
                 AdcUpgradeCoordinator.Receipt terminal;
                 if(args[1]=="upgrade")
                 {
+                    Console.Error.WriteLine("ADC_UPGRADE_STAGE fenced-grant");
                     VerifyGrant(Active(),Candidate());
+                    Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-run");
                     terminal=coordinator.Run();
                 }
                 else terminal=existing is null?coordinator.RecoverUndispatched():coordinator.Recover();
-                Require();fence.CompleteUpgrade(terminal);acquired=false;
-                Console.WriteLine("ADC_TWO_VERSION_UPGRADE_"+terminal.Phase.ToString().ToUpperInvariant());
-                return terminal.Phase==AdcUpgradeCoordinator.Phase.Committed||args[1]=="recover-upgrade"?0:78;
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-reconcile");
+                Require();history.ReconcileUpgrade(terminal,Require);
+                Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-fence-release");
+                Require();fence.CompleteUpgradeWithRecovery(terminal);acquired=false;
+                return ReportTerminal(terminal);
             }
             catch
             {
                 var terminal=coordinator.Read();
                 if(terminal is {Phase:AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack})
-                {requireLicense();fence.CompleteUpgrade(terminal);acquired=false;}
+                {
+                    requireLicense();
+                    if(history.Read()!=AdcDeploymentJournal.UpgradeBaseline(terminal))
+                    {
+                        Require();history.ReconcileUpgrade(terminal,Require);
+                    }
+                    Console.Error.WriteLine("ADC_UPGRADE_STAGE transaction-completion-recovery");
+                    fence.CompleteUpgradeWithRecovery(terminal);acquired=false;
+                    // Do not discard a successfully reconciled, immutable
+                    // completion by rethrowing a lost-response exception.
+                    return ReportTerminal(terminal);
+                }
                 throw;
             }
         }
@@ -315,10 +406,11 @@ internal static class AdcShippingOperator
 
     internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false,Action? requireLicense=null,Func<bool>? activationMayProceed=null)
     {
-        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration" or "prepare-upgrade" or "upgrade" or "recover-upgrade"))
+        if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration" or "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot"))
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
+        if(args[1]=="activate")AdcInitialTiming.Mark("read-policy");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
-        var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade";
+        var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot";
         if(upgrade?(!requireProvisioned||requireLicense is null||cfg.Upgrade is null||cfg.Purpose!="two-version-upgrade"):cfg.Upgrade is not null)
             throw new InvalidDataException("Dedicated licensed two-version upgrade policy required.");
         var health=args[1]=="health";
@@ -362,6 +454,7 @@ internal static class AdcShippingOperator
             if(probe is null)throw new InvalidDataException("Missing protected probe.");
             if(probe.Root is not null)inputs.Add(probe.Root.Path);
         }
+        if(activation)AdcInitialTiming.Mark("validate-host-layout");
         if(boot)AdcInitialTiming.Mark("boot-policy-layout");
         AdcHostPathLayout.Validate(Paths(cfg.Active),Paths(cfg.Candidate),inputs,
             [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory]);
@@ -387,8 +480,10 @@ internal static class AdcShippingOperator
             var gatewayPin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
             var l4Pin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
             committedOnlyRecovery=args[1]=="recover-activation"&&(gatewayPin!=cfg.GatewayService||l4Pin!=cfg.L4Service);
+            if(activation)AdcInitialTiming.Mark("inspect-service-pins");
             var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30),
                 requireProvisioned?quorum.Scope:null);
+            if(activation)AdcInitialTiming.Mark("inspect-active-storage");
             if(boot)AdcInitialTiming.Mark("boot-storage");
             provisioned=new(cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,
                 identities.Gateway,identities.L4);
@@ -483,6 +578,8 @@ internal static class AdcShippingOperator
             }
             if(activation)
             {
+                AdcInitialTiming.Mark("verify-activation-grant");
+                if(boot)AdcInitialTiming.Mark("boot-history");
                 // Fresh activation consumes its own exact signed transaction;
                 // no prior live deployment journal may exist.
                 if(new AdcDeploymentJournal(cfg.JournalDirectory).Read() is not null)
@@ -500,6 +597,7 @@ internal static class AdcShippingOperator
                         throw new InvalidDataException("Initial activation grant refused.");
                     beforeProbes.RequireCoverage(before.Plan);
                 }
+                if(boot)AdcInitialTiming.Mark("boot-receipt-context");
                 var initial=new AdcInitialActivation(cfg.LockDirectory,args[3],quorum.Scope,approval,new AdcRaftFence(quorum),
                     require=>new AdcNativeHostLifecycle(new AdcActivationHostPolicy(approval,require,beforeProbes,management,
                         GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4),cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),

@@ -192,6 +192,71 @@ internal sealed class AdcDeploymentJournal
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
 
+    // Import only the exact durable release-bound terminal evidence from
+    // the upgrade coordinator. Caller holds the host lock and original
+    // fence until reconciliation and its remote completion are durable.
+    internal static State UpgradeBaseline(AdcUpgradeCoordinator.Receipt receipt)
+    {
+        var i=receipt.Intent;
+        var committed=receipt.Phase==AdcUpgradeCoordinator.Phase.Committed;
+        if(receipt.Schema is not (1 or 2)||(receipt.Schema==2&&!FleetRolloutJournal.IsDigest(receipt.DispatchBootIdentity))||receipt.Phase is not (AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack)||
+            receipt.Evidence is not {GatewayReady:true,L4Ready:true} observed||
+            observed.Source!=(committed?i.TargetSource:i.PreviousSource)||
+            observed.Configuration!=(committed?i.After:i.Before)||
+            i.PreviousSource==i.TargetSource||
+            new[]{i.PreviousSource,i.TargetSource}.Any(s=>s is not {Length:40}||s.Any(c=>c is not (>= 'a' and <= 'f' or >= '0' and <= '9'))))
+            throw new InvalidDataException("Exact release-bound terminal upgrade evidence required.");
+        var schema=i.Before.GatewayListenerSettingsSha256 is not null&&i.After.GatewayListenerSettingsSha256 is not null?3:2;
+        var state=new State(schema,i.Transaction,i.Sequence,committed?Phase.Committed:Phase.RolledBack,
+            i.Before,i.After,new(observed.Configuration,true,true));
+        Validate(state);
+        return state;
+    }
+    internal void ReconcileUpgrade(AdcUpgradeCoordinator.Receipt receipt,Action requireAuthority)
+    {
+        var next=UpgradeBaseline(receipt);
+        using var held=Lock();
+        requireAuthority();
+        var prior=ReadLocked();
+        if(prior==next)return;
+        if(prior is not null&&(!Terminal(prior.Phase)||prior.Sequence>=next.Sequence||
+            prior.Transaction==next.Transaction||prior.Evidence?.Snapshot!=next.Before))
+            throw new InvalidOperationException("Upgrade conflicts with durable deployment history.");
+        // Preserve the previous verified journal verbatim as an immutable
+        // audit checkpoint before publishing the next baseline. A retry
+        // may reuse only the same archived bytes, never overwrite them.
+        if(prior is not null)
+        {
+            var history=Path.Combine(directory,"adc-pre-upgrade-"+next.Transaction+".json");
+            CheckFile(history);
+            var bytes=File.ReadAllBytes(path);
+            if(Path.Exists(history))
+            {
+                if(!File.ReadAllBytes(history).AsSpan().SequenceEqual(bytes))
+                    throw new InvalidDataException("Prior deployment archive differs.");
+            }
+            else
+            {
+                var temp=Path.Combine(directory,".adc-history-"+Guid.NewGuid().ToString("N"));
+                try
+                {
+                    var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                    if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                    using(var stream=new FileStream(temp,options)){stream.Write(bytes);stream.Flush(true);}
+                    CheckFile(temp);requireAuthority();
+                    AdcDurablePublication.Publish(temp,history,overwrite:false);
+                    CheckFile(history);
+                    if(!File.ReadAllBytes(history).AsSpan().SequenceEqual(bytes))
+                        throw new InvalidDataException("Prior deployment archive readback differs.");
+                }
+                finally{if(File.Exists(temp))File.Delete(temp);}
+            }
+        }
+        requireAuthority();
+        WriteLocked(next);
+        if(ReadLocked()!=next)throw new InvalidDataException("Reconciled upgrade history differs.");
+    }
+
     // Begin pins both exact configuration identities and the approved route
     // revision before any side effect. A legacy migration cannot use this path.
     internal State Begin(string transaction, long sequence, AdcListenerPlan current, AdcListenerPlan candidate,
