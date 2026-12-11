@@ -73,8 +73,8 @@ response. No credentials or connection strings are returned.
 
 PING proves current connectivity, not capacity or successful persistence
 assignment; real signed HTTP/TCP/UDP binding/rollback acceptance remains
-mandatory. Shipping schema enrollment and use of the new L4 proof in the
-signed coordinator remain separate integration gates.
+mandatory. The dedicated shipping operator below now consumes this proof; signed
+legacy history enrollment and real native traffic acceptance remain separate gates.
 
 
 ## Dedicated licensed shipping rotation candidate

@@ -24,6 +24,18 @@ internal static class AdcHostPathLayoutTests
         var input=Path.Combine(root,"secrets","policy.json");
         var state=Path.Combine(root,"journal");
         AdcHostPathLayout.Validate(active,candidate,[input],[state,state,state]);
+        var rotationActive=active.Concat(new[]{"gateway-authority.json","gateway-authority.sha256","l4-authority.json","l4-authority.sha256"}
+            .Select(x=>Path.Combine(root,"active",x))).ToArray();
+        var rotationCandidate=candidate.Concat(new[]{"gateway-authority.json","l4-authority.json"}
+            .Select(x=>Path.Combine(root,"candidate",x))).ToArray();
+        AdcHostPathLayout.Validate(rotationActive,rotationCandidate,[input],[state],persistence:true);
+        Reject(()=>AdcHostPathLayout.Validate(rotationActive,rotationCandidate,[input],[state]),"legacy layout refuses additional authority files");
+        Reject(()=>AdcHostPathLayout.Validate(rotationActive,rotationCandidate[..^1],[input],[state],persistence:true),"partial candidate authority refused");
+        var aliasAuthority=(string[])rotationCandidate.Clone();
+        aliasAuthority[^1]=rotationActive[^1];
+        Reject(()=>AdcHostPathLayout.Validate(rotationActive,aliasAuthority,[input],[state],persistence:true),"candidate authority aliases active pin");
+        Reject(()=>AdcHostPathLayout.Validate(rotationActive,rotationCandidate,[rotationCandidate[^1]],[state],persistence:true),"authority candidate aliases control input");
+        Reject(()=>AdcHostPathLayout.Validate(rotationActive,rotationCandidate,[input],[Path.Combine(root,"candidate")],persistence:true),"authority candidate overlaps journal storage");
         var overlap=(string[])candidate.Clone();
         overlap[0]=active[0];
         Reject(()=>AdcHostPathLayout.Validate(active,overlap,[input],[state]),"active candidate path alias refused");
