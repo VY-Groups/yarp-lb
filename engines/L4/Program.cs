@@ -67,7 +67,7 @@ foreach (var listener in listeners)
         ((listener.UdpProbePayload is null) != (listener.UdpProbeExpectedResponse is null)) ||
         (listener.UdpProbePayload is { } probePayload && Encoding.UTF8.GetByteCount(probePayload) is < 1 or > 512) ||
         (listener.UdpProbeExpectedResponse is { } probeResponse && Encoding.UTF8.GetByteCount(probeResponse) is < 1 or > 512) ||
-        listener.BalancingPolicy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedLeastConnections") ||
+        listener.BalancingPolicy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "WeightedLeastConnections") ||
         (config.Udp.Contains(listener) && listener.BalancingPolicy == "WeightedLeastConnections") ||
         listener.Backends.Any(b => b.Weight is < 1 or > 100 || b.Port is < 1 or > 65535 ||
             !IPAddress.TryParse(b.Host, out var ip) ||
@@ -325,9 +325,11 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
     }
 }
 
-static int WeightedIndex(int[] weights, long cursor)
+static int WeightedIndex(int[] weights, long cursor, bool random = false)
 {
-    var ticket = (int)((ulong)cursor % (ulong)weights.Sum());
+    var total = weights.Sum();
+    var ticket = random ? System.Security.Cryptography.RandomNumberGenerator.GetInt32(total)
+        : (int)(unchecked((ulong)cursor) % (ulong)total);
     for (var i = 0; i < weights.Length; i++)
     {
         if (ticket < weights[i]) return i;
@@ -337,8 +339,8 @@ static int WeightedIndex(int[] weights, long cursor)
 }
 static TcpTarget[] OrderTcpCandidates(TcpTarget[] candidates, string policy, long cursor)
 {
-    var start = policy == "WeightedRoundRobin"
-        ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), cursor)
+    var start = policy is "WeightedRoundRobin" or "WeightedRandom"
+        ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), cursor, policy == "WeightedRandom")
         : (int)((ulong)cursor % (ulong)candidates.Length);
     var ordered = Enumerable.Range(0, candidates.Length)
         .Select(i => candidates[(start + i) % candidates.Length]);
@@ -439,8 +441,8 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
             if (session is null && sessions.Count < cfg.UdpMaxSessions && candidates.Length != 0)
             {
                 var ticket = Interlocked.Increment(ref cursor);
-                var index = cfg.BalancingPolicy == "WeightedRoundRobin"
-                    ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), ticket)
+                var index = cfg.BalancingPolicy is "WeightedRoundRobin" or "WeightedRandom"
+                    ? WeightedIndex(candidates.Select(t => t.Backend.Weight).ToArray(), ticket, cfg.BalancingPolicy == "WeightedRandom")
                     : (int)((ulong)ticket % (ulong)candidates.Length);
                 var selected = candidates[index].Backend;
                 var peer = new UdpClient(AddressFamily.InterNetwork);
