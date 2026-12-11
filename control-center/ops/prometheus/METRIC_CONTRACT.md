@@ -25,6 +25,10 @@ yarp_control_http_duration_seconds_sum
 yarp_control_http_inflight_requests
 yarp_control_http_requests_total
 yarp_control_http_responses_total
+yarp_control_persistence_admission_cancelled_total
+yarp_control_persistence_admission_inflight
+yarp_control_persistence_admission_limit
+yarp_control_persistence_admission_rejected_total
 yarp_control_process_working_set_bytes
 yarp_logging_dropped_high_priority_total
 yarp_logging_dropped_low_priority_total
@@ -48,6 +52,10 @@ yarp_peer_sync_publish_in_flight
 - `yarp_control_http_duration_seconds_bucket`
 - `yarp_control_http_duration_seconds_count`
 - `yarp_control_http_duration_seconds_sum`
+- `yarp_control_persistence_admission_cancelled_total`
+- `yarp_control_persistence_admission_inflight`
+- `yarp_control_persistence_admission_limit`
+- `yarp_control_persistence_admission_rejected_total`
 - `yarp_control_process_working_set_bytes`
 - `yarp_control_gc_heap_bytes`
 - `yarp_control_gc_collections_total`
@@ -125,6 +133,16 @@ annotations, and the no-event case are covered by the synthetic promtool test.
 Successful rule tests validate expression behavior only; they do not establish
 that a deployed Alertmanager has an approved receiver or that notifications
 reach an operator.
+
+HTTP shared persistence admission is process-local, with no dynamic labels.
+The limit is 64 while the protected authority is configured and zero otherwise.
+The in-flight gauge measures reserved Redis lookup slots, not active HTTP
+connections or a fleet-wide quota. The rejected counter increases only when
+all local slots are occupied. The cancelled counter counts reserved operations
+completing after request cancellation is observed; cancellation does not release
+an unfinished Redis operation early. Counters reset on restart. All four series
+are exported as zero when the authority is disabled. They contain no credentials,
+client identifiers, cluster identifiers, or persistence keys.
 
 ### Explicit external-exporter series
 - `up`
