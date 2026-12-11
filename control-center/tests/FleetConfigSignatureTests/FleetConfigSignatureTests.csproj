@@ -19,6 +19,7 @@
     <Compile Include="../../AdcHostPathLayout.cs" Link="AdcHostPathLayout.cs" />
     <Compile Include="../../AdcProvisionedActiveStorage.cs" Link="AdcProvisionedActiveStorage.cs" />
     <Compile Include="../../AdcCommissioningImport.cs" Link="AdcCommissioningImport.cs" />
+    <Compile Include="../../AdcManagedPersistenceAuthority.cs" Link="AdcManagedPersistenceAuthority.cs" />
     <Compile Include="../../AdcFenceLifecycle.cs" Link="AdcFenceLifecycle.cs" />
     <Compile Include="../../AdcInitialActivation.cs" Link="AdcInitialActivation.cs" />
     <Compile Include="../../AdcBootConfiguration.cs" Link="AdcBootConfiguration.cs" />

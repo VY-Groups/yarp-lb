@@ -1,0 +1,29 @@
+# Managed Linux distributed persistence authority (Phase 3 candidate)
+
+The offline import is a separate, no-overwrite operation, not a signed deployment
+or an installer activation. Stop both commissioned native services before import.
+Use the independently approved uppercase SHA-256 digest of the exact settings
+bytes, not a digest computed from an untrusted staging file by the import process.
+The controller-private directory is `/var/lib/gatewaycore-adc/controller/persistence-import`
+(root-owned, mode 0700), with exactly one `gateway.json` or `l4.json` input
+(root-owned, mode 0600, no links).
+
+Run the installed, independently release-verified Gateway executable with
+`--adc-import-persistence gateway APPROVED_SHA256` or
+`--adc-import-persistence l4 APPROVED_SHA256` as root. The importer verifies
+the digest, rejects duplicate JSON fields, creates the fixed role-specific
+`config/persistence.json` and `config/persistence.sha256` files root-owned
+and mode 0640 with the respective role group, then verifies exact readback.
+Do not put Redis credentials in the signed routing configuration, service
+environment, command line or logs. The existing role-specific JSON format and
+runtime checks for TLS authentication, required policy, lifetime, capacity and
+snapshot binding remain mandatory. Staging credentials remain controller-private
+and must be handled according to the site's credential retention procedure.
+
+Managed Linux uses the fixed pair and refuses environment overrides, an incomplete
+pair or an invalid pin. A completely absent pair is opt-out; existing required-policy
+refusal still applies. The controller must reconcile a partial import after a crash
+offline; do not overwrite or automatically delete existing authority files.
+No live rotation, installer integration, Windows role provisioning, signed
+authority-changing transaction, or real Redis recovery under the signed
+coordinator is claimed in this increment.
