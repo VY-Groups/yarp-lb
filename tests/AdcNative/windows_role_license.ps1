@@ -179,6 +179,43 @@ try{
     MustUncommissioned
     Commission $verifierPin $trustPin ('0'*64) 'Independent release authority digest mismatch'
     MustUncommissioned
+    # Independently pin a disposable copy that fails only AFTER the actual
+    # identity/storage provisioner has completed on the signed release.
+    $originalProvision=$provision
+    $provision=Join-Path $fixture 'provision-failure.ps1'
+    try{
+        $originalText=[IO.File]::ReadAllText($originalProvision)
+        $anchor='[AdcVirtualServiceAccount]::Assign($entry.Name)'
+        Must ($originalText.IndexOf($anchor,[StringComparison]::Ordinal) -ge 0 -and
+            $originalText.IndexOf($anchor,[StringComparison]::Ordinal) -eq $originalText.LastIndexOf($anchor,[StringComparison]::Ordinal)) 'Provisioning fault anchor changed'
+        $partial=$originalText.Replace($anchor,($anchor+[Environment]::NewLine+"        throw 'ADC disposable partial service failure'"))
+        [IO.File]::WriteAllText($provision,$partial,[Text.UTF8Encoding]::new($false))
+        Commission $verifierPin $trustPin (Get-FileHash -LiteralPath $provision -Algorithm SHA256).Hash 'ADC disposable partial service failure'
+        MustUncommissioned
+        Must (-not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'GatewayCoreADC-fresh-transaction'))) 'Partial recovery intent not cleared'
+        Write-Output 'ADC_WINDOWS_PARTIAL_SERVICE_ROLLBACK_PASS'
+        [IO.File]::WriteAllText($provision,($originalText+[Environment]::NewLine+"throw 'ADC disposable provisioning failure'"+[Environment]::NewLine),[Text.UTF8Encoding]::new($false))
+        $faultPin=(Get-FileHash -LiteralPath $provision -Algorithm SHA256).Hash
+        Commission $verifierPin $trustPin $faultPin 'ADC disposable provisioning failure'
+        MustUncommissioned
+        Must (-not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'GatewayCoreADC-fresh-transaction'))) 'Fresh recovery intent not cleared'
+    }finally{
+        Remove-Item -LiteralPath $provision -Force
+        $provision=$originalProvision
+    }
+    New-Item -ItemType Directory -Path $root|Out-Null
+    $existingSentinel=Join-Path $root 'preexisting-fixture'
+    [IO.File]::WriteAllText($existingSentinel,'preserve-existing')
+    try{
+        Commission $verifierPin $trustPin $provisionPin 'Existing installation or state: reviewed migration required'
+        Must ([IO.File]::ReadAllText($existingSentinel) -ceq 'preserve-existing') 'Existing state changed during refusal'
+        Must (-not (Test-Path -LiteralPath $install)) 'Existing state refusal published package'
+    }finally{
+        Remove-Item -LiteralPath $existingSentinel -Force
+        [IO.Directory]::Delete($root,$false)
+    }
+    MustUncommissioned
+    Write-Output 'ADC_WINDOWS_FRESH_PROVISION_FAILURE_ROLLBACK_PASS'
     try{
         [IO.File]::WriteAllText($manifest,'invalid manifest')
         Commission $verifierPin $trustPin $provisionPin 'Independent package verification failed'
@@ -335,6 +372,7 @@ try{
         $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
         Must ($service.StartName -eq ('NT SERVICE\'+$name) -and $service.State -eq 'Stopped' -and $service.StartMode -eq 'Disabled' -and $service.ProcessId -eq 0) 'Commissioning activated a service'
     }
+    Write-Output 'ADC_WINDOWS_FRESH_PROVISION_FAILURE_RETRY_PASS'
     Write-Output 'ADC_WINDOWS_SIGNED_FRESH_PUBLICATION_PASS'
     Write-Output 'ADC_WINDOWS_SIGNED_COMMISSIONING_PASS'
     $backupParent=Join-Path $fixture 'rollback-releases'
