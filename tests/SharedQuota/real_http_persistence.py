@@ -8,6 +8,8 @@ import json
 import os
 import pathlib
 import secrets
+import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -77,6 +79,69 @@ def traffic(node,peer="127.0.0.1",expected=200):
         check(res.status==expected,"Unexpected HTTPS persistence status: "+str(res.status))
         return body
     finally: conn.close()
+
+def admission_metrics(node):
+    raw,_=request(node.port,"/gateway/metrics")
+    prefix="yarp_control_persistence_admission_"
+    return {name[len(prefix):]:int(value) for name,value in
+            (line.split() for line in raw.decode().splitlines() if line.startswith(prefix))}
+
+def live_admission(node,redis,selected,peer):
+    # Establish trusted TLS sessions before the short authority stall. No
+    # production timeout, test hook or admission configuration is changed.
+    ctx=ssl.create_default_context(cafile=node.tls[1])
+    clients=[]
+    paused=False
+    try:
+        for _ in range(65):
+            conn=http.client.HTTPSConnection("127.0.0.1",node.tls_port,timeout=8,
+                source_address=(peer,0),context=ctx)
+            clients.append(conn)
+            conn.connect()
+        before=admission_metrics(node)
+        check(before["limit"]==64 and before["inflight"]==0,"Unexpected initial admission state")
+        redis.send_signal(signal.SIGSTOP)
+        paused=True
+        deadline=time.monotonic()+2.5
+        for conn in clients[:64]:
+            conn.request("GET","/shared",headers={"Connection":"close"})
+        while admission_metrics(node)["inflight"]!=64:
+            check(time.monotonic()<deadline,"Live requests did not occupy all 64 slots")
+            time.sleep(.01)
+        overflow=clients[64]
+        overflow.request("GET","/shared",headers={"Connection":"close"})
+        response=overflow.getresponse()
+        response.read()
+        check(response.status==503,"Saturated HTTP admission did not refuse")
+        full=admission_metrics(node)
+        check(full["inflight"]==64 and full["rejected_total"]==before["rejected_total"]+1,
+            "Refusal was not caused by 64 occupied slots")
+        body,_=request(node.port,"/work/ordinary")
+        check(body in (b"a",b"b"),"Unrelated traffic blocked during persistence saturation")
+        # Disconnect an admitted client without releasing its still-pending
+        # Redis work. Release the authority before its production timeout.
+        clients[0].sock.shutdown(socket.SHUT_RDWR)
+        clients[0].close()
+        check(admission_metrics(node)["inflight"]==64,"Cancellation released unfinished Redis work")
+        check(time.monotonic()<deadline,"Authority stall exceeded test budget")
+        redis.send_signal(signal.SIGCONT)
+        paused=False
+        for conn in clients[1:64]:
+            response=conn.getresponse()
+            check(response.status==200 and response.read()==selected,
+                "Admitted client failed or changed origin after authority release")
+        deadline=time.monotonic()+5
+        while True:
+            final=admission_metrics(node)
+            if final["inflight"]==0 and final["cancelled_total"]>before["cancelled_total"]: break
+            check(time.monotonic()<deadline,"Admission did not recover or cancellation was not observed")
+            time.sleep(.05)
+        check(final["rejected_total"]==before["rejected_total"]+1,"Unexpected additional saturation")
+        check(traffic(node,peer)==selected,"Recovered slot failed existing binding")
+        print("ADC_HTTP_SHARED_PERSISTENCE_LIVE_ADMISSION_SATURATION_CANCEL_RECOVERY_PASS")
+    finally:
+        if paused: redis.send_signal(signal.SIGCONT)
+        for conn in clients: conn.close()
 
 def main():
     check(sys.platform.startswith("linux") and os.environ.get("RUNNER_ENVIRONMENT")=="github-hosted",
@@ -223,10 +288,14 @@ def main():
                 if int(tm[0])*1000+int(tm[1])//1000>initial+500: break
                 check(time.monotonic()<deadline,"Redis expiry deadline")
                 time.sleep(.25)
-            check(traffic(nodes[1],"127.0.0.2") in (b"a",b"b"),"Expired entry did not release capacity")
+            replacement=traffic(nodes[1],"127.0.0.2")
+            check(replacement in (b"a",b"b"),"Expired entry did not release capacity")
             traffic(nodes[0],expected=503)
             check(cli("ZCARD",keys[0])=="1","Shared capacity violated")
             print("ADC_HTTP_SHARED_PERSISTENCE_TWO_GATEWAY_RESTART_PARTITION_EXPIRY_PASS")
+            live_admission(nodes[1],redis,replacement,"127.0.0.2")
+            check(traffic(nodes[0],"127.0.0.2")==replacement,"Peer gateway binding changed after saturation")
+            check(cli("ZCARD",keys[0])=="1","Live saturation violated shared table capacity")
         finally:
             for node in nodes: node.stop()
             stop(redis)

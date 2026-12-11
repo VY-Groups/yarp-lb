@@ -28,6 +28,7 @@ internal sealed class DistributedHttpPersistence : IDisposable
     private readonly ConnectionMultiplexer connection;
     private readonly BoundedDistributedPersistence store;
     private readonly HttpPersistenceAdmission admission = new();
+    internal HttpPersistenceAdmission Admission => admission;
     private readonly byte[] secret;
     private readonly string clusterId, clusterPin, scope;
     private readonly ConditionalWeakTable<ClusterConfig, Match> matches = new();

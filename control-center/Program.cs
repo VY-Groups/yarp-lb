@@ -1201,6 +1201,20 @@ app.MapGet("/gateway/metrics", (HttpContext ctx) =>
         (ctx.Connection.RemoteIpAddress is not { } address || !IPAddress.IsLoopback(address)))
         return (IResult)Results.StatusCode(403);
     var output = new StringBuilder();
+    // Process-local shared-persistence admission only; no client or cluster labels.
+    var persistenceAdmission = distributedHttpPersistence?.Admission;
+    output.AppendLine("# HELP yarp_control_persistence_admission_limit Maximum concurrent local HTTP shared persistence lookups; zero when disabled");
+    output.AppendLine("# TYPE yarp_control_persistence_admission_limit gauge");
+    output.Append("yarp_control_persistence_admission_limit ").Append(persistenceAdmission is null ? 0 : HttpPersistenceAdmission.Limit).Append('\n');
+    output.AppendLine("# HELP yarp_control_persistence_admission_inflight Current reserved local HTTP shared persistence lookup slots");
+    output.AppendLine("# TYPE yarp_control_persistence_admission_inflight gauge");
+    output.Append("yarp_control_persistence_admission_inflight ").Append(persistenceAdmission?.InFlight ?? 0).Append('\n');
+    output.AppendLine("# HELP yarp_control_persistence_admission_rejected_total Local shared persistence lookups refused because all slots were occupied");
+    output.AppendLine("# TYPE yarp_control_persistence_admission_rejected_total counter");
+    output.Append("yarp_control_persistence_admission_rejected_total ").Append(persistenceAdmission?.Rejected ?? 0).Append('\n');
+    output.AppendLine("# HELP yarp_control_persistence_admission_cancelled_total Reserved lookups completing after request cancellation was observed");
+    output.AppendLine("# TYPE yarp_control_persistence_admission_cancelled_total counter");
+    output.Append("yarp_control_persistence_admission_cancelled_total ").Append(persistenceAdmission?.Cancelled ?? 0).Append('\n');
     output.AppendLine("# HELP yarp_control_http_requests_total Non-admin HTTP requests observed by this process");
     output.AppendLine("# TYPE yarp_control_http_requests_total counter");
     output.Append("yarp_control_http_requests_total ").Append(Interlocked.Read(ref requestsTotal)).Append('\n');
