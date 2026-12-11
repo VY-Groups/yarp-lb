@@ -134,7 +134,7 @@ function adcServiceMap() {
         const group = Object.prototype.hasOwnProperty.call(data.clusters, groupId) ? data.clusters[groupId] : null;
         const groupMembers = members.filter(d => d.cid === groupId);
         const servers = groupMembers.map(d => `<li><strong>${esc(d.did)}</strong><span class="mono">${esc(d.address)}</span><span class="chip">${d.enabled ? esc(d.trafficState) : 'Disabled'} · weight ${esc(d.weight)} · ${esc(d.trafficRole)}</span>${canEdit ? `<div class="adc-map-actions">${actionBtn('Edit member', 'dest-edit', d.cid + '::' + d.did)} ${d.enabled ? actionBtn(d.trafficState === 'draining' ? 'Resume member (draft)' : 'Drain member (draft)', 'dest-drain', d.cid + '::' + d.did) : ''} ${actionBtn(d.enabled ? 'Disable member (draft)' : 'Enable member (draft)', 'dest-toggle', d.cid + '::' + d.did)}</div>` : ''}</li>`).join('');
-        services.push(`<article class="adc-service" data-adc-row><div><strong>${esc(id)}</strong><div class="subtle">${esc((route.Match?.Hosts || []).join(', ') || 'Any host')}</div><div class="mono">${esc(route.Match?.Path || 'Any path')}</div><div class="subtle">Listener reference: ${esc(route.Metadata?.['ADC.VirtualServer.Id'] || 'Default listener')}</div>${canEdit ? `<div class="adc-map-actions">${actionBtn('Edit route', 'route-edit', id)} ${actionBtn('Bind listener', 'route-bind-socket', id)} ${actionBtn('Route policy', 'route-access', id)}</div>` : ''}</div><div><strong>${esc(groupId || 'Missing group')}</strong><div class="subtle">${group ? esc(group.LoadBalancingPolicy || 'Default') : 'Unresolved group reference'}</div><div class="subtle">${group ? groupMembers.length + ' configured members' : 'Resolve before approval'}</div>${group && canEdit ? `<div class="adc-map-actions">${actionBtn('Edit group', 'cluster-edit', groupId)} ${actionBtn('Health monitor', 'monitor-edit', groupId)} ${actionBtn('Persistence', 'persistence-edit', groupId)}</div>` : ''}</div><div><ul class="adc-members">${servers || '<li>No configured destinations</li>'}</ul></div></article>`);
+        services.push(`<article class="adc-service" data-adc-row><div><strong>${esc(id)}</strong><div class="subtle">${esc((route.Match?.Hosts || []).join(', ') || 'Any host')}</div><div class="mono">${esc(route.Match?.Path || 'Any path')}</div><div class="subtle">Listener reference: ${esc(route.Metadata?.['ADC.VirtualServer.Id'] || 'Default listener')}</div>${canEdit ? `<div class="adc-map-actions">${actionBtn('Edit route', 'route-edit', id)} ${actionBtn('Bind listener', 'route-bind-socket', id)} ${actionBtn('Route policy', 'route-access', id)}</div>` : ''}</div><div><strong>${esc(groupId || 'Missing group')}</strong><div class="subtle">${group ? esc(group.LoadBalancingPolicy || 'Default') : 'Unresolved group reference'}</div><div class="subtle">${group ? groupMembers.length + ' configured members' : 'Resolve before approval'}</div>${group?.Metadata?.['ADC.Persistence.Profile'] ? `<div class="subtle">Persistence: ${esc(group.Metadata['ADC.Persistence.Profile'])}</div>` : ''}${group && canEdit ? `<div class="adc-map-actions">${actionBtn('Edit group', 'cluster-edit', groupId)} ${actionBtn('Health monitor', 'monitor-edit', groupId)} ${actionBtn('Persistence', 'persistence-edit', groupId)}</div>` : ''}</div><div><ul class="adc-members">${servers || '<li>No configured destinations</li>'}</ul></div></article>`);
     }
     const unused = keys(data.clusters).filter(id => !referenced.has(id));
     const unusedRows = unused.map(id => `<li data-adc-row><strong>${esc(id)}</strong> · ${esc(data.clusters[id].LoadBalancingPolicy || 'Default')} · ${members.filter(d => d.cid === id).length} configured members${canEdit ? actionBtn('Edit unreferenced group', 'cluster-edit', id) : ''}</li>`).join('');
@@ -156,7 +156,7 @@ async function editListenerCandidate() {
         $('modal-title').textContent = 'Listener plan preflight';
         $('modal-help').textContent = 'Edit a candidate only. Validation does not deploy listeners or change the approved configuration. Host provisioning and independent approval remain required.';
         $('confirm').textContent = 'Validate candidate';
-        $('modal-fields').innerHTML = '<label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
+        $('modal-fields').innerHTML = '<fieldset><legend>Native TCP/UDP listener candidate</legend><label for="native-listener-id">Listener ID</label><input id="native-listener-id" maxlength="64" autocomplete="off"><label for="native-listener-ip">Bind IPv4 address</label><input id="native-listener-ip" maxlength="45" autocomplete="off"><label for="native-listener-port">Port (1–65535)</label><input id="native-listener-port" type="number" min="1" max="65535"><label for="native-listener-protocol">Protocol</label><select id="native-listener-protocol"><option>TCP</option><option>UDP</option></select><div class="adc-map-actions"><button type="button" id="native-listener-load">Load by ID</button><button type="button" id="native-listener-add">Add listener</button><button type="button" id="native-listener-update">Update listener</button><button type="button" id="native-listener-remove">Remove listener</button></div><p class="subtle">Edits only the candidate JSON below. Validate the entire plan before separate signed host provisioning.</p></fieldset><label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><fieldset><legend>Optional native engine configuration</legend><p class="subtle">Select a native listener by ID above. Set its policy and backend rows, then add/update its engine candidate. Configuration JSON remains editable; validation never deploys it.</p><label for="native-policy">Balancing and persistence selection</label><select id="native-policy"><option>RoundRobin</option><option>WeightedRoundRobin</option><option>WeightedRandom</option><option>SourceIpHash</option><option>WeightedLeastConnections</option><option>PrimaryBackup</option><option>FastestResponse</option><option>Adaptive</option></select><label for="native-limit">Listener connection/session limit</label><input id="native-limit" type="number" min="1" max="4096" value="1024"><label for="native-idle">Idle timeout (seconds)</label><input id="native-idle" type="number" min="1" max="3600" value="30"><label for="native-probe">Probe interval (seconds)</label><input id="native-probe" type="number" min="1" max="60" value="2"><label for="native-slow">Recovery slow-start (seconds)</label><input id="native-slow" type="number" min="0" max="600" value="0"><label for="native-udp-request">UDP probe request (optional)</label><input id="native-udp-request" maxlength="512"><label for="native-udp-response">UDP expected response (optional)</label><input id="native-udp-response" maxlength="512"><label for="native-backends">Backend rows (JSON array: Host, Port, Weight, Priority, MaxActiveFlows, DrainNewConnections)</label><textarea id="native-backends" class="json-editor" maxlength="16384">[]</textarea><label><input id="native-shared-required" type="checkbox"> Require shared source-IP persistence (protected host authority mandatory)</label><label><input id="native-public" type="checkbox"> Candidate explicitly opts into non-loopback listeners (separate host authorization required)</label><div class="adc-map-actions"><button type="button" id="native-engine-load">Load engine listener</button><button type="button" id="native-engine-save">Add/update engine listener</button><button type="button" id="native-engine-remove">Remove engine listener</button></div><label for="native-engine-candidate">Native engine candidate (JSON; blank validates plan only)</label><textarea id="native-engine-candidate" class="json-editor" maxlength="524288" spellcheck="false"></textarea></fieldset><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
         const input = $('listener-candidate') as HTMLTextAreaElement;
         const result = $('listener-candidate-result');
         const confirm = $('confirm') as HTMLButtonElement;
@@ -169,6 +169,146 @@ async function editListenerCandidate() {
         input.value = JSON.stringify({ version: 1, listeners: rows }, null, 2);
         result.textContent = Array.isArray(current.unifiedPlan) ? 'Candidate initialized from the active host plan.' : 'No active host plan. Enter actual approved IP addresses and ports; blank values are not deployment defaults.';
         input.addEventListener('input', () => { result.textContent = 'Candidate changed; validate again.'; });
+        const nativeId = $('native-listener-id') as HTMLInputElement;
+        const nativeIp = $('native-listener-ip') as HTMLInputElement;
+        const nativePort = $('native-listener-port') as HTMLInputElement;
+        const nativeProtocol = $('native-listener-protocol') as HTMLSelectElement;
+        const editNative = (operation: string) => {
+            try {
+                if (generation !== authGeneration || !['Administrator', 'Operator'].includes(currentRole))
+                    throw Error('Operator or Administrator role required.');
+                const candidate = JSON.parse(input.value);
+                if (candidate?.version !== 1 || !Array.isArray(candidate.listeners) || candidate.listeners.some((row: any) => !row || typeof row.id !== 'string'))
+                    throw Error('Correct the version-1 candidate JSON first.');
+                const id = nativeId.value.trim();
+                if (!id || id.length > 64 || /^gateway-/i.test(id))
+                    throw Error('Enter a non-reserved listener ID.');
+                const matches = candidate.listeners.filter((row: any) => row.id.toLowerCase() === id.toLowerCase());
+                if (matches.length > 1)
+                    throw Error('Resolve duplicate listener IDs first.');
+                const existing = matches[0];
+                if (operation === 'add' ? existing : !existing || !['TCP', 'UDP'].includes(existing.protocol))
+                    throw Error('Add requires a new ID; load, update and remove require an existing native TCP/UDP ID.');
+                if (operation === 'load') {
+                    nativeId.value = existing.id;
+                    nativeIp.value = String(existing.ip);
+                    nativePort.value = String(existing.port);
+                    nativeProtocol.value = existing.protocol;
+                    return;
+                }
+                if (operation === 'remove') {
+                    candidate.listeners = candidate.listeners.filter((row: any) => row !== existing);
+                }
+                else {
+                    const ip = nativeIp.value.trim();
+                    const port = Number(nativePort.value);
+                    const protocol = nativeProtocol.value;
+                    if (!/^[0-9]{1,3}(\.[0-9]{1,3}){3}$/.test(ip) || ip.split('.').some(part => Number(part) > 255) || !Number.isInteger(port) || port < 1 || port > 65535 || !['TCP', 'UDP'].includes(protocol))
+                        throw Error('Enter an IPv4 address, a port from 1 to 65535, and TCP or UDP.');
+                    const row = { id: existing?.id || id, ip, port, protocol };
+                    if (existing)
+                        Object.assign(existing, row);
+                    else
+                        candidate.listeners.push(row);
+                }
+                const next = JSON.stringify(candidate, null, 2);
+                if (next.length > 65536)
+                    throw Error('Candidate exceeds the editor limit.');
+                input.value = next;
+                input.dispatchEvent(new Event('input'));
+            }
+            catch (error) {
+                result.textContent = 'Candidate edit rejected: ' + String(error);
+            }
+        };
+        for (const operation of ['load', 'add', 'update', 'remove'])
+            $('native-listener-' + operation).onclick = () => editNative(operation);
+        const engine = $('native-engine-candidate') as HTMLTextAreaElement;
+        const field = (id: string) => $('native-' + id) as HTMLInputElement;
+        engine.addEventListener('input', () => { result.textContent = 'Candidate changed; validate again.'; });
+        const editEngine = (operation: string) => {
+            try {
+                if (generation !== authGeneration || !['Administrator', 'Operator'].includes(currentRole))
+                    throw Error('Operator or Administrator role required.');
+                const plan = JSON.parse(input.value);
+                const id = nativeId.value.trim();
+                const rows = Array.isArray(plan.listeners) ? plan.listeners.filter((row: any) => row.id === id && ['TCP', 'UDP'].includes(row.protocol)) : [];
+                if (rows.length !== 1)
+                    throw Error('Choose exactly one native listener ID from the plan.');
+                const row = rows[0];
+                const section = row.protocol === 'TCP' ? 'Tcp' : 'Udp';
+                const cfg = engine.value.trim() ? JSON.parse(engine.value) : { Tcp: [], Udp: [] };
+                if (!Array.isArray(cfg.Tcp) || !Array.isArray(cfg.Udp))
+                    throw Error('Correct the native candidate arrays first.');
+                const existing = cfg[section].filter((item: any) => item.Name === id);
+                if (existing.length > 1)
+                    throw Error('Resolve duplicate native listener IDs.');
+                const prior = existing[0];
+                if (operation === 'load') {
+                    if (!prior)
+                        throw Error('No engine candidate for this listener.');
+                    field('policy').value = prior.BalancingPolicy || 'RoundRobin';
+                    field('limit').value = String(prior.TcpMaxConnections || prior.UdpMaxSessions || 1024);
+                    field('idle').value = String(prior.TcpIdleTimeoutSeconds || prior.UdpIdleTimeoutSeconds || (section === 'Tcp' ? 300 : 30));
+                    field('probe').value = String(prior.ProbeIntervalSeconds || prior.UdpProbeIntervalSeconds || 2);
+                    field('slow').value = String(prior.SlowStartSeconds || 0);
+                    field('udp-request').value = prior.UdpProbePayload || '';
+                    field('udp-response').value = prior.UdpProbeExpectedResponse || '';
+                    field('backends').value = JSON.stringify(prior.Backends, null, 2);
+                    field('shared-required').checked = prior.RequireSharedPersistence === true;
+                    field('public').checked = cfg.AllowNonLoopbackListeners === true;
+                    return;
+                }
+                if (operation === 'remove') {
+                    if (!prior)
+                        throw Error('No engine candidate for this listener.');
+                    cfg[section] = cfg[section].filter((item: any) => item !== prior);
+                }
+                else {
+                    const backends = JSON.parse(field('backends').value);
+                    if (!Array.isArray(backends) || backends.length < 1 || backends.length > 16)
+                        throw Error('Provide 1–16 backend rows.');
+                    const candidate: any = { ...(prior || {}), Name: id, ListenHost: row.ip, ListenPort: row.port, BalancingPolicy: field('policy').value, SlowStartSeconds: Number(field('slow').value), Backends: backends };
+                    if (section === 'Tcp') {
+                        candidate.TcpMaxConnections = Number(field('limit').value);
+                        candidate.TcpIdleTimeoutSeconds = Number(field('idle').value);
+                        candidate.ProbeIntervalSeconds = Number(field('probe').value);
+                    }
+                    else {
+                        candidate.UdpMaxSessions = Number(field('limit').value);
+                        candidate.UdpIdleTimeoutSeconds = Number(field('idle').value);
+                        delete candidate.UdpProbePayload;
+                        delete candidate.UdpProbeExpectedResponse;
+                        delete candidate.UdpProbeIntervalSeconds;
+                        if (Boolean(field('udp-request').value) !== Boolean(field('udp-response').value))
+                            throw Error('Provide both UDP probe request and expected response, or neither.');
+                        if (field('udp-request').value || field('udp-response').value) {
+                            candidate.UdpProbePayload = field('udp-request').value;
+                            candidate.UdpProbeExpectedResponse = field('udp-response').value;
+                            candidate.UdpProbeIntervalSeconds = Number(field('probe').value);
+                        }
+                    }
+                    candidate.RequireSharedPersistence = field('shared-required').checked;
+                    if (candidate.RequireSharedPersistence && candidate.BalancingPolicy !== 'SourceIpHash')
+                        throw Error('Shared persistence requires SourceIpHash.');
+                    cfg.AllowNonLoopbackListeners = field('public').checked;
+                    if (prior)
+                        cfg[section][cfg[section].indexOf(prior)] = candidate;
+                    else
+                        cfg[section].push(candidate);
+                }
+                const next = JSON.stringify(cfg, null, 2);
+                if (next.length > 524288)
+                    throw Error('Native candidate exceeds the editor limit.');
+                engine.value = next;
+                engine.dispatchEvent(new Event('input'));
+            }
+            catch (error) {
+                result.textContent = 'Native candidate edit rejected: ' + String(error);
+            }
+        };
+        for (const operation of ['load', 'save', 'remove'])
+            $('native-engine-' + operation).onclick = () => editEngine(operation);
         form.onsubmit = async e => {
             if ((e as SubmitEvent).submitter?.getAttribute('value') === 'cancel')
                 return;
@@ -176,18 +316,21 @@ async function editListenerCandidate() {
             if (confirm.disabled)
                 return;
             const value = input.value;
+            const engineValue = engine.value;
             confirm.disabled = true;
             result.textContent = 'Validating candidate…';
             try {
                 const candidate = JSON.parse(value);
-                const reply = await api('/admin/api/virtual-servers/preflight', 'POST', candidate);
-                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && generation === authGeneration)
+                const reply = engineValue.trim()
+                    ? await api('/admin/api/virtual-servers/native-preflight', 'POST', { plan: candidate, configuration: JSON.parse(engineValue) })
+                    : await api('/admin/api/virtual-servers/preflight', 'POST', candidate);
+                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && engine.value === engineValue && generation === authGeneration)
                     result.textContent = reply.valid && reply.mode === 'validation-only' && reply.runtimeBindingVerified === false
                         ? 'Candidate validated. No configuration changed; runtime binding not verified. Approved revision: ' + String(reply.approvedRevision)
                         : 'Unexpected validation response; do not deploy.';
             }
             catch (error) {
-                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && generation === authGeneration)
+                if (dlg.open && document.getElementById('listener-candidate') === input && input.value === value && engine.value === engineValue && generation === authGeneration)
                     result.textContent = 'Candidate rejected: ' + String(error);
             }
             finally {
@@ -496,7 +639,7 @@ function monitorRegistryPanel() {
     }).join('');
     return `<div class="card"><div class="toolbar"><div><h2>Reusable monitor profiles</h2><p class="subtle">Independent templates; assign a snapshot to a service group. All changes require approval.</p></div>${currentRole === 'Viewer' ? '' : actionBtn('+ Create monitor profile', 'profile-add', '')}</div><div class="tablewrap"><table><thead><tr><th>Profile</th><th>Readiness path</th><th>Mode</th><th>Interval / timeout</th><th>Actions</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No reusable profiles</td></tr>'}</tbody></table></div></div>`;
 }
-const serviceGroupPolicies = ['RoundRobin', 'WeightedRoundRobin', 'WeightedRandom', 'LeastRequests', 'WeightedLeastRequests', 'FastestResponse', 'SourceIpHash', 'PrimaryBackup'];
+const serviceGroupPolicies = ['RoundRobin', 'WeightedRoundRobin', 'WeightedRandom', 'LeastRequests', 'WeightedLeastRequests', 'FastestResponse', 'Adaptive', 'SourceIpHash', 'PrimaryBackup'];
 function editServiceGroup(id: string = '') {
     if (currentRole === 'Viewer')
         return;
@@ -865,29 +1008,53 @@ function editSecurePersistence(id: string) {
         return;
     const cluster = data.clusters[id];
     const affinity = cluster.SessionAffinity || {};
-    const enabled = cluster.Metadata?.['ADC.Persistence.Profile'] === 'SecureCookie';
+    const modes = ['off', 'SecureCookie', 'SecureHeader', 'SourceIp', 'HeaderKey', 'QueryKey'];
+    const current = cluster.Metadata?.['ADC.Persistence.Profile'];
     const parseMinutes = (value: string) => {
         const m = /^(?:(\d+)\.)?(\d{2}):(\d{2}):00$/.exec(value);
         return m ? String(Number(m[1] || 0) * 1440 + Number(m[2]) * 60 + Number(m[3])) : '30';
     };
-    modal('HTTPS session persistence', 'Native encrypted affinity cookie. Requires HTTPS; not authentication. Expiry is enforced by the gateway and browser. Select explicit failover behavior. This replaces the existing affinity configuration when applied.', [
-        { name: 'mode', label: 'Persistence mode', value: enabled ? 'SecureCookie' : 'off', options: ['off', 'SecureCookie'] },
-        { name: 'failure', label: 'When selected destination is unavailable', value: affinity.FailurePolicy === 'Return503Error' ? 'Return503Error' : 'Redistribute', options: ['Redistribute', 'Return503Error'] },
-        { name: 'minutes', label: 'Cookie lifetime (1–1440 minutes)', value: parseMinutes(String(affinity.Cookie?.MaxAge || '00:30:00')) },
-        { name: 'sameSite', label: 'SameSite policy', value: affinity.Cookie?.SameSite === 'Strict' ? 'Strict' : 'Lax', options: ['Lax', 'Strict'] }
+    const minutes = current === 'SecureHeader' ? String(cluster.Metadata?.['ADC.Persistence.LifetimeMinutes'] || '30') : parseMinutes(String(affinity.Cookie?.MaxAge || '00:30:00'));
+    modal('HTTPS session persistence', 'Choose secure cookie or protected response header for expiring affinity. Source IP, header key and URL parameter use stateless weighted hashing by default. Required shared persistence is available only for Source IP with Return503Error and an independently provisioned host authority. Never place passwords, authentication tokens or personal identifiers in routing keys. Header key: X-GatewayCore-Route-Key; URL parameter: gc_route_key. HTTPS is required. Changes replace existing affinity only in the draft and require independent approval. Shared key-ring deployment is a separate prerequisite for cross-node credential recovery.', [
+        { name: 'mode', label: 'Persistence mode', value: modes.includes(current) ? current : 'off', options: modes },
+        { name: 'failure', label: 'When selected destination is unavailable or key is invalid', value: affinity.FailurePolicy === 'Return503Error' ? 'Return503Error' : 'Redistribute', options: ['Redistribute', 'Return503Error'] },
+        { name: 'shared', label: 'Require shared source-IP persistence', value: cluster.Metadata?.['ADC.Persistence.SharedRequired'] === 'true' ? 'true' : 'false', options: ['false', 'true'] },
+        { name: 'minutes', label: 'Credential lifetime (1–1440 minutes; cookie or protected header only)', value: minutes },
+        { name: 'sameSite', label: 'SameSite policy (cookie only)', value: affinity.Cookie?.SameSite === 'Strict' ? 'Strict' : 'Lax', options: ['Lax', 'Strict'] }
     ], v => {
-        if (!['off', 'SecureCookie'].includes(v.mode) || !['Redistribute', 'Return503Error'].includes(v.failure) || !['Lax', 'Strict'].includes(v.sameSite) || !/^\d{1,4}$/.test(v.minutes) || Number(v.minutes) < 1 || Number(v.minutes) > 1440)
-            throw Error('Invalid persistence policy or cookie lifetime.');
+        if (!modes.includes(v.mode) || !['Redistribute', 'Return503Error'].includes(v.failure))
+            throw Error('Invalid persistence mode or failure policy.');
+        if (v.shared === 'true' && (v.mode !== 'SourceIp' || v.failure !== 'Return503Error'))
+            throw Error('Required shared persistence needs SourceIp and Return503Error.');
+        const expiring = v.mode === 'SecureCookie' || v.mode === 'SecureHeader';
+        if (expiring && (!/^\d{1,4}$/.test(v.minutes) || Number(v.minutes) < 1 || Number(v.minutes) > 1440))
+            throw Error('Credential lifetime must be 1–1440 minutes.');
+        if (v.mode === 'SecureCookie' && !['Lax', 'Strict'].includes(v.sameSite))
+            throw Error('Invalid SameSite policy.');
         const metadata = { ...(cluster.Metadata || {}) };
+        delete metadata['ADC.Persistence.Profile'];
+        delete metadata['ADC.Persistence.LifetimeMinutes'];
+        delete metadata['ADC.Persistence.SharedRequired'];
+        if (v.shared === 'true')
+            metadata['ADC.Persistence.SharedRequired'] = 'true';
         if (v.mode === 'off') {
-            delete metadata['ADC.Persistence.Profile'];
             cluster.SessionAffinity = { Enabled: false };
         }
         else {
-            const total = Number(v.minutes);
-            const age = (total === 1440 ? '1.' : '') + String(Math.floor(total % 1440 / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0') + ':00';
-            metadata['ADC.Persistence.Profile'] = 'SecureCookie';
-            cluster.SessionAffinity = { Enabled: true, Policy: 'GatewayCoreExpiringCookie', FailurePolicy: v.failure, AffinityKeyName: '__Host-GatewayCore-' + id, Cookie: { Path: '/', HttpOnly: true, SecurePolicy: 'Always', SameSite: v.sameSite, MaxAge: age } };
+            metadata['ADC.Persistence.Profile'] = v.mode;
+            if (v.mode === 'SecureCookie') {
+                const total = Number(v.minutes);
+                const age = (total === 1440 ? '1.' : '') + String(Math.floor(total % 1440 / 60)).padStart(2, '0') + ':' + String(total % 60).padStart(2, '0') + ':00';
+                cluster.SessionAffinity = { Enabled: true, Policy: 'GatewayCoreExpiringCookie', FailurePolicy: v.failure, AffinityKeyName: '__Host-GatewayCore-' + id, Cookie: { Path: '/', HttpOnly: true, SecurePolicy: 'Always', SameSite: v.sameSite, MaxAge: age } };
+            }
+            else if (v.mode === 'SecureHeader') {
+                metadata['ADC.Persistence.LifetimeMinutes'] = String(Number(v.minutes));
+                cluster.SessionAffinity = { Enabled: true, Policy: 'GatewayCoreExpiringHeader', FailurePolicy: v.failure, AffinityKeyName: 'X-GatewayCore-Affinity-' + id };
+            }
+            else {
+                const routingKeys: Obj = { SourceIp: 'GatewayCorePeerIp', HeaderKey: 'X-GatewayCore-Route-Key', QueryKey: 'gc_route_key' };
+                cluster.SessionAffinity = { Enabled: true, Policy: 'GatewayCoreKeyHash', FailurePolicy: v.failure, AffinityKeyName: routingKeys[v.mode] };
+            }
         }
         cluster.Metadata = metadata;
         edit();
@@ -1188,7 +1355,7 @@ async function refreshGatewayReadiness(){
 function updateTopologyNavigation(){const finished=topologyResponse?.status==='design-confirmed';const prereqViews=['organization','setup','onboarding','users','mail','directory','guide'];document.querySelectorAll<HTMLButtonElement>('.nav').forEach(b=>{const dest=b.dataset.view||'';const adminOnly=['users','mail','directory'].includes(dest);b.hidden=(!finished&&!prereqViews.includes(dest))||(dest==='fleet'&&finished&&topologyResponse?.plan?.mode==='standalone')||(adminOnly&&currentRole!=='Administrator')||(dest==='tls'&&currentRole==='Viewer')});$('save').hidden=!finished||currentRole==='Viewer'||!dirty||view==='onboarding'}
 
 const specialistHelp: Obj = {"setup":"Follow the next action, then verify each requirement using actual evidence. A saved design is not live deployment.","overview":"Check local readiness and request counts. Unknown health is not healthy; use Health checks and Traffic metrics for evidence.","adcmap":"Search routes, listener references, service groups and members. Compare the approved revision with your unsaved draft; use the existing editors and submit for independent approval. Viewer access is read-only. Inspect live health separately; the map does not prove deployed VIPs or physical readiness.","organization":"Enter the company name, industry and region. This changes labels and guidance, not tenancy or network isolation.","onboarding":"Choose single gateway or Active–Active/fleet, record the actual gateway and application hosts, then confirm design. Use a separate approved VIP and failover plan.","routes":"A hostname/path selects a backend group. Add or edit a website, submit your draft and obtain independent approval before testing.","clusters":"Choose how requests are distributed across a group. Use the policy guide, verify real readiness URLs and submit the draft for independent approval.","backends":"Inspect live health separately from draft state. Drain before maintenance and verify in-flight requests have finished.","health":"Run a GET probe for connectivity. Inspect live active/passive YARP states separately; successful probes do not prove application transaction readiness.","metrics":"Compare errors, request counts and latency to the approved baseline. Counters describe this process, not every node.","approvals":"Review proposed settings and the exact full draft. A different authorized administrator must approve. If a revision conflicts, reconcile rather than retrying blindly.","backups":"Choose the correct configuration backup under change authorization. Preserve state and private keys; verify recovery independently.","inventory":"Record machine identity, site and application details. Inventory is not proof of enrollment or connectivity.","users":"Create named accounts with least privilege. Viewer monitors, Operator prepares changes, Administrator manages identity and approves others’ requests. Never share passwords.","mail":"Use an approved relay, trusted TLS and a readable mailbox to verify delivery. Never paste credentials into a ticket.","directory":"Verify trusted LDAPS, directory group mapping and recovery access before enabling directory sign-in.","fleet":"Register trusted agent origins and provision certificates independently. Check live agent status, roll out an approved revision, then verify every node and journal.","peers":"Check authenticated counter exchange and freshness. This is telemetry, not failover or global authorization.","capabilities":"Review supported features and their restrictions before choosing a specialist workflow.","featurematrix":"Review the capability register, then use the dedicated TLS, WAF and GSLB workflows. Availability is not deployment evidence.","guide":"Use this offline guide for your first shift. Ask the platform owner about permissions, change windows and physical acceptance.","tls":"Inspect local certificate dates, store metadata and configured listeners. Verify certificate chain, SAN, key ACLs and actual TLS connections separately.","waf":"Prepare an approved signed external WAF policy and representative traffic tests. Do not bypass the WAF or activate unsigned rules.","gslb":"Review DNS authority, site readiness, signed configuration and observer quorum. Verify actual DNS responses before delegation."};
-const policyGuide = [["RoundRobin","Even rotation","Similar servers, ordinary applications."],["PowerOfTwoChoices","Choose the less busy of two","Balances request concurrency with low selection overhead."],["LeastRequests","Least outstanding requests","Variable request durations; monitor concurrency."],["Random","Random selection","Similar interchangeable servers."],["FirstAlphabetical","First available by ID","Deterministic order, not an independently verified failover design."],["WeightedRandom","Weighted capacity","Set backend weights for unequal capacity."],["WeightedLeastRequests","Capacity-aware least outstanding requests","Uses local HTTP request counts and effective weights; not TCP connection counts."],["WeightedRoundRobin","Cyclic weighted rotation","Exact configured ratio per full cycle with stable eligible destinations and weights; may send consecutive requests to one server."],["FastestResponse","Measured response time","Local successful GET/HEAD completion latency with periodic exploration."],["SourceIpHash","Source IP affinity","Requires verified trusted client-IP handling; NAT may group many users."],["PrimaryBackup","Primary / backup","Requires active readiness checks and explicit backend roles; never replay non-idempotent requests."]];
+const policyGuide = [["RoundRobin","Even rotation","Similar servers, ordinary applications."],["PowerOfTwoChoices","Choose the less busy of two","Balances request concurrency with low selection overhead."],["LeastRequests","Least outstanding requests","Variable request durations; monitor concurrency."],["Random","Random selection","Similar interchangeable servers."],["FirstAlphabetical","First available by ID","Deterministic order, not an independently verified failover design."],["WeightedRandom","Weighted capacity","Set backend weights for unequal capacity."],["WeightedLeastRequests","Capacity-aware least outstanding requests","Uses local HTTP request counts and effective weights; not TCP connection counts."],["WeightedRoundRobin","Cyclic weighted rotation","Exact configured ratio per full cycle with stable eligible destinations and weights; may send consecutive requests to one server."],["FastestResponse","Measured response time","Local successful GET/HEAD completion latency with periodic exploration."],["Adaptive","Adaptive request work","Combines local outstanding requests, successful forwarding latency, configured capacity and recovery ramp. No global load counter or automatic signed-weight change."],["SourceIpHash","Source IP affinity","Requires verified trusted client-IP handling; NAT may group many users."],["PrimaryBackup","Primary / backup","Requires active readiness checks and explicit backend roles; never replay non-idempotent requests."]];
 const specialistPlans: [string, string, string, string[]][] = [["HA and DC-DR","onboarding","Describe the gateway layout and site boundaries. This saves design metadata only.",["Confirm gateway design and identify DC/DR hosts.","Provision distinct gateway identities, mTLS agent trust and upstream health-aware VIP/ECMP.","Register agents and inspect authenticated status; submit and approve the desired configuration.","Use the fleet rollout and journal; test node loss, partition, VIP migration, site recovery and failback independently."]],["WAF policy","waf","External CRS policy deployment uses signed, reversible tooling. No direct activation from this page.",["Inventory protected hostnames and origin paths; prevent direct origin bypass.","Pin the reviewed CRS image and complete the signed policy and exact-route exception review.","Run detection-only evaluation using representative redacted traffic; assess false positives and matched capacity.","Use the approved signed two-node transaction and verify rollback, per-route evidence and audit retention."]],["DNS and GSLB","gslb","DNS is a separate authoritative engine, not the HTTP proxy.",["Record delegated zones, nameservers, A/AAAA addresses, TTL and fail-closed site policy.","Verify site health URLs, DNSSEC signing, trusted ECS and observer quorum where configured.","Stage the approved signed engine configuration using the enrolled agent workflow; inspect agent/runtime evidence.","Test actual UDP/TCP DNS answers, DNSSEC validation, resolver convergence and site failure before delegation."]]];
 function contextualHelp() {
     $('context-help-text').textContent = specialistHelp[view] || 'Inspect the current settings and follow the approved change procedure.';
@@ -1762,7 +1929,7 @@ function policySelectionHelp() {
     select.onchange = describe;
     describe();
 }
-function updateCluster(id=''){const old=data.clusters[id]||{Destinations:{},LoadBalancingPolicy:'RoundRobin',HealthCheck:{Active:{Enabled:false,Interval:'00:00:15',Timeout:'00:00:05',Path:'/health/ready',Policy:'ConsecutiveFailures'}}};modal(id?'Edit cluster':'Add cluster','Health checks need a real backend readiness endpoint. PrimaryBackup requires active checks and never retries non-idempotent requests.',[{name:'id',label:'Cluster ID',value:id},{name:'policy',label:'Load balancing',value:old.LoadBalancingPolicy||'RoundRobin',options:['RoundRobin','PowerOfTwoChoices','LeastRequests','Random','FirstAlphabetical','WeightedRandom','WeightedLeastRequests','WeightedRoundRobin','FastestResponse','SourceIpHash','PrimaryBackup']},{name:'health',label:'Active health checks',value:String(!!old.HealthCheck?.Active?.Enabled),options:['false','true']},{name:'path',label:'Health path',value:old.HealthCheck?.Active?.Path||'/health/ready'}],v=>{if(!validId(v.id)||!v.path.startsWith('/'))throw Error('Invalid cluster ID or path');if(v.id!==id&&data.clusters[v.id])throw Error('Cluster exists');if(id&&(monitorMembers(id).length||old.Metadata?.[monitorSourceKey])&&(v.id!==id||v.health!==String(!!old.HealthCheck?.Active?.Enabled)||v.path!==(old.HealthCheck?.Active?.Path||'/health/ready')))throw Error('Use the source health monitor editor or unlink dependent groups first');if(v.policy==='PrimaryBackup'&&v.health!=='true')throw Error('PrimaryBackup requires active health checks');const c={...old,LoadBalancingPolicy:v.policy,HealthCheck:{...old.HealthCheck,Active:{...(old.HealthCheck?.Active||{}),Enabled:v.health==='true',Path:v.path}}};if(id&&id!==v.id){delete data.clusters[id];for(const rid of keys(data.routes)){if(data.routes[rid].ClusterId===id)data.routes[rid].ClusterId=v.id}}data.clusters[v.id]=c;edit()});policySelectionHelp()}
+function updateCluster(id=''){const old=data.clusters[id]||{Destinations:{},LoadBalancingPolicy:'RoundRobin',HealthCheck:{Active:{Enabled:false,Interval:'00:00:15',Timeout:'00:00:05',Path:'/health/ready',Policy:'ConsecutiveFailures'}}};modal(id?'Edit cluster':'Add cluster','Health checks need a real backend readiness endpoint. PrimaryBackup requires active checks and never retries non-idempotent requests.',[{name:'id',label:'Cluster ID',value:id},{name:'policy',label:'Load balancing',value:old.LoadBalancingPolicy||'RoundRobin',options:['RoundRobin','PowerOfTwoChoices','LeastRequests','Random','FirstAlphabetical','WeightedRandom','WeightedLeastRequests','WeightedRoundRobin','FastestResponse','Adaptive','SourceIpHash','PrimaryBackup']},{name:'health',label:'Active health checks',value:String(!!old.HealthCheck?.Active?.Enabled),options:['false','true']},{name:'path',label:'Health path',value:old.HealthCheck?.Active?.Path||'/health/ready'}],v=>{if(!validId(v.id)||!v.path.startsWith('/'))throw Error('Invalid cluster ID or path');if(v.id!==id&&data.clusters[v.id])throw Error('Cluster exists');if(id&&(monitorMembers(id).length||old.Metadata?.[monitorSourceKey])&&(v.id!==id||v.health!==String(!!old.HealthCheck?.Active?.Enabled)||v.path!==(old.HealthCheck?.Active?.Path||'/health/ready')))throw Error('Use the source health monitor editor or unlink dependent groups first');if(v.policy==='PrimaryBackup'&&v.health!=='true')throw Error('PrimaryBackup requires active health checks');const c={...old,LoadBalancingPolicy:v.policy,HealthCheck:{...old.HealthCheck,Active:{...(old.HealthCheck?.Active||{}),Enabled:v.health==='true',Path:v.path}}};if(id&&id!==v.id){delete data.clusters[id];for(const rid of keys(data.routes)){if(data.routes[rid].ClusterId===id)data.routes[rid].ClusterId=v.id}}data.clusters[v.id]=c;edit()});policySelectionHelp()}
 function updateDest(id=''){
  const [cid,did]=id?id.split('::'):['',''];
  const old=cid?(data.clusters[cid]?.Destinations?.[did]??data.disabled[id]):null;

@@ -29,6 +29,20 @@ internal static class ExpiringAffinityTests
             var isolated = new ExpiringAffinityTokens(DataProtectionProvider.Create(dir,
                 options => options.SetApplicationName("OtherApplication")));
             Check(isolated.Read(cluster,key,lifetime,token) is null,"application scope separation");
+            var header=SecureAffinityDraft.HeaderPrefix+cluster;
+            var credential=a.Issue(cluster,header,lifetime,"origin-b",DateTimeOffset.UtcNow.Add(lifetime));
+            Check(b.Read(cluster,header,lifetime,credential)=="origin-b","independent provider recovers protected header");
+            Check(b.Read(cluster,key,lifetime,credential) is null,"header token cannot replay as cookie");
+            Check(b.Read(cluster,header,lifetime,token) is null,"cookie token cannot replay as header");
+            Check(b.Read("pool-b",header,lifetime,credential) is null,"cross-cluster header refused");
+            Check(b.Read(cluster,header,TimeSpan.FromMinutes(1),credential) is null,"changed header TTL invalidates token");
+            var expiredHeader=a.Issue(cluster,header,lifetime,"origin-b",DateTimeOffset.UtcNow.AddMinutes(-1));
+            var restarted=new ExpiringAffinityTokens(DataProtectionProvider.Create(dir,
+                options=>options.SetApplicationName("GatewayCoreAffinityLab")));
+            Check(restarted.Read(cluster,header,lifetime,credential)=="origin-b","fresh provider reads authorized ring");
+            Check(restarted.Read(cluster,header,lifetime,expiredHeader) is null,"expired header rejected after provider restart");
+            Check(isolated.Read(cluster,header,lifetime,credential) is null,"isolated application refuses header");
+            Check(b.Read(cluster,header,lifetime,new string('x',2049)) is null,"oversized token refused");
         }
         finally { dir.Delete(true); }
     }

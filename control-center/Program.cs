@@ -336,6 +336,9 @@ if (!OperatingSystem.IsLinux() || ec2Lab)
 var oidcPolicy = EnterpriseOidcPolicy.FromFile(Environment.GetEnvironmentVariable("GATEWAY_OIDC_CONFIG_FILE"));
 using var sharedOidcRevocation = SharedOidcRevocation.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_OIDC_REVOCATION_REDIS_FILE"), oidcPolicy);
+using var distributedHttpPersistence = DistributedHttpPersistence.FromFile(
+    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_FILE"),
+    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_SHA256"));
 using var externalAuditIntent = ExternalAuditIntent.FromEnvironment(
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_INTENT_URL"),
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_NODE_ID"),
@@ -560,6 +563,9 @@ else builder.Configuration.AddJsonFile(applicationConfigPath, optional: false, r
 builder.Services.AddSingleton<ExpiringAffinityTokens>();
 builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
     new ExpiringCookieAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(), TimeProvider.System));
+builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy>(sp =>
+    new ExpiringHeaderAffinityPolicy(sp.GetRequiredService<ExpiringAffinityTokens>(),TimeProvider.System));
+builder.Services.AddSingleton<Yarp.ReverseProxy.SessionAffinity.ISessionAffinityPolicy,StatelessKeyAffinityPolicy>();
 builder.Services.AddSingleton<Microsoft.AspNetCore.Routing.MatcherPolicy>(new VirtualServiceMatcherPolicy(isolatedListeners));
 builder.Services.AddSingleton<Yarp.ReverseProxy.Configuration.IProxyConfigFilter>(new VirtualServiceRouteFilter(isolatedListeners));
 builder.Services.AddReverseProxy()
@@ -577,6 +583,7 @@ builder.Services.AddSingleton<ILoadBalancingPolicy, WeightedRandomPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, WeightedLeastRequestsPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, WeightedRoundRobinPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, FastestResponsePolicy>();
+builder.Services.AddSingleton<ILoadBalancingPolicy, AdaptiveHttpPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, SourceIpHashPolicy>();
 builder.Services.AddSingleton<ILoadBalancingPolicy, PrimaryBackupPolicy>();
 // Poll YARP active-health state independently of incoming requests.
@@ -1196,6 +1203,20 @@ app.MapGet("/gateway/metrics", (HttpContext ctx) =>
         (ctx.Connection.RemoteIpAddress is not { } address || !IPAddress.IsLoopback(address)))
         return (IResult)Results.StatusCode(403);
     var output = new StringBuilder();
+    // Process-local shared-persistence admission only; no client or cluster labels.
+    var persistenceAdmission = distributedHttpPersistence?.Admission;
+    output.AppendLine("# HELP yarp_control_persistence_admission_limit Maximum concurrent local HTTP shared persistence lookups; zero when disabled");
+    output.AppendLine("# TYPE yarp_control_persistence_admission_limit gauge");
+    output.Append("yarp_control_persistence_admission_limit ").Append(persistenceAdmission is null ? 0 : HttpPersistenceAdmission.Limit).Append('\n');
+    output.AppendLine("# HELP yarp_control_persistence_admission_inflight Current reserved local HTTP shared persistence lookup slots");
+    output.AppendLine("# TYPE yarp_control_persistence_admission_inflight gauge");
+    output.Append("yarp_control_persistence_admission_inflight ").Append(persistenceAdmission?.InFlight ?? 0).Append('\n');
+    output.AppendLine("# HELP yarp_control_persistence_admission_rejected_total Local shared persistence lookups refused because all slots were occupied");
+    output.AppendLine("# TYPE yarp_control_persistence_admission_rejected_total counter");
+    output.Append("yarp_control_persistence_admission_rejected_total ").Append(persistenceAdmission?.Rejected ?? 0).Append('\n');
+    output.AppendLine("# HELP yarp_control_persistence_admission_cancelled_total Reserved lookups completing after request cancellation was observed");
+    output.AppendLine("# TYPE yarp_control_persistence_admission_cancelled_total counter");
+    output.Append("yarp_control_persistence_admission_cancelled_total ").Append(persistenceAdmission?.Cancelled ?? 0).Append('\n');
     output.AppendLine("# HELP yarp_control_http_requests_total Non-admin HTTP requests observed by this process");
     output.AppendLine("# TYPE yarp_control_http_requests_total counter");
     output.Append("yarp_control_http_requests_total ").Append(Interlocked.Read(ref requestsTotal)).Append('\n');
@@ -2912,6 +2933,72 @@ app.MapPost("/admin/api/virtual-servers/preflight", (AdcListenerPlan.Document? c
 }).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(65536))
     .RequireAuthorization(p => p.RequireRole("Administrator", "Operator"));
 
+// Native candidate only: no file writes, signature issuance, deployment or probes.
+app.MapPost("/admin/api/virtual-servers/native-preflight", (JsonObject? request) =>
+{
+    try
+    {
+        if (request is null || request.Count != 2 || request["plan"] is not JsonObject manifest ||
+            request["configuration"] is not JsonObject configuration)
+            return Results.BadRequest(new { error = "Candidate plan and native configuration required." });
+        var plan = AdcListenerPlan.Create(manifest.Deserialize<AdcListenerPlan.Document>(
+            new JsonSerializerOptions(JsonSerializerDefaults.Web)
+            { UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow })
+            ?? throw new InvalidDataException("Missing candidate manifest."));
+        if (!EngineConfigContract.Validate("l4", configuration, true))
+            return Results.BadRequest(new { error = "Native configuration violates the signed L4 schema." });
+        // The agent validator enforces required probes for latency/priority
+        // policies; validate optional UDP probes for the other modes as well.
+        foreach (var item in configuration["Udp"]!.AsArray())
+        {
+            var listener = item!.AsObject();
+            var hasRequest = listener.TryGetPropertyValue("UdpProbePayload", out var payload);
+            var hasResponse = listener.TryGetPropertyValue("UdpProbeExpectedResponse", out var expected);
+            if (hasRequest != hasResponse ||
+                (hasRequest && (payload is not JsonValue p || !p.TryGetValue<string>(out var requestText) ||
+                    string.IsNullOrEmpty(requestText) || Encoding.UTF8.GetByteCount(requestText) > 512 ||
+                    expected is not JsonValue e || !e.TryGetValue<string>(out var responseText) ||
+                    string.IsNullOrEmpty(responseText) || Encoding.UTF8.GetByteCount(responseText) > 512)) ||
+                (listener.TryGetPropertyValue("UdpProbeIntervalSeconds", out var interval) &&
+                    (!hasRequest || interval is not JsonValue v || !v.TryGetValue<int>(out var seconds) || seconds is < 1 or > 60)))
+                return Results.BadRequest(new { error = "Invalid UDP application probe pair or interval." });
+        }
+        plan.RequireL4(configuration);
+        var snapshot = File.ReadAllBytes(configPath);
+        var proxy = ParseConfigSnapshot(snapshot)["ReverseProxy"] as JsonObject;
+        var references = new List<string>();
+        if (proxy?["Routes"] is JsonObject routes)
+            foreach (var route in routes)
+                if (route.Value is JsonObject row && row["Metadata"] is JsonObject metadata &&
+                    metadata.ContainsKey(VirtualServiceBinding.Key))
+                {
+                    if (metadata[VirtualServiceBinding.Key] is not JsonValue value ||
+                        !value.TryGetValue<string>(out var id) || !VirtualServiceBinding.ValidId(id))
+                        return Results.Conflict(new { error = "Approved route has an invalid listener reference" });
+                    references.Add(id!);
+                }
+        var transition = plan.DescribeTransition(isolatedListeners?.UnifiedPlan, references);
+        return Results.Ok(new { valid = true, mode = "validation-only", runtimeBindingVerified = false,
+            requiresHostProvisioning = true, approvedRevision = Convert.ToHexString(SHA256.HashData(snapshot)),
+            transition, configurationSha256 = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(configuration.ToJsonString()))) });
+    }
+    catch (Exception ex) when (ex is InvalidDataException or JsonException or InvalidOperationException or ArgumentException)
+    { return Results.BadRequest(new { error = "Native candidate plan or configuration rejected." }); }
+}).WithMetadata(new Microsoft.AspNetCore.Mvc.RequestSizeLimitAttribute(589824))
+    .RequireAuthorization(p => p.RequireRole("Administrator", "Operator"));
+
+// Read-only exact runtime fingerprint for independently approved host provisioning.
+// Never return credentials, backend details, or an authorization to activate.
+app.MapGet("/admin/api/virtual-servers/persistence-fingerprint/{id}", (string id, HttpContext ctx, IProxyStateLookup runtime) =>
+{
+    ctx.Response.Headers.CacheControl = "no-store";
+    var cluster = runtime.GetClusters().FirstOrDefault(c => c.ClusterId == id);
+    if (cluster is null || !DistributedHttpPersistence.Reviewed(cluster.Model.Config))
+        return Results.NotFound();
+    return Results.Ok(new { clusterId = id, clusterSha256 = DistributedHttpPersistence.ClusterDigest(cluster.Model.Config),
+        mode = "observation-only", requiresIndependentHostApproval = true });
+}).RequireAuthorization(p => p.RequireRole("Administrator", "Operator"));
+
 app.MapGet("/admin/api/audit", async () =>
     Results.Ok(await localAudit.ReadRecentAsync())).RequireAuthorization();
 
@@ -4149,15 +4236,40 @@ app.MapReverseProxy(proxyPipeline =>
     proxyPipeline.Use(async (context, next) =>
     {
         var affinity = context.GetReverseProxyFeature().Cluster.Config.SessionAffinity;
-        if (affinity?.Enabled == true && affinity.Policy == ExpiringCookieAffinityPolicy.PolicyName &&
-            !context.Request.IsHttps)
+        if (affinity?.Enabled == true &&
+            (affinity.Policy == ExpiringCookieAffinityPolicy.PolicyName || SecureAffinityDraft.AdvancedPolicy(affinity.Policy)))
         {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
+            if (!context.Request.IsHttps)
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                return;
+            }
+            if (affinity.Policy == SecureAffinityDraft.HeaderPolicy)
+                ExpiringHeaderAffinityPolicy.PrepareResponse(context,context.GetReverseProxyFeature().Cluster.Config);
+        }
+        await next();
+    });
+    proxyPipeline.Use(async (context, next) =>
+    {
+        var snapshot = context.GetReverseProxyFeature().Cluster.Config;
+        var configured = distributedHttpPersistence?.Applies(snapshot) == true;
+        if ((configured || DistributedHttpPersistence.Required(snapshot)) &&
+            (!configured || !await distributedHttpPersistence!.SelectAsync(context)))
+        {
+            context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+            context.Response.Headers.CacheControl = "no-store";
+            GatewayOpenTelemetry.MarkLocalRejection(context, "distributed_persistence_unavailable");
             return;
         }
         await next();
     });
     proxyPipeline.UseSessionAffinity();
+    proxyPipeline.Use(async (context,next) =>
+    {
+        foreach(var key in context.Request.Headers.Keys.Where(SecureAffinityDraft.ReservedHeader).ToArray())
+            context.Request.Headers.Remove(key);
+        await next();
+    });
     proxyPipeline.UseLoadBalancing();
     proxyPipeline.Use(async (context, next) =>
     {
@@ -4368,6 +4480,22 @@ app.MapReverseProxy(proxyPipeline =>
             });
             await middleware.Invoke(context);
         };
+    });
+    proxyPipeline.Use(async (context,next) =>
+    {
+        var feature=context.GetReverseProxyFeature();
+        if(feature.Cluster.Config.LoadBalancingPolicy!="Adaptive" ||
+            !(HttpMethods.IsGet(context.Request.Method)||HttpMethods.IsHead(context.Request.Method)))
+        {
+            await next();return;
+        }
+        // Measure forwarding after local admission/queueing, not queue wait.
+        var started=System.Diagnostics.Stopwatch.GetTimestamp();
+        await next();
+        if(!context.RequestAborted.IsCancellationRequested&&context.Response.StatusCode is >= 200 and < 300 &&
+            context.Features.Get<Yarp.ReverseProxy.Forwarder.IForwarderErrorFeature>() is null &&
+            feature.ProxiedDestination is { } destination)
+            AdaptiveHttpPolicy.Observe(destination,System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
     });
     proxyPipeline.UsePassiveHealthChecks();
 }).RequireRateLimiting("proxy-concurrency");

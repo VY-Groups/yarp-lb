@@ -1,1 +1,3 @@
 control-center/tests/LinuxKeyProtectionTests/systemd_service_acceptance.sh text eol=lf
+control-center/wwwroot/app.ts text eol=lf
+control-center/wwwroot/app.js text eol=lf

@@ -9,7 +9,7 @@ public static class ServiceGroupCatalog
     public const string StorageKey = "AdminServiceGroups";
     private static readonly HashSet<string> Policies = new(StringComparer.Ordinal)
         { "RoundRobin", "WeightedRoundRobin", "WeightedRandom", "LeastRequests",
-          "WeightedLeastRequests", "FastestResponse", "SourceIpHash", "PrimaryBackup" };
+          "WeightedLeastRequests", "FastestResponse", "Adaptive", "SourceIpHash", "PrimaryBackup" };
 
     public static string? Validate(JsonObject payload, JsonObject current)
     {
