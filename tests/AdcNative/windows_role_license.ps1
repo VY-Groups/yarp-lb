@@ -183,8 +183,18 @@ try{
     # identity/storage provisioner has completed on the signed release.
     $originalProvision=$provision
     $provision=Join-Path $fixture 'provision-failure.ps1'
-    [IO.File]::WriteAllText($provision,([IO.File]::ReadAllText($originalProvision)+[Environment]::NewLine+"throw 'ADC disposable provisioning failure'"+[Environment]::NewLine),[Text.UTF8Encoding]::new($false))
     try{
+        $originalText=[IO.File]::ReadAllText($originalProvision)
+        $anchor='[AdcVirtualServiceAccount]::Assign($entry.Name)'
+        Must ($originalText.IndexOf($anchor,[StringComparison]::Ordinal) -ge 0 -and
+            $originalText.IndexOf($anchor,[StringComparison]::Ordinal) -eq $originalText.LastIndexOf($anchor,[StringComparison]::Ordinal)) 'Provisioning fault anchor changed'
+        $partial=$originalText.Replace($anchor,($anchor+[Environment]::NewLine+"        throw 'ADC disposable partial service failure'"))
+        [IO.File]::WriteAllText($provision,$partial,[Text.UTF8Encoding]::new($false))
+        Commission $verifierPin $trustPin (Get-FileHash -LiteralPath $provision -Algorithm SHA256).Hash 'ADC disposable partial service failure'
+        MustUncommissioned
+        Must (-not (Test-Path -LiteralPath (Join-Path $env:ProgramFiles 'GatewayCoreADC-fresh-transaction'))) 'Partial recovery intent not cleared'
+        Write-Output 'ADC_WINDOWS_PARTIAL_SERVICE_ROLLBACK_PASS'
+        [IO.File]::WriteAllText($provision,($originalText+[Environment]::NewLine+"throw 'ADC disposable provisioning failure'"+[Environment]::NewLine),[Text.UTF8Encoding]::new($false))
         $faultPin=(Get-FileHash -LiteralPath $provision -Algorithm SHA256).Hash
         Commission $verifierPin $trustPin $faultPin 'ADC disposable provisioning failure'
         MustUncommissioned

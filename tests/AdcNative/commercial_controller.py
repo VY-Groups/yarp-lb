@@ -119,6 +119,17 @@ with tempfile.TemporaryDirectory(prefix="adc-linux-install-",dir="/root") as wor
         commission(digest(verifier),trust_pin,78)
         must_uncommissioned()
     finally:manifest.write_bytes(saved)
+    # Also interrupt real provisioning after the first identity is created,
+    # before the state tree exists. This must not leave partial accounts/groups.
+    first_account=b'    passwd --lock "$account" >/dev/null'
+    if original_provision.count(first_account)!=1:raise RuntimeError("Provisioning fault anchor changed")
+    try:
+        provision.write_bytes(original_provision.replace(first_account,first_account+b"\n    exit 74",1))
+        commission(digest(verifier),trust_pin,74,digest(provision))
+        must_uncommissioned()
+        assert not pathlib.Path("/var/lib/gatewaycore-adc-fresh.transaction").exists()
+    finally:provision.write_bytes(original_provision)
+    print("ADC_LINUX_PARTIAL_IDENTITY_ROLLBACK_PASS",flush=True)
     # Force a failure after actual signed publication and real provisioning.
     try:
         provision.write_bytes(original_provision+b"\nexit 73\n")

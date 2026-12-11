@@ -386,7 +386,14 @@ function Undo-FreshCommissioning {
         $service=Get-CimInstance Win32_Service -Filter "Name='$name'" -OperationTimeoutSec 10
         $key="HKLM:\SYSTEM\CurrentControlSet\Services\$name"
         if(-not $service){
-            if(Test-Path -LiteralPath $key){throw 'Unconfirmed service absence'}
+            # The provisioner's own catch may have just requested deletion.
+            # Wait only for that absence to settle; never delete a registry key.
+            $settle=[DateTime]::UtcNow.AddSeconds(15)
+            while(Test-Path -LiteralPath $key){
+                if([DateTime]::UtcNow -ge $settle){throw 'Unconfirmed service absence'}
+                Start-Sleep -Milliseconds 250
+                if(Get-CimInstance Win32_Service -Filter "Name='$name'" -OperationTimeoutSec 10){throw 'Unexpected service reappeared during recovery'}
+            }
             continue
         }
         $image=if($name -eq 'GatewayCoreYarp'){ '"{0}"' -f (Join-Path $installed 'gateway\GatewayCoreYarp.exe') }

@@ -147,7 +147,7 @@ rollback_fresh() {
         verify verify-installed-adc "$installed" ADC_RELEASE_PACKAGES_VERIFIED &&
             rm -rf --one-file-system -- "$installed" || return 1
     fi
-    assert_fresh && sync -f /var/lib && sync -f /opt && clear_transaction || return 1
+    assert_fresh && sync -f /etc && sync -f /var/lib && sync -f /opt && clear_transaction || return 1
     echo ADC_LINUX_FRESH_ROLLBACK_PASS >&2
 }
 cleanup() {
@@ -195,6 +195,7 @@ verify verify-installed-adc "$installed" ADC_RELEASE_PACKAGES_VERIFIED
 # orchestrator performs this identity-only step after package verification.
 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$work" TMPDIR="$work" /bin/bash -p "$work/provision.sh"
 verify verify-installed-adc "$installed" ADC_RELEASE_PACKAGES_VERIFIED
+sync -f /etc && sync -f /var/lib && sync -f /opt || exit 78
 clear_transaction || exit 78
 transaction_active=0
 echo "ADC_LINUX_SIGNED_COMMISSIONING_READY $source"
