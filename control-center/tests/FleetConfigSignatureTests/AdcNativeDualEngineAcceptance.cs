@@ -296,14 +296,16 @@ internal static class AdcNativeDualEngineAcceptance
                     l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled};
             }
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
-            Write(policyPath,new {schema=rotation?3:separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
+            var policyDocument=JsonSerializer.SerializeToNode(new {schema=rotation?3:separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
                 gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
-                    purpose=rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy,
-                    persistence=rotation?new {gateway=Path.Combine(candidate,"gateway-authority.json"),l4=Path.Combine(candidate,"l4-authority.json")}:null});
+                    purpose=rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy},json)!.AsObject();
+            if(rotation)policyDocument["persistence"]=JsonSerializer.SerializeToNode(new {
+                gateway=Path.Combine(candidate,"gateway-authority.json"),l4=Path.Combine(candidate,"l4-authority.json")},json);
+            Write(policyPath,policyDocument);
             string? healthJson=null;
             int Operator(string command)
             {

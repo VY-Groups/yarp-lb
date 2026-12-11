@@ -325,9 +325,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 value={"fleetScope":"licensed-rotation-ci","redis":f"localhost:{redis_port},ssl=true,sslHost=localhost,user={role},password={password}",
                     "hmacKeyBase64":keys[role],"capacity":32}
                 if role=="gateway":
-                    value.update(clusterId="shared",clusterSha256=digest,lifetimeMinutes=15)
+                    value.update(clusterId="shared",clusterSha256=digest,lifetimeMinutes=60)
                 else:
-                    value.update(configurationSha256=digest,listenerNames=["tcp","udp"],lifetimeSeconds=900)
+                    value.update(configurationSha256=digest,listenerNames=["tcp","udp"],lifetimeSeconds=3600)
                 return json.dumps(value,separators=(",",":")).encode()
             def import_authority(role,raw):
                 stage=commissioned/"controller/persistence-import"
@@ -341,7 +341,14 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 finally:source.unlink()
             def binding_snapshot():
                 names=redis_cli("KEYS","gatewaycore:persistence:v1:*:bindings").splitlines()
-                return {name:redis_cli("HGETALL",name) for name in sorted(names)}
+                result={}
+                for name in sorted(names):
+                    values=redis_cli("HGETALL",name).splitlines()
+                    expiry=redis_cli("ZRANGE",name.removesuffix("bindings")+"expiry","0","-1","WITHSCORES").splitlines()
+                    if len(values)<4 or len(values)%2 or len(expiry)!=len(values)-2:
+                        raise RuntimeError("Redis binding or expiration inventory differs")
+                    result[name]=(sorted(zip(values[::2],values[1::2])),sorted(zip(expiry[::2],expiry[1::2])))
+                return result
         def files(directory,t,v,marker):
             manifest=[{"id":i,"ip":ip,"port":port,"protocol":proto} for i,ip,port,proto in [
                 ("gateway-http","127.0.0.1",http_port,"HTTP"),("gateway-https","127.0.0.1",https_port,"HTTPS3"),
