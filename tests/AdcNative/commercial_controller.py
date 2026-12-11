@@ -119,7 +119,22 @@ with tempfile.TemporaryDirectory(prefix="adc-linux-install-",dir="/root") as wor
         commission(digest(verifier),trust_pin,78)
         must_uncommissioned()
     finally:manifest.write_bytes(saved)
+    # Force a failure after actual signed publication and real provisioning.
+    try:
+        provision.write_bytes(original_provision+b"\nexit 73\n")
+        commission(digest(verifier),trust_pin,73,digest(provision))
+        must_uncommissioned()
+        assert not pathlib.Path("/var/lib/gatewaycore-adc-fresh.transaction").exists()
+    finally:provision.write_bytes(original_provision)
+    root.mkdir(mode=0o700)
+    sentinel=root/"preexisting-fixture"
+    sentinel.write_bytes(b"preserve-existing")
+    try:
+        commission(digest(verifier),trust_pin,78)
+        assert sentinel.read_bytes()==b"preserve-existing" and not app_root.exists()
+    finally:sentinel.unlink();root.rmdir()
     commission(digest(verifier),trust_pin,0)
+    print("ADC_LINUX_FRESH_PROVISION_FAILURE_RETRY_PASS",flush=True)
     publish(trust_pin,0,"verify-installed-adc",app_root)
     commission(digest(verifier),trust_pin,78)
     assert root.is_dir() and app_root.is_dir()

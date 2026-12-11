@@ -54,6 +54,8 @@ cleanup() {
     rmdir -- "$lock"
 }
 trap cleanup EXIT
+[[ ! -e /var/lib/gatewaycore-adc-fresh.transaction && ! -L /var/lib/gatewaycore-adc-fresh.transaction ]] ||
+    { echo 'Fresh installation recovery required' >&2; exit 78; }
 work=$(mktemp -d /root/gatewaycore-adc-finalizer.XXXXXXXX)
 install -m 0700 -- "$verifier" "$work/verifier"
 install -m 0600 -- "$trust" "$work/trust.json"
