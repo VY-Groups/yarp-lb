@@ -77,14 +77,17 @@ function Assert-Fresh {
         }
     }
 }
-function Copy-Pinned([string]$Source,[string]$Destination,[string]$Pin,[long]$Limit){
+function Copy-Pinned([string]$Source,[string]$Destination,[string]$Pin,[long]$Limit,[ValidateSet('release-verifier','release-trust','staged-input','role-script','provision-script')][string]$Purpose){
     $inputFile=[IO.File]::Open($Source,'Open','Read','Read')
     try{
         if($inputFile.Length -le 0 -or $inputFile.Length -gt $Limit){throw 'Invalid release authority size'}
         $outputFile=[IO.File]::Open($Destination,'CreateNew','Write','None')
         try{$inputFile.CopyTo($outputFile);$outputFile.Flush($true)}finally{$outputFile.Dispose()}
     }finally{$inputFile.Dispose()}
-    if((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -cne $Pin.ToUpperInvariant()){throw 'Independent release authority digest mismatch'}
+    if((Get-FileHash -LiteralPath $Destination -Algorithm SHA256).Hash -cne $Pin.ToUpperInvariant()){
+        [Console]::Error.WriteLine('ADC_WINDOWS_PIN_REFUSED '+$Purpose)
+        throw 'Independent release authority digest mismatch'
+    }
 }
 function Invoke-Verified([string]$Action,[string]$Path,[string]$Marker){
     $info=[Diagnostics.ProcessStartInfo]::new()
@@ -259,7 +262,7 @@ function Invoke-ProtectedStage {
         if($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -notin $allowed){throw 'Unprotected staging destination'}
     }
     $pinned=Join-Path $scratch 'external-input.bin'
-    Copy-Pinned $StageInput $pinned $AuthorityPin $limit
+    Copy-Pinned $StageInput $pinned $AuthorityPin $limit 'staged-input'
     $temporary=Join-Path $parent ('.adc-stage-'+[Guid]::NewGuid().ToString('N'))
     $created=$false
     try{
@@ -296,7 +299,7 @@ function Invoke-LicenseBinding {
     $scopeOutput=Invoke-Controller '--adc-controller license-scope'
     if($scopeOutput -cne ('ADC_CONTROLLER_LICENSE_SCOPE '+$ExpectedScope)){throw 'Independent controller license scope mismatch'}
     $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
-    Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
+    Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576 'role-script'
     # All three permanent identities must prove the same allocation before
     # changing a service definition. Role jobs never start traffic listeners.
     foreach($role in @('gateway','l4')){
@@ -493,8 +496,8 @@ try{
     }
     $pinnedVerifier=Join-Path $scratch 'GatewayCore.ReleasePackageVerifier.exe'
     $pinnedTrust=Join-Path $scratch 'release-trust.json'
-    Copy-Pinned $ReleaseVerifier $pinnedVerifier $VerifierSha256 536870912
-    Copy-Pinned $ReleaseTrust $pinnedTrust $ReleaseTrustSha256 16384
+    Copy-Pinned $ReleaseVerifier $pinnedVerifier $VerifierSha256 536870912 'release-verifier'
+    Copy-Pinned $ReleaseTrust $pinnedTrust $ReleaseTrustSha256 16384 'release-trust'
     if($finalizing){
         [Console]::Error.WriteLine('ADC_WINDOWS_FINALIZE_STAGE verify-release')
         Invoke-Verified 'verify-installed-adc' $installed 'ADC_RELEASE_PACKAGES_VERIFIED'
@@ -553,7 +556,7 @@ try{
             }
         }elseif($roleAction){
             $pinnedRole=Join-Path $scratch 'Invoke-RoleLicense.ps1'
-            Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576
+            Copy-Pinned $RoleLicenseScript $pinnedRole $RoleLicenseSha256 1048576 'role-script'
             $command=$AuthorityAction.Substring(5)
             $params=@{Role=$AuthorityRole;Command=$command;ReleaseVerifier=$pinnedVerifier;
                 VerifierSha256=$VerifierSha256;ReleaseTrust=$pinnedTrust;ReleaseTrustSha256=$ReleaseTrustSha256;SourceCommit=$SourceCommit}
@@ -584,7 +587,7 @@ try{
         Assert-DisabledRoles
     }else{
         $pinnedProvision=Join-Path $scratch 'Provision-Identities.ps1'
-        Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576
+        Copy-Pinned $ProvisionScript $pinnedProvision $ProvisionSha256 1048576 'provision-script'
         if($hasTransaction){Undo-FreshCommissioning}
         Assert-Fresh
         if(Test-Path -LiteralPath $transactionDir){throw 'Existing fresh transaction'}

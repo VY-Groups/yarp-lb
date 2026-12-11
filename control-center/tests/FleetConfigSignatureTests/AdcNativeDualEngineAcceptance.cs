@@ -340,7 +340,9 @@ internal static class AdcNativeDualEngineAcceptance
                     using var rejected=Process.Start(info)??throw new InvalidOperationException("Finalizer did not start.");
                     var refusedError=rejected.StandardError.ReadToEndAsync();
                     if(!rejected.WaitForExit(30000)){rejected.Kill(true);throw new TimeoutException("Finalizer refusal deadline expired.");}
-                    _=refusedError.GetAwaiter().GetResult();
+                    var refusal=refusedError.GetAwaiter().GetResult();
+                    if(windows)Must(refusal.Split('\n').Any(line=>line.Trim()=="ADC_WINDOWS_PIN_REFUSED release-verifier"),
+                        "wrong verifier pin refused for the exact input purpose");
                     info.RedirectStandardError=false;
                     Must(rejected.ExitCode==(windows?1:78),"finalizer refuses independently wrong verifier pin");
                     Console.WriteLine("ADC_EXPECTED_WRONG_VERIFIER_REFUSAL_PASS");
