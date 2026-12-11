@@ -72,6 +72,15 @@ internal static class AdcNativeDualEngineAcceptance
             }
             return;
         }
+        var rotation=operation is "persistence-commit" or "persistence-rollback";
+        if(rotation)
+        {
+            if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
+                Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT") is null||
+                Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true")
+                throw new InvalidOperationException("Dedicated licensed Linux rotation fixture required.");
+            operation=operation["persistence-".Length..];
+        }
         var activation=operation is "activation-rollback" or "activation-commit";
         var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
         if(!activation&&!upgrade&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
@@ -96,7 +105,28 @@ internal static class AdcNativeDualEngineAcceptance
         {
             var paths=directory==config?activePaths:new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}
                 .Select(name=>Path.Combine(directory,name)).ToArray();
-            return new(File.ReadAllBytes(paths[0]),File.ReadAllBytes(paths[1]),File.ReadAllBytes(paths[2]),revision,File.ReadAllBytes(paths[3]));
+            byte[]? gw=null,l4Bytes=null;
+            try
+            {
+                if(rotation)
+                {
+                    if(directory==config)(gw,l4Bytes)=AdcPersistenceDeploymentFiles.Commissioned().Read();
+                    else
+                    {
+                        gw=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(
+                            Path.Combine(directory,"gateway-authority.json"),"disposable gateway authority",16384,requireSingleLink:true);
+                        l4Bytes=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(
+                            Path.Combine(directory,"l4-authority.json"),"disposable L4 authority",16384,requireSingleLink:true);
+                    }
+                }
+                return new(File.ReadAllBytes(paths[0]),File.ReadAllBytes(paths[1]),File.ReadAllBytes(paths[2]),revision,
+                    File.ReadAllBytes(paths[3]),gw,l4Bytes);
+            }
+            finally
+            {
+                if(gw is not null)CryptographicOperations.ZeroMemory(gw);
+                if(l4Bytes is not null)CryptographicOperations.ZeroMemory(l4Bytes);
+            }
         }
         if(operation=="initial-management")
         {
@@ -206,7 +236,7 @@ internal static class AdcNativeDualEngineAcceptance
                 JsonSerializer.Serialize(stream,value,json);stream.Flush(true);
             }
             var approvalPath=Path.Combine(secrets,"approval-"+sequence+".json");
-            Write(approvalPath,new AdcHostApproval.Document(3,node,tx,sequence,0,revision,before.Identity,after.Identity,["vip-http"]));
+            Write(approvalPath,new AdcHostApproval.Document(rotation?4:3,node,tx,sequence,0,revision,before.Identity,after.Identity,["vip-http"]));
             var grantPath=Path.Combine(secrets,"grant-"+sequence+".json");
             Write(grantPath,grant);
             object PinFile(string path)=>new {path,sha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))};
@@ -243,7 +273,7 @@ internal static class AdcNativeDualEngineAcceptance
                 if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
                 using var file=new FileStream(lockPath,options);file.Flush(true);
             }
-            var migration=separate&&!activation&&!upgrade&&sequence is 1 or 3;
+            var migration=separate&&!rotation&&!activation&&!upgrade&&sequence is 1 or 3;
             string RequireUpgradeEnv(string name)=>Environment.GetEnvironmentVariable(name)??throw new InvalidOperationException("Missing native upgrade fixture input.");
             string? previousSource=null,targetSource=null,worker=null,verifierPath=null,trustPath=null,trustPin=null;
             object? upgradePolicy=null;
@@ -266,13 +296,14 @@ internal static class AdcNativeDualEngineAcceptance
                     l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled};
             }
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
-            Write(policyPath,new {schema=separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
+            Write(policyPath,new {schema=rotation?3:separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
                 gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
-                    purpose=activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy});
+                    purpose=rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy,
+                    persistence=rotation?new {gateway=Path.Combine(candidate,"gateway-authority.json"),l4=Path.Combine(candidate,"l4-authority.json")}:null});
             string? healthJson=null;
             int Operator(string command)
             {
@@ -600,6 +631,13 @@ internal static class AdcNativeDualEngineAcceptance
             var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
             Must(Operator(migration?"recover-migration":"recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
                 "shipping terminal recovery is idempotent without service mutation");
+            if(rotation)
+            {
+                Must(terminal?.Schema==4&&Read(config).Identity==target.Identity,
+                    "real signed authority transaction recorded schema-4 exact observed receipt");
+                Console.WriteLine("ADC_NATIVE_DUAL_"+operation.ToUpperInvariant()+"_PASS");
+                return;
+            }
             if(separate)
             {
                 var expectedProof=operation=="rollback"?"verify-runtime-before":"verify-runtime-after";

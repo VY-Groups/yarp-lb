@@ -119,8 +119,12 @@ jobs:
         run: sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH env GC_ADC_SEPARATE_IDENTITIES=true python3 tests/AdcNative/dual_engine.py
 
   licensed-native-raft-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [standard, persistence-rotation]
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: Cache NuGet packages
@@ -186,6 +190,14 @@ jobs:
             -o Acquire::http::Timeout=20 \
             -o Acquire::https::Timeout=20 \
             -o DPkg::Lock::Timeout=30
+      - name: Install Redis TLS fixture prerequisites
+        if: matrix.scenario == 'persistence-rotation'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
+            timeout 180s sudo apt-get install --yes redis-server redis-tools -o Acquire::Retries=1 -o Acquire::http::Timeout=20
+          fi
       - name: Install pinned disposable authenticated STARTTLS fixture
         run: python -m pip install aiosmtpd==1.4.6
       - name: Build licensed shipping engines with disposable authority
@@ -218,6 +230,9 @@ jobs:
           set -euo pipefail
           export GC_ADC_NATIVE_ONLY=true
           export GC_ADC_SEPARATE_IDENTITIES=true
+          if [[ "${{ matrix.scenario }}" == persistence-rotation ]]; then
+            export GC_ADC_PERSISTENCE_ROTATION=true
+          fi
           export GC_ADC_COMMERCIAL_ROOT="$RUNNER_TEMP/adc-licensed-native"
           export GC_FLEET_QUORUM_DLL="$GITHUB_WORKSPACE/tests/FleetQuorumAcceptance/bin/Release/net10.0/FleetQuorumAcceptance.dll"
           python3 tests/WafEtcd/commercial_fleet_quorum.py
