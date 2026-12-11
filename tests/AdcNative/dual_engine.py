@@ -1223,45 +1223,86 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     if name!="l4.json" and f.read_bytes()!=policy_baseline[name]:
                         raise RuntimeError("Phase 3 policy changed unrelated configuration: "+name)
                 wait(readiness,"Phase 3 signed policy authenticated readiness")
-            def policy_traffic(expected):
+            used_udp_sources=set()
+            def policy_traffic(protocol,expected,port=None):
                 cfg=json.loads(active["l4.json"].read_bytes())
-                with socket.create_connection(("127.0.0.1",cfg["Tcp"][0]["ListenPort"]),timeout=2) as client:
-                    client.sendall(PHASE3_POLICY_PAYLOAD)
-                    reply=b""
-                    while len(reply)<len(expected):
-                        chunk=client.recv(len(expected)-len(reply))
-                        if not chunk:break
-                        reply+=chunk
-                    if reply!=expected:return False
-                # New source endpoint each time, rather than an existing
-                # UDP relay whose pin must survive primary recovery.
-                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as client:
-                    client.settimeout(2)
-                    client.connect(("127.0.0.1",cfg["Udp"][0]["ListenPort"]))
-                    client.send(PHASE3_POLICY_PAYLOAD)
-                    return client.recv(1024)==expected
+                target=("127.0.0.1",port if port is not None else cfg[protocol][0]["ListenPort"])
+                if protocol=="Tcp":
+                    with socket.create_connection(target,timeout=2) as client:
+                        client.sendall(PHASE3_POLICY_PAYLOAD)
+                        reply=b""
+                        while len(reply)<len(expected):
+                            chunk=client.recv(len(expected)-len(reply))
+                            if not chunk:break
+                            reply+=chunk
+                        return reply==expected
+                # The OS may reuse a closed client's ephemeral port before
+                # its existing UDP relay expires. Explicitly reject reuse.
+                for _ in range(64):
+                    with bound(socket.SOCK_DGRAM) as client:
+                        source=client.getsockname()
+                        if source in used_udp_sources:continue
+                        used_udp_sources.add(source)
+                        client.settimeout(2)
+                        client.connect(target)
+                        client.send(PHASE3_POLICY_PAYLOAD)
+                        return client.recv(1024)==expected
+                raise RuntimeError("Unable to allocate fresh UDP policy source")
+            def verify_policy_traffic(expected,label):
+                for protocol in ("Tcp","Udp"):
+                    wait(lambda:policy_traffic(protocol,expected),label+" "+protocol)
+                    print("ADC_PHASE3_PRIORITY_"+protocol.upper()+"_"+label.replace(" ","_").upper()+"_PASS",flush=True)
+            def recoverable_udp(origin,enabled,shutdown):
+                # Drain unavailable-phase probes immediately without replying.
+                # Starting recvfrom after recovery would reply to expired
+                # Windows UDP peers and can produce WSAECONNRESET (10054).
+                origin.settimeout(.25)
+                while not shutdown.is_set():
+                    try:
+                        data,peer=origin.recvfrom(1024)
+                        if enabled.is_set():origin.sendto(policy_echo(data,b"primary:"),peer)
+                    except socket.timeout:continue
+                    except ConnectionResetError as exc:
+                        if windows and getattr(exc,"winerror",None)==10054:
+                            continue
+                        raise
+                    except OSError:
+                        if shutdown.is_set():return
+                        raise
             with bound() as primary_tcp,bound(socket.SOCK_DGRAM) as primary_udp:
-                # Ports are reserved but do not accept/respond until the
-                # deliberate primary recovery, so backup is the only healthy target.
+                # Primary TCP remains non-listening; UDP drains without
+                # replies until deliberate recovery, so backup alone is healthy.
+                enabled=threading.Event();shutdown=threading.Event()
+                udp_worker=threading.Thread(target=recoverable_udp,args=(primary_udp,enabled,shutdown),daemon=True)
+                udp_worker.start()
                 prepare_priority(primary_tcp.getsockname()[1],primary_udp.getsockname()[1])
                 invoke("commit",10)
                 verify_priority_bytes()
-                wait(lambda:policy_traffic(PHASE3_POLICY_PAYLOAD),"signed priority policy backup traffic")
+                verify_policy_traffic(PHASE3_POLICY_PAYLOAD,"backup")
                 threading.Thread(target=echo_tcp,args=(primary_tcp,b"primary:"),daemon=True).start()
-                threading.Thread(target=echo_udp,args=(primary_udp,b"primary:"),daemon=True).start()
+                enabled.set()
                 preferred=b"primary:"+PHASE3_POLICY_PAYLOAD
-                wait(lambda:policy_traffic(preferred),"signed priority policy recovered primary")
+                # Prove the recovered fixture directly before asking the
+                # native engine to detect recovery and select new flows.
+                for protocol,origin in (("Tcp",primary_tcp),("Udp",primary_udp)):
+                    wait(lambda:policy_traffic(protocol,preferred,origin.getsockname()[1]),
+                        "direct recovered primary "+protocol,seconds=10)
+                    print("ADC_PHASE3_DIRECT_PRIMARY_"+protocol.upper()+"_PASS",flush=True)
+                verify_policy_traffic(preferred,"recovered primary")
                 original={name:f.read_bytes() for name,f in active.items()}
                 with bound() as bad_tcp,bound(socket.SOCK_DGRAM) as bad_udp:
                     prepare_priority(bad_tcp.getsockname()[1],bad_udp.getsockname()[1],True)
                     invoke("rollback",11)
                     verify_restored()
-                    wait(lambda:policy_traffic(preferred),"restored signed priority policy traffic")
+                    verify_policy_traffic(preferred,"rollback restored primary")
                 for name,data in policy_baseline.items():(candidate/name).write_bytes(data)
                 invoke("commit",12)
                 verify_priority_bytes()
-                wait(lambda:policy_traffic(PHASE3_POLICY_PAYLOAD),"signed policy baseline restoration traffic")
+                verify_policy_traffic(PHASE3_POLICY_PAYLOAD,"baseline restored")
                 original={name:f.read_bytes() for name,f in active.items()}
+                shutdown.set()
+                udp_worker.join(timeout=2)
+                if udp_worker.is_alive():raise RuntimeError("Primary UDP fixture did not stop")
             print("ADC_PHASE3_SIGNED_PRIMARY_BACKUP_RECOVERY_ROLLBACK_PASS",flush=True)
         if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if separate:
