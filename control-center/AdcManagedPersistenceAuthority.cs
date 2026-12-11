@@ -86,7 +86,7 @@ internal static class AdcManagedPersistenceAuthority
         var stream = PrivateKeyFileSecurity.OpenPrivateFileRead(path,"ADC role persistence authority",requireSingleLink:true);
         try
         {
-            CheckWindowsAcl(stream.GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner),
+            CheckWindowsAcl(stream.GetAccessControl(),
                 [RoleSid(role)],false);
             return stream;
         }
@@ -108,30 +108,30 @@ internal static class AdcManagedPersistenceAuthority
         }
         else
         {
-        // Even opt-out must be read from the expected protected role path.
-        // An absent pair in an arbitrary or linked directory is not opt-out.
-        var account = role == "gateway" ? "gateway-gateway" : "gateway-l4";
-        var roleId = new System.Diagnostics.ProcessStartInfo("/usr/bin/id")
-        {
-            UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardError=true
-        };
-        roleId.ArgumentList.Add("-u"); roleId.ArgumentList.Add("--"); roleId.ArgumentList.Add(account);
-        using (var process = System.Diagnostics.Process.Start(roleId) ?? throw new InvalidDataException())
-        {
-            var output = process.StandardOutput.ReadToEndAsync();
-            var errors = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(5000))
+            // Even opt-out must be read from the expected protected role path.
+            // An absent pair in an arbitrary or linked directory is not opt-out.
+            var account = role == "gateway" ? "gateway-gateway" : "gateway-l4";
+            var roleId = new System.Diagnostics.ProcessStartInfo("/usr/bin/id")
             {
-                process.Kill(entireProcessTree:true);
-                throw new InvalidDataException("Managed persistence identity lookup timed out.");
+                UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardError=true
+            };
+            roleId.ArgumentList.Add("-u"); roleId.ArgumentList.Add("--"); roleId.ArgumentList.Add(account);
+            using (var process = System.Diagnostics.Process.Start(roleId) ?? throw new InvalidDataException())
+            {
+                var output = process.StandardOutput.ReadToEndAsync();
+                var errors = process.StandardError.ReadToEndAsync();
+                if (!process.WaitForExit(5000))
+                {
+                    process.Kill(entireProcessTree:true);
+                    throw new InvalidDataException("Managed persistence identity lookup timed out.");
+                }
+                if (process.ExitCode != 0 || !output.Wait(1000) || !errors.Wait(1000) ||
+                    !uint.TryParse(output.Result.Trim(),out var uid) || uid == 0 || uid != EffectiveUser())
+                    throw new InvalidDataException("Unexpected managed persistence identity.");
             }
-            if (process.ExitCode != 0 || !output.Wait(1000) || !errors.Wait(1000) ||
-                !uint.TryParse(output.Result.Trim(),out var uid) || uid == 0 || uid != EffectiveUser())
-                throw new InvalidDataException("Unexpected managed persistence identity.");
-        }
-        for(string? parent=directory;parent is not null;parent=Path.GetDirectoryName(parent))
-            if((File.GetAttributes(parent)&FileAttributes.ReparsePoint)!=0)
-                throw new InvalidDataException("Linked managed persistence directory.");
+            for(string? parent=directory;parent is not null;parent=Path.GetDirectoryName(parent))
+                if((File.GetAttributes(parent)&FileAttributes.ReparsePoint)!=0)
+                    throw new InvalidDataException("Linked managed persistence directory.");
         }
         // Enumeration observes dangling symlinks as present and does not
         // interpret an unreadable directory as an unconfigured authority.

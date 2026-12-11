@@ -15,8 +15,15 @@ foreach ($sid in @($admin,$system)) {
 [IO.Directory]::CreateDirectory($stage,$acl) | Out-Null
 $dll='control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll'
 function Invoke-Fixture([string[]]$Arguments,[bool]$Success) {
-    $output=& dotnet $dll @Arguments 2>&1
-    if (($LASTEXITCODE -eq 0) -ne $Success) { throw ('Unexpected persistence fixture result: '+$Arguments[0]) }
+    # Windows PowerShell 5.1 native stderr can become a terminating
+    # ErrorRecord under Stop. Capture the process exit, not that conversion.
+    $previous=$ErrorActionPreference
+    try {
+        $ErrorActionPreference='Continue'
+        $output=& dotnet $dll @Arguments 2>&1
+        $exitCode=$LASTEXITCODE
+    } finally { $ErrorActionPreference=$previous }
+    if (($exitCode -eq 0) -ne $Success) { throw ('Unexpected persistence fixture result: '+$Arguments[0]) }
 }
 try {
     foreach ($role in @('gateway','l4')) {
