@@ -11,6 +11,7 @@ internal static class AdcFileDeploymentRuntimeTests
     private sealed class Host(string manifest,string gateway,string l4,string revision) : IAdcHostLifecycle
     {
         internal bool Held, Gateway=true, L4=true, FailGatewayOnce;
+        internal Action? OnFailedGateway;
         internal readonly List<string> Calls=[];
         private sealed class Lease(Host owner):IDisposable { public void Dispose()=>owner.Held=false; }
         public IDisposable AcquireAuthority()
@@ -34,6 +35,7 @@ internal static class AdcFileDeploymentRuntimeTests
                 FailGatewayOnce=false;
                 // Simulate a partial, malformed write while candidate starts.
                 File.WriteAllText(l4,"{broken");
+                OnFailedGateway?.Invoke();
                 throw new InvalidOperationException("candidate gateway failed after L4 start");
             }
             Gateway=true;
@@ -116,6 +118,92 @@ internal static class AdcFileDeploymentRuntimeTests
                 File.ReadAllBytes(l4).SequenceEqual(after.L4Bytes()) &&
                 File.ReadAllBytes(settings).SequenceEqual(after.GatewayListenerSettingsBytes()!),"successful deployment commits independently read four active files");
             Must(security.SequenceEqual(new[]{plan,gateway,l4,settings}.Select(Security)),"successful replacement preserves security metadata");
+
+            // Independent journal: a legacy four-file history must not be
+            // silently promoted to an authority-bearing history.
+            var rotationJournal=Path.Combine(dir,"rotation-journal");
+            if(OperatingSystem.IsWindows())WindowsStateProtection.CreateNewOfflinePrivateDirectory(rotationJournal);
+            else Directory.CreateDirectory(rotationJournal,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+            byte[] A(string marker)=>Encoding.UTF8.GetBytes("{\"fixture\":\""+marker+"\"}");
+            var oldGw=A("gateway-before");var oldL4=A("l4-before");
+            var newGw=A("gateway-after");var newL4=A("l4-after");
+            AdcDeploymentBundle WithAuthority(byte[] g,byte[] l)=>new(after.PlanBytes(),after.GatewayBytes(),after.L4Bytes(),
+                revision,after.GatewayListenerSettingsBytes(),g,l);
+            var legacyJson=System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(after.Identity))!.AsObject();
+            Must(!legacyJson.ContainsKey("GatewayAuthoritySha256")&&!legacyJson.ContainsKey("L4AuthoritySha256")&&
+                !legacyJson.ContainsKey("HasPersistence"),"legacy signed identity serialization unchanged");
+            var rotationBefore=WithAuthority(oldGw,oldL4);
+            var rotationAfter=WithAuthority(newGw,newL4);
+            Must(AdcDeploymentJournal.IsReversibleChange(rotationBefore.Identity,rotationAfter.Identity),
+                "same-route authority-only change is reversible");
+            Must(!AdcDeploymentJournal.IsReversibleChange(after.Identity,rotationAfter.Identity),
+                "legacy history cannot silently enroll authority");
+            var authorityFiles=AdcPersistenceDeploymentFiles.PrivateFixture(dir);
+            var authorityPaths=authorityFiles.Paths;
+            Seed(authorityPaths[0],oldGw);Seed(authorityPaths[1],Encoding.ASCII.GetBytes(rotationBefore.Identity.GatewayAuthoritySha256!));
+            Seed(authorityPaths[2],oldL4);Seed(authorityPaths[3],Encoding.ASCII.GetBytes(rotationBefore.Identity.L4AuthoritySha256!));
+            var authoritySecurity=authorityPaths.Select(Security).ToArray();
+            runtime=new AdcFileDeploymentRuntime(host,plan,gateway,l4,settings,persistence:authorityFiles);
+            journal=new AdcDeploymentJournal(rotationJournal);
+            backups=new AdcDeploymentBackupStore(rotationJournal);
+            coordinator=new AdcDeploymentCoordinator(journal,backups,runtime,"node",pinned);
+            id="rollout_2123456789ABCDEF01234567";
+            grant=AdcDeploymentAuthorization.Sign(key.ExportPkcs8PrivateKeyPem(),id,"node",rotationBefore,rotationAfter,1,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds()+120);
+            Must(!AdcDeploymentAuthorization.Verify(pinned,id,"node",rotationBefore,WithAuthority(newGw,oldL4),grant,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds()),"signed grant rejects authority substitution");
+            Must(!AdcDeploymentAuthorization.Verify(pinned,id,"node",rotationBefore,after,grant,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds()),"signed grant rejects authority omission");
+            host.FailGatewayOnce=true;
+            host.OnFailedGateway=()=>File.WriteAllText(authorityPaths[3],"partial-pin");
+            rejected=false;
+            try{coordinator.Deploy(id,rotationBefore,rotationAfter,[],grant);}
+            catch(InvalidOperationException){rejected=true;}
+            host.OnFailedGateway=null;
+            Must(rejected&&journal.Read() is {Schema:4,Phase:Phase.RolledBack}&&
+                File.ReadAllBytes(authorityPaths[0]).SequenceEqual(oldGw)&&File.ReadAllBytes(authorityPaths[2]).SequenceEqual(oldL4)&&
+                File.ReadAllText(authorityPaths[1])==rotationBefore.Identity.GatewayAuthoritySha256&&
+                File.ReadAllText(authorityPaths[3])==rotationBefore.Identity.L4AuthoritySha256,
+                "failed activation restores both authorities and pins from durable archive");
+            var reopened=new AdcDeploymentBackupStore(rotationJournal).Load(id,1,rotationBefore.Identity);
+            Must(reopened.GatewayAuthorityBytes()!.SequenceEqual(oldGw)&&reopened.L4AuthorityBytes()!.SequenceEqual(oldL4),
+                "authority rollback archive survives reopen");
+            id="rollout_3123456789ABCDEF01234567";
+            grant=AdcDeploymentAuthorization.Sign(key.ExportPkcs8PrivateKeyPem(),id,"node",rotationBefore,rotationAfter,2,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds()+120);
+            Must(coordinator.Deploy(id,rotationBefore,rotationAfter,[],grant).Phase==Phase.Committed&&
+                File.ReadAllBytes(authorityPaths[0]).SequenceEqual(newGw)&&File.ReadAllBytes(authorityPaths[2]).SequenceEqual(newL4)&&
+                journal.Read()?.Evidence?.Snapshot==rotationAfter.Identity,"authority-only signed transaction commits exact observed snapshot");
+            Must(authoritySecurity.SequenceEqual(authorityPaths.Select(Security)),"rotation preserves authority security metadata");
+            // Simulate a controller interruption after durable Applying and
+            // one file write; a new coordinator must recover using only the
+            // original archive, never the interrupted candidate.
+            id="rollout_4123456789ABCDEF01234567";
+            journal.Begin(id,3,rotationAfter.Plan,rotationBefore.Plan,[],rotationAfter.Identity,rotationBefore.Identity);
+            backups.Store(id,3,rotationAfter);
+            journal.Advance(id,3,Phase.Prepared,Phase.Applying);
+            File.WriteAllBytes(authorityPaths[0],oldGw);
+            var archivePath=Path.Combine(rotationJournal,id+"-3.json");
+            var originalArchive=File.ReadAllBytes(archivePath);
+            var archive=System.Text.Json.Nodes.JsonNode.Parse(originalArchive)!.AsObject();
+            archive["gatewayAuthority"]=Convert.ToBase64String(oldGw);
+            File.WriteAllText(archivePath,archive.ToJsonString());
+            coordinator=new AdcDeploymentCoordinator(new AdcDeploymentJournal(rotationJournal),
+                new AdcDeploymentBackupStore(rotationJournal),runtime,"node",pinned);
+            rejected=false;
+            try{coordinator.Recover(id,3);}
+            catch(InvalidDataException){rejected=true;}
+            Must(rejected&&journal.Read()?.Phase==Phase.RollingBack&&
+                File.ReadAllBytes(authorityPaths[0]).SequenceEqual(oldGw),
+                "tampered authority backup refuses compensation and preserves unresolved intent");
+            File.WriteAllBytes(archivePath,originalArchive);
+            Must(coordinator.Recover(id,3).Phase==Phase.RolledBack&&
+                File.ReadAllBytes(authorityPaths[0]).SequenceEqual(newGw)&&
+                File.ReadAllBytes(authorityPaths[2]).SequenceEqual(newL4)&&
+                File.ReadAllText(authorityPaths[1])==rotationAfter.Identity.GatewayAuthoritySha256&&
+                File.ReadAllText(authorityPaths[3])==rotationAfter.Identity.L4AuthoritySha256,
+                "reopened coordinator compensates interrupted authority write from exact archive");
+            Must(authoritySecurity.SequenceEqual(authorityPaths.Select(Security)),"interrupted rotation recovery preserves ACLs");
         }
         finally { Directory.Delete(root,true); }
     }

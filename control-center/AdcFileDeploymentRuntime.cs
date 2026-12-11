@@ -1,4 +1,6 @@
 using System.Security.AccessControl;
+using System.Security.Cryptography;
+using System.Text;
 using GatewayCore.Gslb.Contracts;
 using Observation = AdcDeploymentJournal.Observation;
 
@@ -28,17 +30,20 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
     private readonly string plan, gateway, l4;
     private readonly string? gatewayListenerSettings;
     private readonly AdcProvisionedActiveStorage? provisioned;
+    private readonly AdcPersistenceDeploymentFiles? persistence;
     internal AdcFileDeploymentRuntime(IAdcHostLifecycle host,string plan,string gateway,string l4,string? gatewayListenerSettings=null,
-        AdcProvisionedActiveStorage? provisioned=null)
+        AdcProvisionedActiveStorage? provisioned=null,AdcPersistenceDeploymentFiles? persistence=null)
     {
-        this.host=host;this.provisioned=provisioned;
+        this.host=host;this.provisioned=provisioned;this.persistence=persistence;
         this.plan=Full(plan); this.gateway=Full(gateway); this.l4=Full(l4);
         var comparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
         this.gatewayListenerSettings=gatewayListenerSettings is null?null:Full(gatewayListenerSettings);
         var paths=new[]{this.plan,this.gateway,this.l4}.Concat(this.gatewayListenerSettings is null?Array.Empty<string>():new[]{this.gatewayListenerSettings}).ToArray();
-        if (paths.Distinct(comparer).Count()!=paths.Length)
+        var allPaths=paths.Concat(persistence?.Paths??Array.Empty<string>()).ToArray();
+        if (allPaths.Distinct(comparer).Count()!=allPaths.Length)
             throw new InvalidDataException("Deployment files must be distinct.");
         foreach(var path in paths) Check(path);
+        persistence?.Check();
     }
     private static string Full(string path) => Path.IsPathFullyQualified(path)
         ? Path.GetFullPath(path) : throw new InvalidDataException("Deployment paths must be absolute.");
@@ -117,11 +122,27 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
 
     private void RequireSettings(AdcDeploymentBundle bundle)
     {
+        if((persistence is not null)!=bundle.Identity.HasPersistence)
+            throw new InvalidDataException("Persistence rotation requires an exact paired authority snapshot.");
         if((gatewayListenerSettings is null)!=(bundle.Identity.GatewayListenerSettingsSha256 is null))
             throw new InvalidDataException("Gateway listener settings must be included in the exact deployment snapshot.");
     }
-    private AdcDeploymentBundle ReadActual()=>new(Read(plan,65536),Read(gateway,262144),Read(l4,262144),
-        host.ReadApprovedRevision(),gatewayListenerSettings is null?null:Read(gatewayListenerSettings,65536));
+    private AdcDeploymentBundle ReadActual()
+    {
+        byte[]? gwAuthority=null,l4Authority=null;
+        if(persistence is not null)(gwAuthority,l4Authority)=persistence.Read();
+        try
+        {
+            return new(Read(plan,65536),Read(gateway,262144),Read(l4,262144),
+                host.ReadApprovedRevision(),gatewayListenerSettings is null?null:Read(gatewayListenerSettings,65536),
+                gwAuthority,l4Authority);
+        }
+        finally
+        {
+            if(gwAuthority is not null)CryptographicOperations.ZeroMemory(gwAuthority);
+            if(l4Authority is not null)CryptographicOperations.ZeroMemory(l4Authority);
+        }
+    }
 
     public IDisposable AcquireAuthority()=>host.AcquireAuthority();
     public void Validate(AdcDeploymentBundle bundle)
@@ -168,6 +189,8 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
         {
             RequireStopped(); Replace(gatewayListenerSettings,bundle.GatewayListenerSettingsBytes()!);
         }
+        if(persistence is not null)
+            persistence.Replace(bundle,RequireStopped);
         RequireStopped();
         if(host.ReadApprovedRevision()!=bundle.Identity.ApprovedRevision)
             throw new InvalidOperationException("Approved revision changed during replacement.");
@@ -176,5 +199,134 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
         host.StartGateway();
         host.RequireAuthority();
         // Coordinator independently calls Observe and only then commits.
+    }
+}
+
+
+/// <summary>Existing protected role authority and pin files only. Both
+/// services must be stopped and every mutation must retain the deployment
+/// lease. The coordinator's durable archive covers interrupted in-place
+/// writes. Never use this adapter for first import or live rotation.</summary>
+internal sealed class AdcPersistenceDeploymentFiles
+{
+    private readonly string[] paths;
+    private readonly Func<int,FileStream> open;
+    internal IReadOnlyList<string> Paths=>Array.AsReadOnly(paths);
+    private AdcPersistenceDeploymentFiles(string[] paths,Func<int,FileStream> open)
+    {
+        this.paths=paths;this.open=open;
+    }
+    internal static AdcPersistenceDeploymentFiles Commissioned()
+    {
+        var paths=new[]{"gateway","l4"}.SelectMany(role=>new[]{
+            Path.Combine(AdcManagedPersistenceAuthority.DirectoryFor(role),AdcManagedPersistenceAuthority.SettingsName),
+            Path.Combine(AdcManagedPersistenceAuthority.DirectoryFor(role),AdcManagedPersistenceAuthority.PinName)}).ToArray();
+        FileStream Open(int i)
+        {
+            var role=i<2?"gateway":"l4";
+            if(OperatingSystem.IsWindows())return AdcManagedPersistenceAuthority.OpenWindowsCommissioned(role,paths[i]);
+            if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
+            var account=role=="gateway"?"gateway-gateway":"gateway-l4";
+            var group=uint.Parse(AdcNativeServiceControl.Run("/usr/bin/id",["-g","--",account],
+                TimeSpan.FromSeconds(5)).Trim(),System.Globalization.CultureInfo.InvariantCulture);
+            return PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(paths[i],group);
+        }
+        return new(paths,Open);
+    }
+    // No caller-selectable shipping paths. The in-process acceptance fixture
+    // uses temporary private files to inject exact partial-write failures.
+    internal static AdcPersistenceDeploymentFiles PrivateFixture(string directory)
+    {
+        var paths=new[]{"gw-authority.json","gw-authority.sha256","l4-authority.json","l4-authority.sha256"}
+            .Select(n=>Path.Combine(directory,n)).ToArray();
+        FileStream Open(int i)
+        {
+            if(OperatingSystem.IsWindows())WindowsStateProtection.ValidateOfflineKeyRingDirectory(directory);
+            else if(OperatingSystem.IsLinux())PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(directory,"authority fixture");
+            else throw new PlatformNotSupportedException();
+            return PrivateKeyFileSecurity.OpenPrivateFileRead(paths[i],"authority fixture",requireSingleLink:true);
+        }
+        return new(paths,Open);
+    }
+    internal void Check()
+    {
+        for(int i=0;i<paths.Length;i++)using(open(i)){}
+    }
+    private byte[] ReadFile(int i,int maximum)
+    {
+        using var stream=open(i);
+        if(stream.Length<1||stream.Length>maximum)throw new InvalidDataException("Authority file size refused.");
+        var bytes=new byte[checked((int)stream.Length)];
+        try
+        {
+            stream.ReadExactly(bytes);
+            if(stream.ReadByte()!=-1)throw new InvalidDataException("Authority file changed.");
+            return bytes;
+        }
+        catch{CryptographicOperations.ZeroMemory(bytes);throw;}
+    }
+    private byte[] ReadRole(int index)
+    {
+        var data=ReadFile(index,16384);
+        try
+        {
+            var pin=ReadFile(index+1,64);
+            try
+            {
+                if(pin.Length!=64||!CryptographicOperations.FixedTimeEquals(
+                    Encoding.ASCII.GetBytes(Convert.ToHexString(SHA256.HashData(data))),pin))
+                    throw new InvalidDataException("Observed authority pin differs.");
+            }
+            finally{CryptographicOperations.ZeroMemory(pin);}
+            return data;
+        }
+        catch{CryptographicOperations.ZeroMemory(data);throw;}
+    }
+    internal (byte[] Gateway,byte[] L4) Read()
+    {
+        var gateway=ReadRole(0);
+        try{return(gateway,ReadRole(2));}
+        catch{CryptographicOperations.ZeroMemory(gateway);throw;}
+    }
+    internal void Replace(AdcDeploymentBundle bundle,Action requireStopped)
+    {
+        var gateway=bundle.GatewayAuthorityBytes();
+        var l4=bundle.L4AuthorityBytes();
+        try
+        {
+            if(gateway is null||l4 is null)throw new InvalidDataException("Paired authority bytes required.");
+            void ReplaceFile(int i,byte[] bytes)
+            {
+                requireStopped();
+                using(open(i)){}
+                using(var output=new FileStream(paths[i],FileMode.Open,FileAccess.Write,FileShare.None))
+                {
+                    output.Position=0;output.Write(bytes);output.SetLength(bytes.Length);output.Flush(true);
+                }
+                var observed=ReadFile(i,16384);
+                try
+                {
+                    if(!CryptographicOperations.FixedTimeEquals(bytes,observed))
+                        throw new InvalidDataException("Authority replacement readback differs.");
+                }
+                finally{CryptographicOperations.ZeroMemory(observed);}
+            }
+            ReplaceFile(0,gateway);ReplaceFile(1,Encoding.ASCII.GetBytes(bundle.Identity.GatewayAuthoritySha256!));
+            ReplaceFile(2,l4);ReplaceFile(3,Encoding.ASCII.GetBytes(bundle.Identity.L4AuthoritySha256!));
+            requireStopped();
+            var observed=Read();
+            try
+            {
+                if(!CryptographicOperations.FixedTimeEquals(gateway,observed.Gateway)||
+                   !CryptographicOperations.FixedTimeEquals(l4,observed.L4))
+                    throw new InvalidDataException("Paired authority readback differs.");
+            }
+            finally{CryptographicOperations.ZeroMemory(observed.Gateway);CryptographicOperations.ZeroMemory(observed.L4);}
+        }
+        finally
+        {
+            if(gateway is not null)CryptographicOperations.ZeroMemory(gateway);
+            if(l4 is not null)CryptographicOperations.ZeroMemory(l4);
+        }
     }
 }

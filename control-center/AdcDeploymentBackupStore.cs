@@ -14,7 +14,10 @@ internal sealed class AdcDeploymentBackupStore
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
     private sealed record Archive(int Schema, string Transaction, long Sequence,
-        string ApprovedRevision, byte[] Plan, byte[] Gateway, byte[] L4, byte[]? GatewayListenerSettings = null);
+        string ApprovedRevision, byte[] Plan, byte[] Gateway, byte[] L4, byte[]? GatewayListenerSettings = null,
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] byte[]? GatewayAuthority = null,
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] byte[]? L4Authority = null);
+    private static int SchemaFor(AdcDeploymentJournal.Snapshot snapshot)=>AdcDeploymentJournal.SchemaFor(snapshot)-1;
     private readonly string directory;
 
     internal AdcDeploymentBackupStore(string protectedDirectory)
@@ -42,12 +45,24 @@ internal sealed class AdcDeploymentBackupStore
     {
         CheckDirectory();
         var path = PathFor(transaction,sequence);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Archive(bundle.Identity.GatewayListenerSettingsSha256 is null?1:2,transaction,sequence,
-            bundle.Identity.ApprovedRevision,bundle.PlanBytes(),bundle.GatewayBytes(),bundle.L4Bytes(),bundle.GatewayListenerSettingsBytes()),Json);
-        if (bytes.Length > MaximumArchiveBytes) throw new InvalidDataException("Rollback archive exceeds bound.");
+        var gatewayAuthority=bundle.GatewayAuthorityBytes();
+        var l4Authority=bundle.L4AuthorityBytes();
+        byte[] bytes;
+        try
+        {
+            bytes = JsonSerializer.SerializeToUtf8Bytes(new Archive(SchemaFor(bundle.Identity),transaction,sequence,
+                bundle.Identity.ApprovedRevision,bundle.PlanBytes(),bundle.GatewayBytes(),bundle.L4Bytes(),bundle.GatewayListenerSettingsBytes(),
+                gatewayAuthority,l4Authority),Json);
+        }
+        finally
+        {
+            if(gatewayAuthority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(gatewayAuthority);
+            if(l4Authority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(l4Authority);
+        }
         var temporary = Path.Combine(directory,".adc-backup-"+Guid.NewGuid().ToString("N"));
         try
         {
+            if (bytes.Length > MaximumArchiveBytes) throw new InvalidDataException("Rollback archive exceeds bound.");
             var options = new FileStreamOptions { Mode=FileMode.CreateNew, Access=FileAccess.Write, Share=FileShare.None };
             if (OperatingSystem.IsLinux()) options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
             using (var stream=new FileStream(temporary,options))
@@ -76,14 +91,25 @@ internal sealed class AdcDeploymentBackupStore
         var bytes = PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"ADC rollback archive",MaximumArchiveBytes,requireSingleLink:true);
         try
         {
+            if(!StrictJsonPropertyNames.HasNoDuplicates(bytes))throw new InvalidDataException("Ambiguous rollback archive.");
             var row=JsonSerializer.Deserialize<Archive>(bytes,Json);
-            if (row is null || row.Schema!=(expected.GatewayListenerSettingsSha256 is null?1:2) || row.Transaction!=transaction || row.Sequence!=sequence ||
-                row.ApprovedRevision!=expected.ApprovedRevision)
-                throw new InvalidDataException("Rollback archive transaction or revision mismatch.");
-            var bundle=new AdcDeploymentBundle(row.Plan,row.Gateway,row.L4,row.ApprovedRevision,row.GatewayListenerSettings);
-            if (bundle.Identity!=expected)
-                throw new InvalidDataException("Rollback archive exact-byte identity mismatch.");
-            return bundle;
+            if(row is null)throw new InvalidDataException("Missing rollback archive.");
+            try
+            {
+                if(row.Schema!=SchemaFor(expected)||row.Transaction!=transaction||row.Sequence!=sequence||
+                   row.ApprovedRevision!=expected.ApprovedRevision)
+                    throw new InvalidDataException("Rollback archive transaction or revision mismatch.");
+                var bundle=new AdcDeploymentBundle(row.Plan,row.Gateway,row.L4,row.ApprovedRevision,row.GatewayListenerSettings,
+                    row.GatewayAuthority,row.L4Authority);
+                if (bundle.Identity!=expected)
+                    throw new InvalidDataException("Rollback archive exact-byte identity mismatch.");
+                return bundle;
+            }
+            finally
+            {
+                if(row.GatewayAuthority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(row.GatewayAuthority);
+                if(row.L4Authority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(row.L4Authority);
+            }
         }
         catch (JsonException ex) { throw new InvalidDataException("Invalid rollback archive JSON.",ex); }
         finally { System.Security.Cryptography.CryptographicOperations.ZeroMemory(bytes); }
