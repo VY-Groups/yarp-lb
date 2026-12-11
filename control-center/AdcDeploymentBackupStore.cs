@@ -59,10 +59,10 @@ internal sealed class AdcDeploymentBackupStore
             if(gatewayAuthority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(gatewayAuthority);
             if(l4Authority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(l4Authority);
         }
-        if (bytes.Length > MaximumArchiveBytes) throw new InvalidDataException("Rollback archive exceeds bound.");
         var temporary = Path.Combine(directory,".adc-backup-"+Guid.NewGuid().ToString("N"));
         try
         {
+            if (bytes.Length > MaximumArchiveBytes) throw new InvalidDataException("Rollback archive exceeds bound.");
             var options = new FileStreamOptions { Mode=FileMode.CreateNew, Access=FileAccess.Write, Share=FileShare.None };
             if (OperatingSystem.IsLinux()) options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
             using (var stream=new FileStream(temporary,options))
@@ -93,11 +93,12 @@ internal sealed class AdcDeploymentBackupStore
         {
             if(!StrictJsonPropertyNames.HasNoDuplicates(bytes))throw new InvalidDataException("Ambiguous rollback archive.");
             var row=JsonSerializer.Deserialize<Archive>(bytes,Json);
-            if (row is null || row.Schema!=SchemaFor(expected) || row.Transaction!=transaction || row.Sequence!=sequence ||
-                row.ApprovedRevision!=expected.ApprovedRevision)
-                throw new InvalidDataException("Rollback archive transaction or revision mismatch.");
+            if(row is null)throw new InvalidDataException("Missing rollback archive.");
             try
             {
+                if(row.Schema!=SchemaFor(expected)||row.Transaction!=transaction||row.Sequence!=sequence||
+                   row.ApprovedRevision!=expected.ApprovedRevision)
+                    throw new InvalidDataException("Rollback archive transaction or revision mismatch.");
                 var bundle=new AdcDeploymentBundle(row.Plan,row.Gateway,row.L4,row.ApprovedRevision,row.GatewayListenerSettings,
                     row.GatewayAuthority,row.L4Authority);
                 if (bundle.Identity!=expected)

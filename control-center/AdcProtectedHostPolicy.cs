@@ -38,7 +38,10 @@ internal sealed class AdcHostApproval
         s.ApprovedRevision==revision&&FleetRolloutJournal.IsDigest(s.PlanSha256)&&
         FleetRolloutJournal.IsDigest(s.ManifestBytesSha256)&&FleetRolloutJournal.IsDigest(s.GatewayConfigSha256)&&
         FleetRolloutJournal.IsDigest(s.L4ConfigSha256) &&
-        (s.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256));
+        (s.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256)) &&
+        s.GatewayAuthoritySha256 is null && s.L4AuthoritySha256 is null;
+    // Schema 2/3 host approvals remain four-file only. Authority-bound
+    // shipping policy requires a separately reviewed enrollment and gate.
     internal Document Read()
     {
         PrivateDirectory(Path.GetDirectoryName(path)!);

@@ -129,6 +129,9 @@ internal static class AdcFileDeploymentRuntimeTests
             var newGw=A("gateway-after");var newL4=A("l4-after");
             AdcDeploymentBundle WithAuthority(byte[] g,byte[] l)=>new(after.PlanBytes(),after.GatewayBytes(),after.L4Bytes(),
                 revision,after.GatewayListenerSettingsBytes(),g,l);
+            var legacyJson=System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(after.Identity))!.AsObject();
+            Must(!legacyJson.ContainsKey("GatewayAuthoritySha256")&&!legacyJson.ContainsKey("L4AuthoritySha256")&&
+                !legacyJson.ContainsKey("HasPersistence"),"legacy signed identity serialization unchanged");
             var rotationBefore=WithAuthority(oldGw,oldL4);
             var rotationAfter=WithAuthority(newGw,newL4);
             Must(AdcDeploymentJournal.IsReversibleChange(rotationBefore.Identity,rotationAfter.Identity),
@@ -172,6 +175,35 @@ internal static class AdcFileDeploymentRuntimeTests
                 File.ReadAllBytes(authorityPaths[0]).SequenceEqual(newGw)&&File.ReadAllBytes(authorityPaths[2]).SequenceEqual(newL4)&&
                 journal.Read()?.Evidence?.Snapshot==rotationAfter.Identity,"authority-only signed transaction commits exact observed snapshot");
             Must(authoritySecurity.SequenceEqual(authorityPaths.Select(Security)),"rotation preserves authority security metadata");
+            // Simulate a controller interruption after durable Applying and
+            // one file write; a new coordinator must recover using only the
+            // original archive, never the interrupted candidate.
+            id="rollout_4123456789ABCDEF01234567";
+            journal.Begin(id,3,rotationAfter.Plan,rotationBefore.Plan,[],rotationAfter.Identity,rotationBefore.Identity);
+            backups.Store(id,3,rotationAfter);
+            journal.Advance(id,3,Phase.Prepared,Phase.Applying);
+            File.WriteAllBytes(authorityPaths[0],oldGw);
+            var archivePath=Path.Combine(rotationJournal,id+"-3.json");
+            var originalArchive=File.ReadAllBytes(archivePath);
+            var archive=System.Text.Json.Nodes.JsonNode.Parse(originalArchive)!.AsObject();
+            archive["gatewayAuthority"]=Convert.ToBase64String(oldGw);
+            File.WriteAllText(archivePath,archive.ToJsonString());
+            coordinator=new AdcDeploymentCoordinator(new AdcDeploymentJournal(rotationJournal),
+                new AdcDeploymentBackupStore(rotationJournal),runtime,"node",pinned);
+            rejected=false;
+            try{coordinator.Recover(id,3);}
+            catch(InvalidDataException){rejected=true;}
+            Must(rejected&&journal.Read()?.Phase==Phase.RollingBack&&
+                File.ReadAllBytes(authorityPaths[0]).SequenceEqual(oldGw),
+                "tampered authority backup refuses compensation and preserves unresolved intent");
+            File.WriteAllBytes(archivePath,originalArchive);
+            Must(coordinator.Recover(id,3).Phase==Phase.RolledBack&&
+                File.ReadAllBytes(authorityPaths[0]).SequenceEqual(newGw)&&
+                File.ReadAllBytes(authorityPaths[2]).SequenceEqual(newL4)&&
+                File.ReadAllText(authorityPaths[1])==rotationAfter.Identity.GatewayAuthoritySha256&&
+                File.ReadAllText(authorityPaths[3])==rotationAfter.Identity.L4AuthoritySha256,
+                "reopened coordinator compensates interrupted authority write from exact archive");
+            Must(authoritySecurity.SequenceEqual(authorityPaths.Select(Security)),"interrupted rotation recovery preserves ACLs");
         }
         finally { Directory.Delete(root,true); }
     }
