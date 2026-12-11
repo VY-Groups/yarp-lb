@@ -26,6 +26,8 @@ internal sealed class DistributedHttpPersistence : IDisposable
     }
 
     private readonly ConnectionMultiplexer connection;
+    internal string AuthoritySha256 { get; }
+    private readonly SemaphoreSlim readiness = new(1,1);
     private readonly BoundedDistributedPersistence store;
     private readonly HttpPersistenceAdmission admission = new();
     internal HttpPersistenceAdmission Admission => admission;
@@ -34,9 +36,10 @@ internal sealed class DistributedHttpPersistence : IDisposable
     private readonly ConditionalWeakTable<ClusterConfig, Match> matches = new();
     private sealed record Match(bool Valid);
 
-    private DistributedHttpPersistence(ConnectionMultiplexer connection, Options options, byte[] secret)
+    private DistributedHttpPersistence(ConnectionMultiplexer connection, Options options, byte[] secret, string authoritySha256)
     {
         this.connection = connection;
+        AuthoritySha256 = authoritySha256;
         this.secret = secret;
         clusterId = options.ClusterId!;
         clusterPin = options.ClusterSha256!;
@@ -88,7 +91,7 @@ internal sealed class DistributedHttpPersistence : IDisposable
             redis = ConnectionMultiplexer.Connect(config);
             var server = redis.GetServer(config.EndPoints[0]);
             if (server.ServerType != ServerType.Standalone || server.IsReplica) throw new InvalidDataException();
-            var result = new DistributedHttpPersistence(redis, options, key);
+            var result = new DistributedHttpPersistence(redis, options, key, pin!);
             redis = null;
             key = null;
             return result;
@@ -124,6 +127,24 @@ internal sealed class DistributedHttpPersistence : IDisposable
 
     private bool Valid(ClusterConfig cluster) => matches.GetValue(cluster, snapshot => new Match(
         Reviewed(snapshot) && ClusterDigest(snapshot) == clusterPin)).Valid;
+
+    // One diagnostic operation at a time. Check the actual loaded cluster
+    // fingerprint, not the staged file; never create an affinity binding here.
+    internal async Task<bool> ProbeAuthorityAsync(IProxyStateLookup runtime, CancellationToken cancellation)
+    {
+        if(cancellation.IsCancellationRequested||!readiness.Wait(0))return false;
+        try
+        {
+            var required=runtime.GetClusters().Select(x=>x.Model.Config).Where(Required).ToArray();
+            if(required.Length!=1||!Applies(required[0])||!Valid(required[0])||!connection.IsConnected)
+                return false;
+            await connection.GetDatabase().PingAsync().ConfigureAwait(false);
+            return !cancellation.IsCancellationRequested&&connection.IsConnected;
+        }
+        catch(Exception ex) when(ex is RedisException or TimeoutException or InvalidOperationException)
+        {return false;}
+        finally{readiness.Release();}
+    }
 
     internal async Task<bool> SelectAsync(HttpContext context)
     {

@@ -113,7 +113,7 @@ internal static class AdcShippingOperator
     private sealed record ProbeRow(string Protocol,string Listener,int MemberIndex,string Host,int Port,int Weight,
         string Status,DateTimeOffset? ObservedUtc);
     private sealed record HealthReport(int Schema,string ConfigSha256,string Instance,int ProcessId,bool Running,
-        DateTimeOffset PublishedUtc,ProbeRow[] Members);
+        DateTimeOffset PublishedUtc,ProbeRow[] Members,string? AuthoritySha256=null,bool? AuthorityReady=null);
 
     // Only fixed configuration-derived endpoints are emitted. Never print
     // the role file verbatim, untrusted error text, credentials or cookies.

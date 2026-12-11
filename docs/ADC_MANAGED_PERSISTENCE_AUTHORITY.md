@@ -56,3 +56,22 @@ policy, perform licensed native traffic acceptance, implement signed initial
 history enrollment or prove release upgrade/reboot recovery. The four-file
 operator remains unchanged pending those gates. Never manually invoke the
 adapter or mutate an active authority pair during operation.
+
+
+## Role-loaded readiness foundation
+
+An authority-bearing management probe requests `?persistence=1` from the
+existing authenticated mTLS-only Gateway deployment readiness endpoint. The
+loaded authority digest is returned only after the in-memory reviewed cluster
+matches and a serial bounded Redis PING succeeds. Legacy response shape is
+unchanged. The licensed L4 private process evidence includes the loaded digest
+and recent Redis PING status only when configured. Controller parsing verifies
+the actual process ID, start time, current config digest, loaded authority
+digest and freshness. The existing general health report accepts these two
+optional fields but does not expose them through its sanitized dashboard
+response. No credentials or connection strings are returned.
+
+PING proves current connectivity, not capacity or successful persistence
+assignment; real signed HTTP/TCP/UDP binding/rollback acceptance remains
+mandatory. Shipping schema enrollment and use of the new L4 proof in the
+signed coordinator remain separate integration gates.
