@@ -37,6 +37,47 @@ internal static class FleetAdcContractTests
         Check(FleetAdcContract.Validate(linked,snapshot) is null,"signed receiver accepts synchronized linked snapshot");
         linked["AdminServiceGroups"]=new JsonObject();
         Check(FleetAdcContract.Validate(linked,snapshot) is not null,"signed receiver rejects linked template removal");
+        // Explicit lifecycle in the same signed dual-engine snapshot:
+        // link, synchronize edits, reject divergent members, unlink/delete.
+        var shared=JsonNode.Parse("""
+        {"Routes":{},"Clusters":{"pool":{"LoadBalancingPolicy":"WeightedRoundRobin",
+          "Metadata":{"ADC.ServiceGroupTemplate":"web"},
+          "Destinations":{"a":{"Address":"http://127.0.0.1:19080/","Metadata":{"Weight":"2","TrafficRole":"primary"}}}}},
+          "AdminRealServers":{"a":{"Address":"http://127.0.0.1:19080/","Description":"Shared origin"}},
+          "AdminServiceGroups":{"web":{"Policy":"WeightedRoundRobin","MonitorProfile":"","Members":{"a":{"Weight":"2","TrafficRole":"primary"}}}},
+          "AdminCrossEngineBindings":{"tcp":{"Cluster":"pool","ServiceGroup":"web","Protocol":"TCP"},
+                                    "udp":{"Cluster":"pool","ServiceGroup":"web","Protocol":"UDP"}}}
+        """)!.AsObject();
+        var transport=JsonNode.Parse("""
+        {"Tcp":[{"Name":"tcp","BalancingPolicy":"WeightedRoundRobin","Backends":[{"Host":"127.0.0.1","Port":19080,"Weight":2}]}],
+         "Udp":[{"Name":"udp","BalancingPolicy":"WeightedRoundRobin","Backends":[{"Host":"127.0.0.1","Port":19080,"Weight":2}]}]}
+        """)!.AsObject();
+        Check(FleetAdcContract.Validate(shared,new()) is null &&
+            FleetAdcContract.ValidateCrossEngine(shared,transport) is null,"shared TCP/UDP group binding accepted");
+        var changed=shared.DeepClone().AsObject();
+        changed["AdminServiceGroups"]!["web"]!["Members"]!["a"]!["Weight"]="3";
+        changed["Clusters"]!["pool"]!["Destinations"]!["a"]!["Metadata"]!["Weight"]="3";
+        Check(FleetAdcContract.Validate(changed,shared) is null &&
+            FleetAdcContract.ValidateCrossEngine(changed,transport) is not null,"one-sided shared weight update refused");
+        var updated=transport.DeepClone().AsObject();
+        updated["Tcp"]![0]!["Backends"]![0]!["Weight"]=3;
+        updated["Udp"]![0]!["Backends"]![0]!["Weight"]=3;
+        Check(FleetAdcContract.ValidateCrossEngine(changed,updated) is null,"synchronized shared weight update accepted");
+        updated["Udp"]![0]!["Backends"]![0]!["Port"]=19081;
+        Check(FleetAdcContract.ValidateCrossEngine(changed,updated) is not null,"divergent UDP endpoint refused");
+        updated["Udp"]![0]!["Backends"]![0]!["Port"]=19080;
+        updated["Tcp"]![0]!["Backends"]![0]!["DrainNewConnections"]=true;
+        Check(FleetAdcContract.ValidateCrossEngine(changed,updated) is not null,"one-sided transport drain refused");
+        var omitted=shared.DeepClone().AsObject();
+        omitted.Remove(FleetAdcContract.CrossEngineStorageKey);
+        Check(FleetAdcContract.Validate(omitted,shared) is not null,"implicit shared binding deletion refused");
+        var dangling=shared.DeepClone().AsObject();
+        dangling["AdminCrossEngineBindings"]!["tcp"]!["ServiceGroup"]="missing";
+        Check(FleetAdcContract.Validate(dangling,shared) is not null,"dangling shared template refused");
+        var unlinked=shared.DeepClone().AsObject();
+        unlinked[FleetAdcContract.CrossEngineStorageKey]=new JsonObject();
+        Check(FleetAdcContract.Validate(unlinked,shared) is null &&
+            FleetAdcContract.ValidateCrossEngine(unlinked,transport) is null,"explicit reviewed shared unlink accepted");
         var legacy = JsonNode.Parse("""{"Routes":{},"Clusters":{}}""")!.AsObject();
         Check(FleetAdcContract.Validate(legacy,new()) is null,"legacy empty node compatible");
         Check(FleetAdcContract.Validate(legacy,snapshot) is not null,"legacy omission cannot erase node catalog");

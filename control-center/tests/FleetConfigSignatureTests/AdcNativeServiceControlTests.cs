@@ -16,6 +16,17 @@ internal static class AdcNativeServiceControlTests
         Reject("S-1-5-19","S-1-5-80-2","S-1-5-18",true);
         Reject("S-1-5-80-1","S-1-5-80-1","S-1-5-18",true);
         Reject("S-1-5-80-1","S-1-5-80-2","S-1-5-80-2",true);
+        var bytes=System.Text.Encoding.Unicode.GetBytes("alpha\0beta\0\0");
+        if(!AdcNativeServiceControl.TryReadScmString(bytes,0,out var first,out var offset)||first!="alpha"||
+           !AdcNativeServiceControl.TryReadScmString(bytes,offset,out var second,out offset)||second!="beta"||
+           !AdcNativeServiceControl.TryReadScmString(bytes,offset,out var terminal,out _)||terminal!="")
+            throw new Exception("FAIL: SCM bounded multi-string decoding");
+        foreach(var invalid in new[]{-1,1,bytes.Length,bytes.Length-1,int.MaxValue})
+            if(AdcNativeServiceControl.TryReadScmString(bytes,invalid,out _,out _))
+                throw new Exception("FAIL: SCM invalid string offset accepted");
+        if(AdcNativeServiceControl.TryReadScmString(System.Text.Encoding.Unicode.GetBytes("unterminated"),0,out _,out _))
+            throw new Exception("FAIL: unterminated SCM string accepted");
+        Console.WriteLine("ADC_SCM_BOUNDED_STRING_REGRESSION_PASS");
         Console.WriteLine("PASS: canonical distinct non-shared native principal contract");
     }
 
@@ -42,6 +53,13 @@ internal static class AdcNativeServiceControlTests
         var engine=AdcNativeServiceControl.Engine.L4;
         var timeout=TimeSpan.FromSeconds(30);
         var observed=AdcNativeServiceControl.Inspect(engine,timeout);
+        if(OperatingSystem.IsWindows())
+        {
+            var fast=AdcNativeServiceControl.TryInspectWindowsNative(engine);
+            if(fast!=observed)
+                throw new InvalidOperationException("FAIL: native SCM pin/status differs from original PowerShell inspection");
+            Console.WriteLine("ADC_WINDOWS_NATIVE_SCM_PIN_PARITY_PASS");
+        }
         if(observed.Pid<=0)throw new InvalidOperationException("Disposable service must already be running.");
         if(string.IsNullOrWhiteSpace(observed.Principal))
             throw new InvalidOperationException("Native service principal was not verified.");

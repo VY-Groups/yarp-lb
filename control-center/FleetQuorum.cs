@@ -81,7 +81,16 @@ internal sealed class FleetQuorum : IDisposable
             throw new InvalidDataException("Duplicate quorum endpoint, identity or TLS leaf.");
         ca=X509CertificateLoader.LoadCertificateFromFile(FilePath(settings.CaFile,65536));
         using var pem=X509Certificate2.CreateFromPemFile(FilePath(settings.CertFile,65536),FilePath(settings.KeyFile,65536,true));
-        credential=X509CertificateLoader.LoadPkcs12(pem.Export(X509ContentType.Pkcs12),null,X509KeyStorageFlags.EphemeralKeySet);
+        // Schannel requires an OS-backed client key on Windows. UserKeySet
+        // binds it to this permanent controller account without PersistKeySet;
+        // Linux keeps its ephemeral key. Never export to a shared key file.
+        var pfx=pem.Export(X509ContentType.Pkcs12);
+        try
+        {
+            credential=X509CertificateLoader.LoadPkcs12(pfx,null,OperatingSystem.IsWindows()?
+                X509KeyStorageFlags.UserKeySet:X509KeyStorageFlags.EphemeralKeySet);
+        }
+        finally{CryptographicOperations.ZeroMemory(pfx);}
         peers=endpoints.Select(e=>
         {
             var handler=new HttpClientHandler{UseProxy=false,AllowAutoRedirect=false};

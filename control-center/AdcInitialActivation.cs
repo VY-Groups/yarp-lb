@@ -1,10 +1,27 @@
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Diagnostics;
 using GatewayCore.Gslb.Contracts;
 
 // Fresh installation only: the rollback baseline is two stopped services,
 // not a previously live configuration. Never edit service definitions,
 // activation keys, boot policies or active files in this transaction.
+// Static labels only; monotonic elapsed milliseconds per stage. Never log
+// approval bytes, credentials, URLs, account names or exception messages.
+internal static class AdcInitialTiming
+{
+    private static readonly Stopwatch Clock=Stopwatch.StartNew();
+    private static string? previous;
+    private static long last;
+    internal static void Mark(string stage)
+    {
+        long now=Clock.ElapsedMilliseconds;
+        if(previous is not null)
+            Console.Error.WriteLine($"ADC_INITIAL_TIMING {previous} {now-last}");
+        previous=stage;last=now;
+        Console.Error.WriteLine("ADC_INITIAL_STAGE "+stage);
+    }
+}
 internal sealed class AdcInitialActivation
 {
     private sealed record Receipt(int Schema,string Transaction,string ApprovalPin,string PolicyPin,
@@ -17,14 +34,18 @@ internal sealed class AdcInitialActivation
     private readonly Func<Action,IAdcHostLifecycle> createHost;
     private readonly Func<AdcDeploymentBundle> readActive;
     private readonly Action verifyRunning;
+    private readonly Func<bool> stoppedPreflight;
+    private readonly Func<bool> mayProceed;
     private long epoch;
     private bool held;
     internal AdcInitialActivation(string directory,string policyPin,string scope,AdcHostApproval approval,
         IAdcFenceTransport transport,Func<Action,IAdcHostLifecycle> createHost,
-        Func<AdcDeploymentBundle> readActive,Action verifyRunning)
+        Func<AdcDeploymentBundle> readActive,Action verifyRunning,Func<bool> stoppedPreflight,Func<bool>? mayProceed=null)
     {
         this.directory=directory;this.policyPin=policyPin;this.scope=scope;this.approval=approval;
         this.transport=transport;this.createHost=createHost;this.readActive=readActive;this.verifyRunning=verifyRunning;
+        this.stoppedPreflight=stoppedPreflight;
+        this.mayProceed=mayProceed??(()=>true);
         if(!FleetRolloutJournal.IsDigest(policyPin)||!FleetRolloutJournal.IsDigest(scope))
             throw new InvalidDataException("Pinned activation policy and license scope required.");
         AdcHostApproval.PrivateDirectory(directory);
@@ -65,6 +86,10 @@ internal sealed class AdcInitialActivation
         if(!held||epoch<=0)throw new InvalidOperationException("No exclusive activation fence.");
         transport.Assert(approval.Read().Transaction,epoch);
     }
+    private void RequireForwardBudget()
+    {
+        if(!mayProceed())throw new TimeoutException("Activation forward budget exhausted; restore stopped baseline.");
+    }
     private int Finish(AdcHostApproval.Document a,Receipt r)
     {
         if(r.Outcome is null)throw new InvalidOperationException("Activation not terminal.");
@@ -72,9 +97,11 @@ internal sealed class AdcInitialActivation
         {
             // Durable terminal outcome before the CAS; repeat only the same
             // completion after a lost reply, not service starts or stops.
+            AdcInitialTiming.Mark("release-fence");
             transport.Release(a.Transaction,r.Epoch,r.Outcome);
             Save(a,r with {Released=true});
         }
+        AdcInitialTiming.Mark("terminal-receipt");
         Console.WriteLine("ADC_INITIAL_ACTIVATION_"+(r.Outcome=="activated"?"COMMITTED":"ROLLED_BACK"));
         return r.Outcome=="activated"?0:78;
     }
@@ -86,7 +113,7 @@ internal sealed class AdcInitialActivation
         if(readActive().Identity!=a.Before)
             throw new InvalidOperationException("Committed activation configuration changed.");
     }
-    internal int Run(bool recovery)
+    internal int Run(bool recovery,bool committedOnly=false)
     {
         var a=approval.Read();
         var lockPath=Path.Combine(directory,"adc-host.lock");
@@ -96,6 +123,12 @@ internal sealed class AdcInitialActivation
         try
         {
             var r=Read(a);
+            if(committedOnly)
+            {
+                if(!recovery||r is not {Outcome:"activated",Released:true}||readActive().Identity!=a.Before)
+                    throw new InvalidOperationException("Automatic-start activation recovery requires released committed receipt.");
+                return Finish(a,r);
+            }
             if(r?.Outcome is not null)
             {
                 if(!recovery)throw new InvalidOperationException("Activation already terminal.");
@@ -105,10 +138,15 @@ internal sealed class AdcInitialActivation
             if(!recovery)
             {
                 if(r is not null)throw new InvalidOperationException("Interrupted activation requires recovery.");
-                if(!host.GatewayStopped()||!host.L4Stopped()||readActive().Identity!=a.Before)
+                // Read-only native preflight under the local lock. The actual
+                // host adapter requires a live fence for every observation and
+                // mutation; repeat stopped-state verification after acquisition.
+                AdcInitialTiming.Mark("stopped-preflight");
+                if(!stoppedPreflight()||readActive().Identity!=a.Before)
                     throw new InvalidOperationException("Exact stopped fresh-install baseline required.");
                 r=new(1,a.Transaction,approval.Digest,policyPin,scope,0,null,false);
                 Save(a,r,create:true);
+                AdcInitialTiming.Mark("fence-acquire");
                 epoch=transport.Acquire(a.Transaction,a.MinimumFenceEpoch);
             }
             else
@@ -119,25 +157,43 @@ internal sealed class AdcInitialActivation
             if(epoch<=a.MinimumFenceEpoch)throw new InvalidOperationException("Invalid activation fence epoch.");
             Require();
             if(r.Epoch==0){r=r with {Epoch=epoch};Save(a,r);}
+            AdcInitialTiming.Mark("fence-confirmed");
             string outcome="rolled-back";
             if(!recovery)
             {
                 try
                 {
+                    RequireForwardBudget();
                     if(!host.GatewayStopped()||!host.L4Stopped())throw new InvalidOperationException("Stopped baseline changed.");
                     var observed=readActive();
                     if(observed.Identity!=a.Before)throw new InvalidOperationException("Activation snapshot changed.");
+                    AdcInitialTiming.Mark("configuration-validation");
                     host.ValidateShippingConfigurations(observed);
-                    Require();host.StartL4();
-                    Require();host.StartGateway();
+                    Console.Error.WriteLine("ADC_INITIAL_STAGE start-l4");
+                    RequireForwardBudget();Require();host.StartL4();
+                    AdcInitialTiming.Mark("start-gateway");
+                    RequireForwardBudget();Require();host.StartGateway();
+                    AdcInitialTiming.Mark("authenticated-readiness");
+                    RequireForwardBudget();
                     var ready=host.Probe(observed);
                     if(!ready.GatewayReady||!ready.L4Ready||readActive().Identity!=a.Before)
                         throw new InvalidOperationException("Exact runtime readiness not confirmed.");
-                    verifyRunning();Require();
+                    AdcInitialTiming.Mark("verify-running");
+                    RequireForwardBudget();verifyRunning();Require();
+                    RequireForwardBudget();
                     outcome="activated";
+                }
+                catch(TimeoutException)
+                {
+                    AdcInitialTiming.Mark("forward-budget-expired");
+                }
+                catch(AdcInitialManagementRefusal)
+                {
+                    AdcInitialTiming.Mark("definitive-management-refusal");
                 }
                 catch(Exception ex)
                 {
+                    AdcInitialTiming.Mark("readiness-or-start-refused");
                     Console.Error.WriteLine("Initial activation incomplete: "+ex.GetType().Name);
                 }
             }
@@ -147,12 +203,16 @@ internal sealed class AdcInitialActivation
                 // unresolved receipt and recover the original owner later.
                 Require();
                 Exception? stopError=null;
+                AdcInitialTiming.Mark("rollback-gateway");
                 try{host.StopGateway();}catch(Exception ex){stopError=ex;}
+                Console.Error.WriteLine("ADC_INITIAL_STAGE rollback-l4");
                 Require();host.StopL4();Require();
-                if(stopError is not null||!host.GatewayStopped()||!host.L4Stopped())
-                    throw new InvalidOperationException("Stopped baseline not restored.",stopError);
+                AdcInitialTiming.Mark("verify-stopped-baseline");
+                if(stopError is not null||!host.GatewayStopped()||!host.L4Stopped()||readActive().Identity!=a.Before)
+                    throw new InvalidOperationException("Exact stopped baseline not restored.",stopError);
             }
             Require();
+            AdcInitialTiming.Mark("publish-outcome");
             r=r with {Outcome=outcome};
             Save(a,r);
             return Finish(a,r);
@@ -183,7 +243,7 @@ internal sealed class AdcActivationHostPolicy(AdcHostApproval approval,Action re
     {
         require();approval.RequireBundle(bundle);
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(6));
-        var result=management.VerifyAsync(bundle,timeout.Token).GetAwaiter().GetResult();
+        var result=management.VerifyAsync(bundle,timeout.Token,propagateInitialRefusal:true).GetAwaiter().GetResult();
         require();return result;
     }
 }

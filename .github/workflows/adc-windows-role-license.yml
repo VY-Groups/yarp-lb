@@ -1,22 +1,33 @@
 name: ADC signed Windows role license acceptance
 on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: 'Focused diagnosis (integrated retains all checks)'
+        type: choice
+        options: [integrated, rollback, positive]
+        default: integrated
   pull_request:
     paths:
       - 'control-center/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
       - 'engines/L4/**'
       - 'src/**'
       - 'ops/adc/**'
       - 'tests/AdcNative/**'
+      - 'tests/E2E/real_smtp_otp.py'
       - 'tests/OfflineLicensing/**'
       - '.github/workflows/adc-windows-role-license.yml'
   push:
     branches: [main]
     paths:
       - 'control-center/**'
+      - 'tools/GatewayCore.CommercialSetup/**'
       - 'engines/L4/**'
       - 'src/**'
       - 'ops/adc/**'
       - 'tests/AdcNative/**'
+      - 'tests/E2E/real_smtp_otp.py'
       - 'tests/OfflineLicensing/**'
       - '.github/workflows/adc-windows-role-license.yml'
 permissions:
@@ -24,12 +35,24 @@ permissions:
 jobs:
   signed-scm-dpapi:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
+      - name: Validate installer syntax with Windows PowerShell 5.1
+        shell: powershell
+        run: .\tests\AdcNative\Assert-WindowsScriptSyntax.ps1
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify embedded payload extraction and refusal contract
+        run: dotnet run --project tests/AdcNative/SetupArchiveTests/SetupArchiveTests.csproj -c Release
+      - name: Install pinned disposable SMTP fixture
+        run: python -m pip install aiosmtpd==1.4.6
       - name: Build and exercise independently signed commercial SCM payloads
         shell: powershell
+        env:
+          GC_ADC_WINDOWS_ACTIVATION_SCENARIO: ${{ inputs.scenario || 'integrated' }}
         run: .\tests\AdcNative\windows_role_license.ps1

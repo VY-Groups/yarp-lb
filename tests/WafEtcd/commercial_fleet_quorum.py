@@ -86,7 +86,7 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                 return result.get("kvs",[])
             before=fence_snapshot()
             subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG",
-                sys.executable,str(ROOT/"tests/AdcNative/commercial_controller.py")],env=env,check=True,timeout=180)
+                sys.executable,str(ROOT/"tests/AdcNative/commercial_controller.py")],env=env,check=True,timeout=600)
             assert fence_snapshot()==before,"read-only commissioning changed the fleet fence"
             # A second invocation verifies the persistent identity and
             # rejects loss of an actual Raft majority without mutating state.
@@ -108,8 +108,9 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                     if time.monotonic()>=deadline:raise
                     time.sleep(1)
             print("ADC_COMMISSIONED_CONTROLLER_REAL_QUORUM_PASS",flush=True)
-            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG,GC_ADC_SEPARATE_IDENTITIES",
-                sys.executable,str(ROOT/"tests/AdcNative/dual_engine.py")],env=env,check=True,timeout=1100)
+            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG,GC_ADC_SEPARATE_IDENTITIES,GC_ADC_UPGRADE_TARGET_ROOT",
+                sys.executable,str(ROOT/"tests/AdcNative/dual_engine.py")],env=env,check=True,
+                timeout=3600 if os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT") else 1100)
             sys.exit(0)
         # Separate VIP owner namespace, exact canonical address and independent client cert.
         vip_scope=hashlib.sha256(b"gatewaycore-adc-vip-v1\nci\n192.0.2.10").hexdigest().upper()
@@ -245,6 +246,56 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
         run("assert",reader,competitor,next_adc_epoch)
         run("release",writer,competitor,next_adc_epoch)
         print("ADC_REAL_PERSISTENT_FENCE_PARTITION_RECOVERY_PASS",flush=True)
+        # Initial activation uses a separate transaction and the actual Raft
+        # transport. Host marker mutations are synthetic, not native services.
+        initial_dir=root/"adc-initial-live-interrupted"
+        initial_tx="rollout_314159265358979323846264"
+        def initial(op,directory,expected=None):
+            result=subprocess.run(["dotnet",str(adc_dll),"--disposable-real-adc-activation",op,str(writer),str(directory)],
+                text=True,capture_output=True,timeout=45)
+            if expected is None:
+                if result.returncode==0:raise AssertionError("Activation unexpectedly succeeded without quorum")
+            elif result.returncode!=expected:
+                raise AssertionError(op+": "+result.stdout+result.stderr)
+            return result.stdout
+        initial("init",initial_dir,0)
+        initial("interrupt",initial_dir,79)
+        initial_receipt=initial_dir/("adc-initial-activation-"+initial_tx+".json")
+        pending_bytes=initial_receipt.read_bytes()
+        pending=json.loads(pending_bytes)
+        assert pending["epoch"]>next_adc_epoch and pending["outcome"] is None and not pending["released"]
+        assert (initial_dir/"l4.running").is_file() and not (initial_dir/"gateway.running").exists()
+        run("assert",reader,initial_tx,pending["epoch"])
+        paused=[]
+        try:
+            for member in containers[-2:]:
+                docker("pause",member);paused.append(member)
+            initial("recover",initial_dir)
+            assert initial_receipt.read_bytes()==pending_bytes
+            assert (initial_dir/"l4.running").is_file() and not (initial_dir/"gateway.running").exists()
+        finally:
+            for member in reversed(paused):docker("unpause",member)
+        deadline=time.monotonic()+30
+        while True:
+            try:
+                run("assert",reader,initial_tx,pending["epoch"])
+                break
+            except Exception:
+                if time.monotonic()>=deadline:raise
+                time.sleep(1)
+        assert "ADC_INITIAL_ACTIVATION_ROLLED_BACK" in initial("recover",initial_dir,78)
+        terminal=json.loads(initial_receipt.read_bytes())
+        assert terminal["epoch"]==pending["epoch"] and terminal["outcome"]=="rolled-back" and terminal["released"]
+        assert not (initial_dir/"l4.running").exists() and not (initial_dir/"gateway.running").exists()
+        assert "ADC_INITIAL_ACTIVATION_ROLLED_BACK" in initial("recover",initial_dir,78)
+        committed_dir=root/"adc-initial-live-success"
+        initial("init",committed_dir,0)
+        assert "ADC_INITIAL_ACTIVATION_COMMITTED" in initial("success",committed_dir,0)
+        committed=json.loads((committed_dir/"adc-initial-activation-rollout_271828182845904523536028.json").read_bytes())
+        assert committed["epoch"]>terminal["epoch"] and committed["outcome"]=="activated" and committed["released"]
+        assert (committed_dir/"gateway.running").is_file() and (committed_dir/"l4.running").is_file()
+        assert "ADC_INITIAL_ACTIVATION_COMMITTED" in initial("recover",committed_dir,0)
+        print("ADC_REAL_INITIAL_ACTIVATION_FENCE_INTERRUPTION_RECOVERY_PASS",flush=True)
         # Real product acceptance uses the same three-member quorum, not mocks.
         env=dict(os.environ,GATEWAYCORE_FLEET_QUORUM_CONFIG=str(writer),GATEWAYCORE_AGENT_QUORUM_CONFIG=str(reader),
                  GC_FLEET_QUORUM_MEMBER_CONTAINERS=json.dumps(containers))
