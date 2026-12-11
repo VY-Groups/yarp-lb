@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+import asyncio
 import email
 import json
 import os
@@ -123,7 +124,10 @@ commonName = supplied
     context.minimum_version=ssl.TLSVersion.TLSv1_2
     context.load_cert_chain(str(leaf),str(key))
     mailbox=Mailbox()
-    ctrl=Controller(mailbox,hostname="127.0.0.1",port=port_number,
+    # Use the selector event loop for the disposable Windows SMTP server.
+    # Its STARTTLS traffic still uses the same certificates and AUTH policy.
+    loop=asyncio.SelectorEventLoop() if os.name=="nt" else asyncio.new_event_loop()
+    ctrl=Controller(mailbox,hostname="127.0.0.1",port=port_number,loop=loop,
                     tls_context=context,require_starttls=True,
                     auth_required=True,auth_require_tls=True,
                     authenticator=mailbox.authenticate,ready_timeout=5.0)
@@ -131,10 +135,17 @@ commonName = supplied
     try:
         yield mailbox,ca
     finally:
-        ctrl.stop()
-        responder.shutdown()
-        responder.server_close()
-        responder_thread.join(timeout=3)
+        print('ADC_FIXTURE_CLEANUP smtp BEGIN',flush=True)
+        try:
+            ctrl.stop()
+            print('ADC_FIXTURE_CLEANUP smtp PASS',flush=True)
+        finally:
+            responder.shutdown()
+            responder.server_close()
+            responder_thread.join(timeout=3)
+            if responder_thread.is_alive():
+                raise RuntimeError('CRL fixture did not stop')
+            print('ADC_FIXTURE_CLEANUP crl PASS',flush=True)
 
 def plaintext_mail(message):
     parts=[]
