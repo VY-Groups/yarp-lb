@@ -18,7 +18,7 @@ internal static class AdcManagedPersistenceAuthority
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"GatewayCoreADC")
         : "/var/lib/gatewaycore-adc";
 
-    private static string DirectoryFor(string role) => Path.Combine(Root,role switch
+    internal static string DirectoryFor(string role) => Path.Combine(Root,role switch
     {
         "gateway" => OperatingSystem.IsWindows()?"gateway":"gateway-gateway",
         "l4" => OperatingSystem.IsWindows()?"l4":"gateway-l4",
