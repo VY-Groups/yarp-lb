@@ -112,7 +112,11 @@ def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
 def write(path,value):
     path.write_bytes(json.dumps(value,separators=(",",":")).encode())
     if not windows:path.chmod(0o600)
-def echo_tcp(s):
+PHASE3_POLICY_PAYLOAD=b"adc-phase3-policy"
+def policy_echo(data,tag):
+    # Preserve every existing signed readiness and HTTP/3 fixture assertion.
+    return tag+data if tag and data==PHASE3_POLICY_PAYLOAD else data
+def echo_tcp(s,tag=b""):
     s.listen()
     while True:
         try: client,_=s.accept()
@@ -121,11 +125,11 @@ def echo_tcp(s):
             client.settimeout(2)
             try:
                 data=client.recv(1024)
-                if data:client.sendall(data)
+                if data:client.sendall(policy_echo(data,tag))
             except OSError:pass
-def echo_udp(s):
+def echo_udp(s,tag=b""):
     while True:
-        try:data,peer=s.recvfrom(1024);s.sendto(data,peer)
+        try:data,peer=s.recvfrom(1024);s.sendto(policy_echo(data,tag),peer)
         except OSError:return
 class Backend(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -1192,6 +1196,73 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         for name,data in unlinked.items():
             if active[name].read_bytes()!=data:raise RuntimeError("Shared object deletion failed exact baseline restoration")
         print("ADC_NATIVE_SHARED_OBJECT_DELETE_PASS",flush=True)
+        # Exercise the new Phase 3 policy through the same real signed
+        # four-file transaction and protected independent service identities.
+        # A previous-source two-version fixture has its own sequence-10 gate;
+        # never assume that old installed binary knows this new policy.
+        if separate and not upgrade_target:
+            policy_baseline={name:f.read_bytes() for name,f in active.items()}
+            def prepare_priority(primary_tcp_port,primary_udp_port,only_unavailable=False):
+                for name,data in policy_baseline.items():(candidate/name).write_bytes(data)
+                cfg=json.loads(policy_baseline["l4.json"])
+                for protocol,primary_port in (("Tcp",primary_tcp_port),("Udp",primary_udp_port)):
+                    listener=cfg[protocol][0]
+                    backup=dict(listener["Backends"][0],Priority=1)
+                    listener["BalancingPolicy"]="PrimaryBackup"
+                    listener["Backends"]=[{"Host":"127.0.0.1","Port":primary_port,
+                        "Weight":1,"Priority":0}]
+                    if not only_unavailable:listener["Backends"].append(backup)
+                    if protocol=="Udp":
+                        listener["UdpProbePayload"]="adc-phase3-probe"
+                        listener["UdpProbeExpectedResponse"]="adc-phase3-probe"
+                write(candidate/"l4.json",cfg)
+            def verify_priority_bytes():
+                for name,f in active.items():
+                    if f.read_bytes()!=(candidate/name).read_bytes():
+                        raise RuntimeError("Signed Phase 3 policy active bytes differ: "+name)
+                    if name!="l4.json" and f.read_bytes()!=policy_baseline[name]:
+                        raise RuntimeError("Phase 3 policy changed unrelated configuration: "+name)
+                wait(readiness,"Phase 3 signed policy authenticated readiness")
+            def policy_traffic(expected):
+                cfg=json.loads(active["l4.json"].read_bytes())
+                with socket.create_connection(("127.0.0.1",cfg["Tcp"][0]["ListenPort"]),timeout=2) as client:
+                    client.sendall(PHASE3_POLICY_PAYLOAD)
+                    reply=b""
+                    while len(reply)<len(expected):
+                        chunk=client.recv(len(expected)-len(reply))
+                        if not chunk:break
+                        reply+=chunk
+                    if reply!=expected:return False
+                # New source endpoint each time, rather than an existing
+                # UDP relay whose pin must survive primary recovery.
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as client:
+                    client.settimeout(2)
+                    client.connect(("127.0.0.1",cfg["Udp"][0]["ListenPort"]))
+                    client.send(PHASE3_POLICY_PAYLOAD)
+                    return client.recv(1024)==expected
+            with bound() as primary_tcp,bound(socket.SOCK_DGRAM) as primary_udp:
+                # Ports are reserved but do not accept/respond until the
+                # deliberate primary recovery, so backup is the only healthy target.
+                prepare_priority(primary_tcp.getsockname()[1],primary_udp.getsockname()[1])
+                invoke("commit",10)
+                verify_priority_bytes()
+                wait(lambda:policy_traffic(PHASE3_POLICY_PAYLOAD),"signed priority policy backup traffic")
+                threading.Thread(target=echo_tcp,args=(primary_tcp,b"primary:"),daemon=True).start()
+                threading.Thread(target=echo_udp,args=(primary_udp,b"primary:"),daemon=True).start()
+                preferred=b"primary:"+PHASE3_POLICY_PAYLOAD
+                wait(lambda:policy_traffic(preferred),"signed priority policy recovered primary")
+                original={name:f.read_bytes() for name,f in active.items()}
+                with bound() as bad_tcp,bound(socket.SOCK_DGRAM) as bad_udp:
+                    prepare_priority(bad_tcp.getsockname()[1],bad_udp.getsockname()[1],True)
+                    invoke("rollback",11)
+                    verify_restored()
+                    wait(lambda:policy_traffic(preferred),"restored signed priority policy traffic")
+                for name,data in policy_baseline.items():(candidate/name).write_bytes(data)
+                invoke("commit",12)
+                verify_priority_bytes()
+                wait(lambda:policy_traffic(PHASE3_POLICY_PAYLOAD),"signed policy baseline restoration traffic")
+                original={name:f.read_bytes() for name,f in active.items()}
+            print("ADC_PHASE3_SIGNED_PRIMARY_BACKUP_RECOVERY_ROLLBACK_PASS",flush=True)
         if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if separate:
             boot_state=state/"journal"/"boot-interrupted"
