@@ -26,13 +26,9 @@ import time
 import urllib.error
 import urllib.request
 
+if os.environ.get("GITHUB_ACTIONS")!="true" or os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted":
+    raise SystemExit("REFUSED: disposable hosted runners only")
 windows=platform.system()=="Windows"
-dedicated=(windows and os.environ.get("RUNNER_ENVIRONMENT")=="self-hosted" and
-           os.environ.get("GITHUB_EVENT_NAME")=="workflow_dispatch" and
-           os.environ.get("GC_ADC_DEDICATED_VM_APPROVED")=="true" and
-           os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
-if os.environ.get("GITHUB_ACTIONS")!="true" or (os.environ.get("RUNNER_ENVIRONMENT")!="github-hosted" and not dedicated):
-    raise SystemExit("REFUSED: disposable acceptance runners only")
 if not windows and (platform.system()!="Linux" or os.geteuid()!=0):
     raise SystemExit("REFUSED: disposable Linux fixture requires root")
 os.umask(0o077)
@@ -233,7 +229,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             backend.server_close()
             backend_thread.join(timeout=5)
             if backend_thread.is_alive():raise RuntimeError("Shared HTTP origin did not stop")
-            print("ADC_FIXTURE_CLEANUP http PASS",flush=True)
+            print('ADC_FIXTURE_CLEANUP http PASS',flush=True)
         resources.callback(stop_backend)
         def crypto(*args):run([openssl,*args])
         crypto("req","-new","-x509","-nodes","-newkey","rsa:3072","-days","7","-subj","/CN=ADC Disposable CA",

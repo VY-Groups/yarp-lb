@@ -1,4 +1,0 @@
-# Explicit dedicated, disposable Windows acceptance label; not a generic runner.
-self-hosted-runner:
-  labels:
-    - gatewaycore-disposable-acceptance

@@ -51,15 +51,10 @@ internal static class AdcNativeDualEngineAcceptance
     }
     internal static void Run(string operation,string state,string argument)
     {
-        var dedicated=OperatingSystem.IsWindows()&&
-            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")=="self-hosted"&&
-            Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME")=="workflow_dispatch"&&
-            Environment.GetEnvironmentVariable("GC_ADC_DEDICATED_VM_APPROVED")=="true"&&
-            Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true";
         if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
-           (Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"&&!dedicated)||
+           Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
            !Path.IsPathFullyQualified(state))
-            throw new InvalidOperationException("Disposable dual-engine acceptance fixture only.");
+            throw new InvalidOperationException("Disposable hosted dual-engine fixture only.");
         if(operation=="init")
         {
             if(Directory.Exists(state))throw new InvalidOperationException("Fixture state already exists.");
