@@ -11,6 +11,8 @@ required=[
 'yarp_control_http_requests_total','yarp_control_http_responses_total',
 'yarp_control_http_duration_seconds_bucket','yarp_control_http_duration_seconds_count',
 'yarp_control_http_duration_seconds_sum','yarp_control_process_working_set_bytes',
+'yarp_control_persistence_admission_limit','yarp_control_persistence_admission_inflight',
+'yarp_control_persistence_admission_rejected_total','yarp_control_persistence_admission_cancelled_total',
 'yarp_control_gc_heap_bytes','yarp_control_gc_collections_total',
 'yarp_control_destination_inflight_requests','yarp_control_destination_active_health',
 'yarp_control_destination_telemetry_untracked_requests_total',
@@ -31,6 +33,11 @@ class ContractTests(unittest.TestCase):
     def test_realistic_fixture_go(self): self.assertEqual(evaluate(FIXTURE,CONTRACT,ALERTS,DASH)['decision'],'GO')
     def test_missing_exporter_metric_no_go(self):
         self.assertIn('MISSING_REAL_SERIES:yarp_logging_dropped_total',evaluate(FIXTURE.replace('yarp_logging_dropped_total 0\n',''),CONTRACT,ALERTS,DASH)['errors'])
+    def test_missing_persistence_admission_metrics_no_go(self):
+        for name in ("yarp_control_persistence_admission_limit","yarp_control_persistence_admission_inflight",
+                     "yarp_control_persistence_admission_rejected_total","yarp_control_persistence_admission_cancelled_total"):
+            with self.subTest(metric=name):
+                self.assertIn("MISSING_REAL_SERIES:"+name,evaluate(FIXTURE.replace(name+" 0\n",""),CONTRACT,ALERTS,DASH)["errors"])
     def test_unimplemented_alert_metric_no_go(self):
         changed=ALERTS+'\n    - alert: Fake\n      expr: yarp_missing_metric_total > 0\n'
         self.assertIn('UNDEFINED_ALERT_OR_DASHBOARD_SERIES:yarp_missing_metric_total',evaluate(FIXTURE,CONTRACT,changed,DASH)['errors'])
