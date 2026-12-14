@@ -208,7 +208,7 @@ internal static class AdcInitialActivationTests
         Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,Data,Isolation)==(true,true)&&
             dataCalls==2&&isolationCalls==1,"positive readiness requires management, data and isolation");
         foreach(var authorityBound in new[]{false,true})
-        foreach(var scenario in new[]{"success","startup","readiness","management-refusal","forward-budget","stop-refusal","partition","lost-acquire","lost-release","provisioning-interrupted"})
+        foreach(var scenario in new[]{"success","startup","readiness","management-refusal","forward-budget","stop-refusal","partition","lost-acquire","lost-release","provisioning-interrupted","boot-failure"})
         {
             var root=Path.Combine(Path.GetTempPath(),"adc-initial-test-"+Guid.NewGuid().ToString("N"));
             var dir=root;
@@ -246,6 +246,20 @@ internal static class AdcInitialActivationTests
                 var h=new Host{Fence=f,FailStart=scenario is "startup" or "provisioning-interrupted",FailProbe=scenario is "readiness" or "stop-refusal",ManagementRefusal=scenario=="management-refusal",LoseDuringStart=scenario=="partition",FailStopGateway=scenario=="stop-refusal"};
                 var active=before;
                 int compensationCalls=0;
+                bool bootEnabled=false;
+                void EnableBoot(Action require)
+                {
+                    require();
+                    Must(h.Gateway&&h.L4,"boot mutation after both services start");
+                    bootEnabled=true;
+                    throw new IOException("injected failure after first boot mode mutation");
+                }
+                void RestoreBoot(Action require)
+                {
+                    require();
+                    Must(f.Releases==0,"restore boot before fence release");
+                    bootEnabled=false;
+                }
                 void Compensate(string outcome,Action require)
                 {
                     Must(outcome=="rolled-back"&&!h.Gateway&&!h.L4,"provisioning compensation after stopped service outcome");
@@ -254,13 +268,22 @@ internal static class AdcInitialActivationTests
                     if(++compensationCalls==1)throw new IOException("injected interruption during compensation");
                 }
                 AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>active,()=>{},()=>!h.Gateway&&!h.L4,
-                    ()=>scenario!="forward-budget"||!h.L4,scenario=="provisioning-interrupted"?Compensate:null);
+                    ()=>scenario!="forward-budget"||!h.L4,scenario=="provisioning-interrupted"?Compensate:null,
+                    scenario=="boot-failure"?EnableBoot:null,scenario=="boot-failure"?RestoreBoot:null);
                 Reject(()=>Open().Run(true));
                 Must(f.Acquires==0,"activation recovery cannot acquire an absent transaction");
                 h.Gateway=true;
                 Reject(()=>Open().Run(false));
                 Must(f.Acquires==0&&h.Calls.Count==0&&h.Gateway,"running baseline refused without fence or service mutation");
                 h.Gateway=false;
+                if(scenario=="boot-failure")
+                {
+                    Must(Open().Run(false)==78&&!bootEnabled&&!h.Gateway&&!h.L4&&f.Releases==1&&f.Outcome=="rolled-back",
+                        "boot failure compensates startup and services before terminal release");
+                    var mutations=h.Calls.Count;
+                    Must(Open().Run(true)==78&&h.Calls.Count==mutations,"boot failure recovery is terminal");
+                    continue;
+                }
                 if(scenario=="provisioning-interrupted")
                 {
                     Reject(()=>Open().Run(false));
