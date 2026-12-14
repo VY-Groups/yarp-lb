@@ -755,7 +755,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 installed_source=(pathlib.Path(commercial)/"source.commit").read_text(encoding="ascii").strip()
                 if not re.fullmatch(r"[0-9a-f]{40}",installed_source):
                     raise RuntimeError("Invalid pinned previous source")
-                policy_source=subprocess.check_output(["git","-C",str(repo),"show",installed_source+":"+policy_path],
+                git=["git"]
+                if paired_upgrade and not windows:
+                    # This disposable fixture is root; trust only this exact
+                    # hosted checkout for the read-only Git object lookup.
+                    git+=["-c","safe.directory="+str(repo)]
+                policy_source=subprocess.check_output([*git,"-C",str(repo),"show",installed_source+":"+policy_path],
                                                        timeout=30).decode("utf-8")
             else:
                 policy_source=(repo/policy_path).read_text(encoding="utf-8")
