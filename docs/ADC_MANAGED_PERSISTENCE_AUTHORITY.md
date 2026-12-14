@@ -34,3 +34,25 @@ On Windows the controller-private staging directory is `%ProgramData%\\GatewayCo
 No live rotation, installer integration, signed
 authority-changing transaction, or real Redis recovery under the signed
 coordinator is claimed in this increment.
+
+
+## Authority rotation transaction foundation
+
+The explicitly versioned authority-bearing snapshot binds both protected role
+settings SHA-256 digests to the signed before/after grant and schema-4 intent.
+The corresponding schema-3 private backup archive retains the exact previous
+role bytes. The optional fixed-file runtime adapter updates both settings and
+both derived pins only while the existing coordinator holds authority and both
+engines are stopped. The same rollback path restores partial settings/pin writes.
+The prior three-/four-file grant serialization remains unchanged when both new
+digests are absent. Existing history cannot be implicitly enrolled or upgraded
+to an authority-bearing history.
+
+The in-process coordinator fixture exercises protected files, signed authority
+tampering/omission, injected startup failure and partial pin, exact archive
+readback and successful same-route rotation; it uses service-control doubles.
+This increment does not expose the new schema through the shipping controller
+policy, perform licensed native traffic acceptance, implement signed initial
+history enrollment or prove release upgrade/reboot recovery. The four-file
+operator remains unchanged pending those gates. Never manually invoke the
+adapter or mutate an active authority pair during operation.

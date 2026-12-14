@@ -14,7 +14,12 @@ internal sealed class AdcDeploymentJournal
     internal enum Phase { Prepared, Applying, Verifying, RollingBack, Committed, RolledBack }
     internal sealed record Snapshot(string PlanSha256, string GatewayConfigSha256,
         string L4ConfigSha256, string ApprovedRevision, string ManifestBytesSha256,
-        string? GatewayListenerSettingsSha256 = null);
+        string? GatewayListenerSettingsSha256 = null,
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? GatewayAuthoritySha256 = null,
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? L4AuthoritySha256 = null)
+    {
+        [JsonIgnore] public bool HasPersistence => GatewayAuthoritySha256 is not null && L4AuthoritySha256 is not null;
+    }
     internal sealed record Observation(Snapshot Snapshot, bool GatewayReady, bool L4Ready);
     internal sealed record State(int Schema, string Transaction, long Sequence, Phase Phase,
         Snapshot Before, Snapshot After, Observation? Evidence);
@@ -123,26 +128,33 @@ internal sealed class AdcDeploymentJournal
         FleetRolloutJournal.IsDigest(value.PlanSha256) && FleetRolloutJournal.IsDigest(value.GatewayConfigSha256) &&
         FleetRolloutJournal.IsDigest(value.L4ConfigSha256) && FleetRolloutJournal.IsDigest(value.ApprovedRevision) &&
         FleetRolloutJournal.IsDigest(value.ManifestBytesSha256) &&
-        (value.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(value.GatewayListenerSettingsSha256));
+        (value.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(value.GatewayListenerSettingsSha256)) &&
+        ((value.GatewayAuthoritySha256 is null && value.L4AuthoritySha256 is null) ||
+         (value.GatewayListenerSettingsSha256 is not null && value.HasPersistence &&
+          FleetRolloutJournal.IsDigest(value.GatewayAuthoritySha256!) &&
+          FleetRolloutJournal.IsDigest(value.L4AuthoritySha256!)));
+    internal static int SchemaFor(Snapshot value)=>value.HasPersistence?4:value.GatewayListenerSettingsSha256 is null?2:3;
     // Same-socket transactions may update reviewed engine configuration,
     // but must not smuggle a raw manifest or listener-settings replacement
     // under an unchanged normalized plan. Exact no-op remains invalid.
     internal static bool IsReversibleChange(Snapshot before,Snapshot after) =>
-        before.PlanSha256 != after.PlanSha256 ||
+        Valid(before) && Valid(after) && SchemaFor(before)==SchemaFor(after) &&
+        (before.PlanSha256 != after.PlanSha256 ||
         (before.ManifestBytesSha256 == after.ManifestBytesSha256 &&
          before.GatewayListenerSettingsSha256 == after.GatewayListenerSettingsSha256 &&
          (before.GatewayConfigSha256 != after.GatewayConfigSha256 ||
-          before.L4ConfigSha256 != after.L4ConfigSha256));
+          before.L4ConfigSha256 != after.L4ConfigSha256 ||
+          before.GatewayAuthoritySha256 != after.GatewayAuthoritySha256 ||
+          before.L4AuthoritySha256 != after.L4AuthoritySha256)));
     private static bool Confirmed(Observation? evidence, Snapshot expected) =>
         evidence is { GatewayReady: true, L4Ready: true } && evidence.Snapshot == expected;
     private static bool Terminal(Phase phase) => phase is Phase.Committed or Phase.RolledBack;
 
     private static void Validate(State? value)
     {
-        if (value is null || value.Schema is not (2 or 3) || !FleetRolloutJournal.IsTransaction(value.Transaction) ||
+        if (value is null || value.Schema is not (2 or 3 or 4) || !FleetRolloutJournal.IsTransaction(value.Transaction) ||
             value.Sequence <= 0 || !Enum.IsDefined(value.Phase) || !Valid(value.Before) || !Valid(value.After) ||
-            (value.Schema==3) != (value.Before.GatewayListenerSettingsSha256 is not null) ||
-            (value.Schema==3) != (value.After.GatewayListenerSettingsSha256 is not null) ||
+            value.Schema!=SchemaFor(value.Before) || value.Schema!=SchemaFor(value.After) ||
             !IsReversibleChange(value.Before,value.After) ||
             value.Before.ApprovedRevision != value.After.ApprovedRevision ||
             (value.Phase == Phase.Committed ? !Confirmed(value.Evidence, value.After) :
@@ -206,6 +218,9 @@ internal sealed class AdcDeploymentJournal
             i.PreviousSource==i.TargetSource||
             new[]{i.PreviousSource,i.TargetSource}.Any(s=>s is not {Length:40}||s.Any(c=>c is not (>= 'a' and <= 'f' or >= '0' and <= '9'))))
             throw new InvalidDataException("Exact release-bound terminal upgrade evidence required.");
+        if(i.Before.GatewayAuthoritySha256 is not null||i.Before.L4AuthoritySha256 is not null||
+           i.After.GatewayAuthoritySha256 is not null||i.After.L4AuthoritySha256 is not null)
+            throw new InvalidDataException("Authority-bound release upgrade requires separate integrated acceptance.");
         var schema=i.Before.GatewayListenerSettingsSha256 is not null&&i.After.GatewayListenerSettingsSha256 is not null?3:2;
         var state=new State(schema,i.Transaction,i.Sequence,committed?Phase.Committed:Phase.RolledBack,
             i.Before,i.After,new(observed.Configuration,true,true));
@@ -266,7 +281,7 @@ internal sealed class AdcDeploymentJournal
         if (!receipt.RollbackPlanCompatible || !IsReversibleChange(before,after) ||
             receipt.ActivePlanSha256 != before.PlanSha256 || receipt.CandidatePlanSha256 != after.PlanSha256)
             throw new InvalidDataException("Deployment snapshots do not match a reversible listener transition.");
-        var next = new State(before.GatewayListenerSettingsSha256 is null ? 2 : 3,
+        var next = new State(SchemaFor(before),
             transaction, sequence, Phase.Prepared, before, after, null);
         Validate(next);
         using var held = Lock();
