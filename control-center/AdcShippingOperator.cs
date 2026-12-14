@@ -646,6 +646,7 @@ internal static class AdcShippingOperator
                 // no prior live deployment journal may exist.
                 if(new AdcDeploymentJournal(cfg.JournalDirectory).Read() is not null)
                     throw new InvalidOperationException("Existing deployment requires upgrade lifecycle, not fresh activation.");
+                using var pairGate=authorityInitial?AdcCommissioningImport.OpenPairGate():null;
                 AdcDeploymentBundle Active()=>RotationBundle(true);
                 if(args[1]=="activate")
                 {
@@ -659,13 +660,15 @@ internal static class AdcShippingOperator
                         throw new InvalidDataException("Initial activation grant refused.");
                     beforeProbes.RequireCoverage(before.Plan);
                 }
+                if(authorityInitial)AdcCommissioningImport.BindPairActivation(approved,args[3],args[1]=="activate",boot);
                 if(boot)AdcInitialTiming.Mark("boot-receipt-context");
                 var initial=new AdcInitialActivation(cfg.LockDirectory,args[3],quorum.Scope,approval,new AdcRaftFence(quorum),
                     require=>new AdcNativeHostLifecycle(new AdcActivationHostPolicy(approval,require,beforeProbes,management,
                         GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,authorityInitial?VerifyLoadedL4:null),cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
                     Active,()=>AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
                     ()=>AdcNativeServiceControl.InspectStoppedBaseline(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
-                    activationMayProceed);
+                    activationMayProceed,authorityInitial?(outcome,require)=>
+                        AdcCommissioningImport.FinishPairActivation(approved,args[3],outcome,require):null);
                 if(boot)
                 {
                     AdcInitialTiming.Mark("boot-transaction");

@@ -36,16 +36,18 @@ internal sealed class AdcInitialActivation
     private readonly Action verifyRunning;
     private readonly Func<bool> stoppedPreflight;
     private readonly Func<bool> mayProceed;
+    private readonly Action<string,Action>? finishProvisioning;
     private long epoch;
     private bool held;
     internal AdcInitialActivation(string directory,string policyPin,string scope,AdcHostApproval approval,
         IAdcFenceTransport transport,Func<Action,IAdcHostLifecycle> createHost,
-        Func<AdcDeploymentBundle> readActive,Action verifyRunning,Func<bool> stoppedPreflight,Func<bool>? mayProceed=null)
+        Func<AdcDeploymentBundle> readActive,Action verifyRunning,Func<bool> stoppedPreflight,Func<bool>? mayProceed=null,Action<string,Action>? finishProvisioning=null)
     {
         this.directory=directory;this.policyPin=policyPin;this.scope=scope;this.approval=approval;
         this.transport=transport;this.createHost=createHost;this.readActive=readActive;this.verifyRunning=verifyRunning;
         this.stoppedPreflight=stoppedPreflight;
         this.mayProceed=mayProceed??(()=>true);
+        this.finishProvisioning=finishProvisioning;
         if(!FleetRolloutJournal.IsDigest(policyPin)||!FleetRolloutJournal.IsDigest(scope))
             throw new InvalidDataException("Pinned activation policy and license scope required.");
         AdcHostApproval.PrivateDirectory(directory);
@@ -102,6 +104,10 @@ internal sealed class AdcInitialActivation
     private int Finish(AdcHostApproval.Document a,Receipt r)
     {
         if(r.Outcome is null)throw new InvalidOperationException("Activation not terminal.");
+        // The durable service outcome precedes compensation. A lost reply
+        // or interruption retries the same provisioning completion before
+        // releasing the original fence. Terminal callbacks must be idempotent.
+        finishProvisioning?.Invoke(r.Outcome,()=>transport.Assert(a.Transaction,r.Epoch));
         if(!r.Released)
         {
             // Durable terminal outcome before the CAS; repeat only the same
@@ -142,7 +148,7 @@ internal sealed class AdcInitialActivation
             if(r?.Outcome is not null)
             {
                 if(!recovery)throw new InvalidOperationException("Activation already terminal.");
-                if(a.Schema==4&&readActive().Identity!=a.Before)
+                if(a.Schema==4&&!(r.Outcome=="rolled-back"&&finishProvisioning is not null)&&readActive().Identity!=a.Before)
                     throw new InvalidOperationException("Authority-bound terminal activation baseline changed.");
                 return Finish(a,r);
             }
