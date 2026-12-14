@@ -320,7 +320,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if r.returncode:raise OSError("Disposable Redis observer refused")
                 return r.stdout.strip()
             wait(lambda:redis_cli("PING")=="PONG","authenticated TLS Redis startup")
-            def authority(role,side,digest):
+            def persistence_authority(role,side,digest):
                 password=secrets.token_hex(24) if side=="invalid" else passwords[role][side]
                 value={"fleetScope":"licensed-rotation-ci","redis":f"localhost:{redis_port},ssl=true,sslHost=localhost,user={role},password={password}",
                     "hmacKeyBase64":persistence_hmac_keys[role],"capacity":32}
@@ -694,7 +694,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 os.chown(config_path,original.st_uid,original.st_gid)
         if rotation:
             l4_digest=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper()
-            import_authority("l4",authority("l4","old",l4_digest))
+            import_authority("l4",persistence_authority("l4","old",l4_digest))
         licensed_initial=bool(commercial and separate)
         approved_input=None
         if licensed_initial:
@@ -1051,7 +1051,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             for name in names:
                 if native("stop",name).returncode:raise RuntimeError("Offline commissioning stop refused")
             for name in names:wait(lambda n=name:stopped(n),"offline commissioning "+name)
-            import_authority("gateway",authority("gateway","old",fingerprint))
+            import_authority("gateway",persistence_authority("gateway","old",fingerprint))
             for name in reversed(names):
                 if native("start",name).returncode:raise RuntimeError("Commissioned native start refused")
             wait(readiness,"authenticated ready commissioned baseline")
@@ -1081,7 +1081,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 for role,side,digest in (("gateway",gateway_side,fingerprint),("l4",l4_side,l4_digest)):
                     target=candidate/(role+"-authority.json")
                     target.unlink(missing_ok=True)
-                    private_create(target,authority(role,side,digest))
+                    private_create(target,persistence_authority(role,side,digest))
             prepare_rotation("new","new")
             invoke("persistence-commit",103)
             wait(all_traffic,"signed rotated shared HTTPS TCP UDP")
