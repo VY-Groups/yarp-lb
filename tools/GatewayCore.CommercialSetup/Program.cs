@@ -93,7 +93,7 @@ internal static class Setup
                     ["-AuthorityAction",action],
                 ["authority",var action,var digest] when (action is "license-import" or "quorum-import" or "bootstrap-import")&&Hex(digest,64)&&digest==digest.ToUpperInvariant()=>
                     ["-AuthorityAction",action,"-AuthorityPin",digest],
-                ["authority","persistence-import",var roleName,var digest] when (roleName is "gateway" or "l4")&&Hex(digest,64)&&digest==digest.ToUpperInvariant()=>
+                ["authority","persistence-import",var roleName,var digest] when (roleName is "gateway" or "l4" or "pair")&&Hex(digest,64)&&digest==digest.ToUpperInvariant()=>
                     ["-AuthorityAction","persistence-import","-AuthorityRole",roleName,"-AuthorityPin",digest],
                 ["role",var roleName,var action] when (roleName is "gateway" or "l4")&&(action is "init" or "request")=>
                     ["-AuthorityAction","role-"+action,"-AuthorityRole",roleName],
