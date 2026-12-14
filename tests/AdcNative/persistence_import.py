@@ -117,7 +117,23 @@ with registered_services():
     invoke(["--adc-import-persistence","pair","0"*64],False)
     assert absent()
     invoke(["--adc-import-persistence","pair",good],True)
+    receipt=root/"controller/persistence-pair-install.json"
+    ready=json.loads(receipt.read_bytes())
+    assert ready["state"]=="ready" and ready["manifestPin"]==good
     invoke(["--adc-import-persistence","pair",good],False)
+    # Model interruption after a durable intent and one missing publication.
+    # This is a synthetic journal recovery fixture, not a power-loss test.
+    (role_paths["l4"]/"persistence.sha256").unlink()
+    receipt.write_text(json.dumps({**ready,"state":"prepared"}))
+    partial=role_paths["l4"]/"persistence.sha256.pair-pending"
+    fd=os.open(partial,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,"wb") as stream:stream.write(b"partial")
+    invoke(["--adc-import-persistence","pair","0"*64],False)
+    assert partial.read_bytes()==b"partial"
+    invoke(["--adc-import-persistence","pair",good],True)
+    assert not partial.exists() and json.loads(receipt.read_bytes())==ready
+    invoke(["--adc-import-persistence","pair",good],False)
+    print("ADC_MANAGED_PERSISTENCE_PAIR_INTERRUPTION_RECOVERY_PASS")
     for role,path in role_paths.items():
         assert (path/"persistence.json").read_bytes()==role_data[role]
         assert (path/"persistence.sha256").read_text()==pins[role+".json"]
@@ -126,6 +142,8 @@ with registered_services():
         for name in ("persistence.json","persistence.sha256"):(path/name).unlink()
         (staging/(role+".json")).unlink()
     manifest.unlink()
+    receipt.unlink()
+    (root/"controller/persistence-pair-install.lock").unlink()
     print("ADC_MANAGED_PERSISTENCE_PAIR_IMPORT_PASS")
 staging.rmdir()
 fixture.cleanup()
