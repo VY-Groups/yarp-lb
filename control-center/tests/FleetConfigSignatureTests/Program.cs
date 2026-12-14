@@ -50,6 +50,68 @@ if(args.Length==2&&args[0]=="--adc-import-bootstrap")
     Environment.ExitCode=AdcCommissioningImport.Run(args);
     return;
 }
+if(args.Length==1&&args[0]=="--disposable-create-windows-persistence-stage")
+{
+    if(!OperatingSystem.IsWindows()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
+       Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME")!="workflow_dispatch"||
+       Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true")
+        throw new InvalidOperationException("Explicit disposable Windows persistence fixture only.");
+    WindowsStateProtection.CreateNewOfflinePrivateDirectory(
+        Path.Combine(AdcCommissioningImport.Root,"controller","persistence-import"));
+    return;
+}
+if(args.Length==3&&args[0]=="--disposable-interrupt-paired-import")
+{
+    if((!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows())||
+       Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||args[1]!="pair")
+        throw new InvalidOperationException("Disposable hosted interruption fixture only.");
+    Environment.ExitCode=AdcCommissioningImport.ImportPersistence(["--adc-import-persistence",args[1],args[2]],()=>
+    {
+        Console.WriteLine("ADC_PAIR_PUBLICATION_INTERRUPT_READY");Console.Out.Flush();
+        System.Threading.Thread.Sleep(System.Threading.Timeout.Infinite);
+    });
+    return;
+}
+if(args.Length==3&&args[0]=="--adc-import-persistence")
+{
+    if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable commissioning fixture only.");
+    Environment.ExitCode=AdcCommissioningImport.ImportPersistence(args);
+    return;
+}
+if(args.Length==3&&args[0]=="--disposable-managed-persistence-read")
+{
+    if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable commissioning fixture only.");
+    var resolved=AdcManagedPersistenceAuthority.Resolve(args[1],null,null);
+    if(args[2]=="absent"&&resolved==(null,null))return;
+    if(resolved.Path is null||resolved.Pin!=args[2])throw new InvalidDataException("Unexpected role authority pin.");
+    var bytes=AdcManagedPersistenceAuthority.Read(args[1],resolved.Path,16384);
+    try
+    {
+        if(Convert.ToHexString(SHA256.HashData(bytes))!=resolved.Pin)
+            throw new InvalidDataException("Role authority readback differs.");
+    }
+    finally{CryptographicOperations.ZeroMemory(bytes);}
+    return;
+}
+if(args.Length==4&&args[0]=="--disposable-windows-persistence-readback")
+{
+    if(!OperatingSystem.IsWindows()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable Windows commissioning fixture only.");
+    using var identity=System.Security.Principal.WindowsIdentity.GetCurrent();
+    if(!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+        throw new InvalidOperationException("Elevated fixture required.");
+    using var stream=AdcManagedPersistenceAuthority.OpenWindowsCommissioned(args[1],args[2]);
+    if(stream.Length is <1 or >16384||Convert.ToHexString(SHA256.HashData(stream))!=args[3])
+        throw new InvalidDataException("Windows authority readback differs.");
+    return;
+}
 AdcListenerPlanTests.Run();
 AdcDeploymentJournalTests.Run();
 AdcDeploymentCoordinatorTests.Run();

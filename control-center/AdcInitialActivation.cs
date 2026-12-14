@@ -36,19 +36,35 @@ internal sealed class AdcInitialActivation
     private readonly Action verifyRunning;
     private readonly Func<bool> stoppedPreflight;
     private readonly Func<bool> mayProceed;
+    private readonly Action<string,Action>? finishProvisioning;
+    private readonly Action<Action>? enableBoot,restoreBoot;
     private long epoch;
     private bool held;
     internal AdcInitialActivation(string directory,string policyPin,string scope,AdcHostApproval approval,
         IAdcFenceTransport transport,Func<Action,IAdcHostLifecycle> createHost,
-        Func<AdcDeploymentBundle> readActive,Action verifyRunning,Func<bool> stoppedPreflight,Func<bool>? mayProceed=null)
+        Func<AdcDeploymentBundle> readActive,Action verifyRunning,Func<bool> stoppedPreflight,Func<bool>? mayProceed=null,Action<string,Action>? finishProvisioning=null,
+        Action<Action>? enableBoot=null,Action<Action>? restoreBoot=null)
     {
         this.directory=directory;this.policyPin=policyPin;this.scope=scope;this.approval=approval;
         this.transport=transport;this.createHost=createHost;this.readActive=readActive;this.verifyRunning=verifyRunning;
         this.stoppedPreflight=stoppedPreflight;
         this.mayProceed=mayProceed??(()=>true);
+        this.finishProvisioning=finishProvisioning;
+        this.enableBoot=enableBoot;this.restoreBoot=restoreBoot;
+        if((enableBoot is null)!=(restoreBoot is null))
+            throw new ArgumentException("Paired boot activation and compensation required.");
         if(!FleetRolloutJournal.IsDigest(policyPin)||!FleetRolloutJournal.IsDigest(scope))
             throw new InvalidDataException("Pinned activation policy and license scope required.");
         AdcHostApproval.PrivateDirectory(directory);
+    }
+    // Initial activation starts the already provisioned baseline. It must
+    // not masquerade as authority rotation or enrollment.
+    internal static void RequireStableAuthority(AdcHostApproval.Document a)
+    {
+        if(a.Schema!=4||!a.Before.HasPersistence||!a.After.HasPersistence||
+            a.Before.GatewayAuthoritySha256!=a.After.GatewayAuthoritySha256||
+            a.Before.L4AuthoritySha256!=a.After.L4AuthoritySha256)
+            throw new InvalidDataException("Initial activation requires unchanged independently approved paired authority.");
     }
     private string PathFor(AdcHostApproval.Document a)=>Path.Combine(directory,"adc-initial-activation-"+a.Transaction+".json");
     private Receipt? Read(AdcHostApproval.Document a)
@@ -93,6 +109,10 @@ internal sealed class AdcInitialActivation
     private int Finish(AdcHostApproval.Document a,Receipt r)
     {
         if(r.Outcome is null)throw new InvalidOperationException("Activation not terminal.");
+        // The durable service outcome precedes compensation. A lost reply
+        // or interruption retries the same provisioning completion before
+        // releasing the original fence. Terminal callbacks must be idempotent.
+        finishProvisioning?.Invoke(r.Outcome,()=>transport.Assert(a.Transaction,r.Epoch));
         if(!r.Released)
         {
             // Durable terminal outcome before the CAS; repeat only the same
@@ -116,6 +136,7 @@ internal sealed class AdcInitialActivation
     internal int Run(bool recovery,bool committedOnly=false)
     {
         var a=approval.Read();
+        if(a.Schema==4)RequireStableAuthority(a);
         var lockPath=Path.Combine(directory,"adc-host.lock");
         using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true)){}
         using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
@@ -132,6 +153,8 @@ internal sealed class AdcInitialActivation
             if(r?.Outcome is not null)
             {
                 if(!recovery)throw new InvalidOperationException("Activation already terminal.");
+                if(a.Schema==4&&!(r.Outcome=="rolled-back"&&finishProvisioning is not null)&&readActive().Identity!=a.Before)
+                    throw new InvalidOperationException("Authority-bound terminal activation baseline changed.");
                 return Finish(a,r);
             }
             var host=createHost(Require);
@@ -181,6 +204,14 @@ internal sealed class AdcInitialActivation
                     AdcInitialTiming.Mark("verify-running");
                     RequireForwardBudget();verifyRunning();Require();
                     RequireForwardBudget();
+                    if(enableBoot is not null)
+                    {
+                        AdcInitialTiming.Mark("fenced-boot-enable");
+                        enableBoot(Require);
+                        Require();
+                        if(readActive().Identity!=a.Before)
+                            throw new InvalidOperationException("Activation snapshot changed during boot enablement.");
+                    }
                     outcome="activated";
                 }
                 catch(TimeoutException)
@@ -201,6 +232,8 @@ internal sealed class AdcInitialActivation
             {
                 // No mutation is allowed on a lost majority. Preserve the
                 // unresolved receipt and recover the original owner later.
+                Require();
+                restoreBoot?.Invoke(Require);
                 Require();
                 Exception? stopError=null;
                 AdcInitialTiming.Mark("rollback-gateway");
@@ -223,7 +256,7 @@ internal sealed class AdcInitialActivation
 
 internal sealed class AdcActivationHostPolicy(AdcHostApproval approval,Action require,
     AdcProtocolReadiness probes,AdcManagementReadiness management,Action<AdcDeploymentBundle> validate,
-    bool allowPublicL4):IAdcDeploymentHostPolicy
+    bool allowPublicL4,Func<AdcDeploymentBundle,AdcNativeServiceControl.ProcessIdentity,bool>? persistenceProof=null):IAdcDeploymentHostPolicy
 {
     public IDisposable AcquireAuthority()=>throw new InvalidOperationException("Activation coordinator owns authority.");
     public void RequireAuthority()=>require();
@@ -245,5 +278,11 @@ internal sealed class AdcActivationHostPolicy(AdcHostApproval approval,Action re
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(6));
         var result=management.VerifyAsync(bundle,timeout.Token,propagateInitialRefusal:true).GetAwaiter().GetResult();
         require();return result;
+    }
+    public bool VerifyPersistence(AdcDeploymentBundle bundle,AdcNativeServiceControl.ProcessIdentity l4)
+    {
+        require();approval.RequireBundle(bundle);
+        var ready=!bundle.Identity.HasPersistence||persistenceProof?.Invoke(bundle,l4)==true;
+        require();return ready;
     }
 }

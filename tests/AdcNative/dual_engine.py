@@ -4,6 +4,7 @@ and exact HTTP/3/TCP/UDP. Commercial Linux acceptance also runs with distinct
 provisioned service identities and a controller-only Raft credential.
 """
 import contextlib
+import base64
 import faulthandler
 import errno
 import hashlib
@@ -40,8 +41,28 @@ controller=repo/"control-center/tests/FleetConfigSignatureTests/bin/Release/net1
 commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
 upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
+rotation=os.environ.get("GC_ADC_PERSISTENCE_ROTATION")=="true"
+paired_refusal=os.environ.get("GC_ADC_PAIRED_REFUSAL")=="true"
+if paired_refusal and not rotation:raise RuntimeError("Paired refusal requires dedicated licensed persistence fixture")
+paired_upgrade=bool(rotation and upgrade_target)
+approved_previous=os.environ.get("GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE")
+if rotation and (not commercial or not separate):
+    raise RuntimeError("Dedicated hosted licensed native persistence rotation fixture required")
+if paired_upgrade:
+    if (paired_refusal or os.environ.get("GC_ADC_WINDOWS_BASELINE_ONLY")=="true" or
+        os.environ.get("GITHUB_EVENT_NAME")!="workflow_dispatch" or
+        not re.fullmatch(r"[0-9a-f]{40}",approved_previous or "")):
+        raise RuntimeError("Explicit reviewed previous source and paired upgrade scenario required")
+    actual_previous=(pathlib.Path(commercial)/"source.commit").read_text(encoding="ascii").strip()
+    actual_target=(pathlib.Path(upgrade_target)/"source.commit").read_text(encoding="ascii").strip()
+    if actual_previous!=approved_previous or not re.fullmatch(r"[0-9a-f]{40}",actual_target) or actual_previous==actual_target:
+        raise RuntimeError("Exact independently selected distinct source revisions required")
+elif approved_previous:
+    raise RuntimeError("Approved paired baseline supplied outside paired upgrade scenario")
 if upgrade_target and (not commercial or not separate or (windows and os.environ.get("GC_ADC_WINDOWS_TWO_VERSION")!="true")):raise RuntimeError("Explicit licensed two-source fixture required")
 licensed_windows=bool(windows and commercial and separate and os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
+if windows and rotation and (not licensed_windows or os.environ.get("GITHUB_EVENT_NAME")!="workflow_dispatch"):
+    raise RuntimeError("Explicit hosted signed Windows persistence scenario required")
 baseline_only=os.environ.get("GC_ADC_WINDOWS_BASELINE_ONLY")=="true"
 if baseline_only and not (licensed_windows and upgrade_target):
     raise RuntimeError("Baseline-only diagnosis requires the two-source Windows fixture")
@@ -112,7 +133,11 @@ def reserve(kind=socket.SOCK_STREAM,ip="127.0.0.1",dual=False):
 def write(path,value):
     path.write_bytes(json.dumps(value,separators=(",",":")).encode())
     if not windows:path.chmod(0o600)
-def echo_tcp(s):
+PHASE3_POLICY_PAYLOAD=b"\xA7"
+def policy_echo(data,tag):
+    # One byte is indivisible on TCP; normal readiness echo is unchanged.
+    return tag+data if tag and data==PHASE3_POLICY_PAYLOAD else data
+def echo_tcp(s,tag=b""):
     s.listen()
     while True:
         try: client,_=s.accept()
@@ -121,11 +146,11 @@ def echo_tcp(s):
             client.settimeout(2)
             try:
                 data=client.recv(1024)
-                if data:client.sendall(data)
+                if data:client.sendall(policy_echo(data,tag))
             except OSError:pass
-def echo_udp(s):
+def echo_udp(s,tag=b""):
     while True:
-        try:data,peer=s.recvfrom(1024);s.sendto(data,peer)
+        try:data,peer=s.recvfrom(1024);s.sendto(policy_echo(data,tag),peer)
         except OSError:return
 class Backend(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -265,6 +290,116 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         http_port,https_port,admin,metrics=unique(),unique(dual=True),unique(ip="::1"),unique(ip="::1")
         tcp,udp,vip=unique(),unique(socket.SOCK_DGRAM),unique()
         print(f"Native listener ports: HTTP={http_port} HTTPS3={https_port} ADMIN={admin} METRICS={metrics} TCP={tcp} UDP={udp} VIP={vip}",flush=True)
+        if rotation:
+            # Separate hosted VM, real authenticated TLS Redis and distinct
+            # old/new credentials for each independently licensed role.
+            issue("redis","DNS:localhost,IP:127.0.0.1","serverAuth")
+            if windows:
+                from windows_redis_fixture import stage_redis, trust_disposable_ca
+                redis_server,redis_client=stage_redis(root/"redis-runtime")
+                trust_disposable_ca(sec/"ca.crt",root,resources,run)
+            else:
+                redis_server,redis_client="redis-server","redis-cli"
+                anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-persistence-"+secrets.token_hex(8)+".crt")
+                if anchor.exists() or anchor.is_symlink():raise RuntimeError("Existing fixture trust anchor")
+                with anchor.open("xb") as out:out.write((sec/"ca.crt").read_bytes())
+                anchor.chmod(0o644)
+                def remove_redis_trust():
+                    anchor.unlink(missing_ok=True)
+                    run(["/usr/sbin/update-ca-certificates"],timeout=90)
+                resources.callback(remove_redis_trust)
+                run(["/usr/sbin/update-ca-certificates"],timeout=90)
+            redis_port=unique()
+            passwords={role:{side:secrets.token_hex(24) for side in ("old","new")} for role in ("gateway","l4")}
+            observer_secret=secrets.token_hex(24)
+            persistence_hmac_keys={role:base64.b64encode(secrets.token_bytes(32)).decode() for role in passwords}
+            redis_work=root/"redis"
+            if windows:redis_work.mkdir()
+            else:redis_work.mkdir(mode=0o700)
+            redis_config=redis_work/"redis.conf"
+            def private_create(path,data):
+                # All Windows destinations are inside fixed, private fixture
+                # directories. Exclusive publication cannot replace a link.
+                flags=os.O_CREAT|os.O_EXCL|os.O_WRONLY
+                flags|=os.O_BINARY if windows else os.O_NOFOLLOW
+                fd=os.open(path,flags,0o600)
+                with os.fdopen(fd,"wb") as out:
+                    out.write(data);out.flush();os.fsync(out.fileno())
+            def redis_path(path):
+                value=path.as_posix()
+                if any(c in value for c in ('"', '\n', '\r')):raise RuntimeError("Invalid disposable Redis path")
+                return '"'+value+'"'
+            lines=["bind 127.0.0.1","port 0",f"tls-port {redis_port}",
+                f"tls-cert-file {redis_path(sec/'redis.crt')}",f"tls-key-file {redis_path(sec/'redis.key')}",
+                f"tls-ca-cert-file {redis_path(sec/'ca.crt')}","tls-auth-clients no",
+                "appendonly yes","appendfsync always","maxmemory-policy noeviction",
+                f"dir {redis_path(redis_work)}",'save ""',f"logfile {redis_path(redis_work/'redis.log')}",
+                "user default on >"+observer_secret+" ~* &* +@all"]
+            for role,values in passwords.items():
+                lines.append("user "+role+" on >"+values["old"]+" >"+values["new"]+" ~* &* +@all")
+            private_create(redis_config,("\n".join(lines)+"\n").encode())
+            redis_proc=subprocess.Popen([str(redis_server),str(redis_config)],cwd=redis_work,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            def stop_redis():
+                if redis_proc.poll() is None:
+                    redis_proc.terminate()
+                    try:redis_proc.wait(timeout=10)
+                    except subprocess.TimeoutExpired:redis_proc.kill();redis_proc.wait(timeout=5)
+            resources.callback(stop_redis)
+            def redis_cli(*args):
+                r=subprocess.run([str(redis_client),"--tls","--cacert",str(sec/"ca.crt"),"-h","127.0.0.1",
+                    "-p",str(redis_port),"--raw",*args],env=dict(os.environ,REDISCLI_AUTH=observer_secret),
+                    capture_output=True,text=True,timeout=5)
+                if r.returncode:raise OSError("Disposable Redis observer refused")
+                return r.stdout.strip()
+            wait(lambda:redis_cli("PING")=="PONG","authenticated TLS Redis startup")
+            def persistence_authority(role,side,digest):
+                password=secrets.token_hex(24) if side=="invalid" else passwords[role][side]
+                value={"fleetScope":"licensed-rotation-ci","redis":f"localhost:{redis_port},ssl=true,sslHost=localhost,user={role},password={password}",
+                    "hmacKeyBase64":persistence_hmac_keys[role],"capacity":32}
+                if role=="gateway":
+                    value.update(clusterId="shared",clusterSha256=digest,lifetimeMinutes=60)
+                else:
+                    value.update(configurationSha256=digest,listenerNames=["tcp","udp"],lifetimeSeconds=3600)
+                return json.dumps(value,separators=(",",":")).encode()
+            def import_authority(role,raw,release_verified=False):
+                stage=commissioned/"controller/persistence-import"
+                stage.mkdir(mode=0o700,exist_ok=True)
+                source=stage/(role+".json")
+                private_create(source,raw)
+                # Test the installed release's real offline import entry.
+                pin=hashlib.sha256(raw).hexdigest().upper()
+                try:
+                    if release_verified:
+                        base=["/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],
+                              finalizer_env["GC_ADC_FINALIZER_SOURCE"],finalizer_env["GC_ADC_FINALIZER_VERIFIER"],
+                              finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],finalizer_env["GC_ADC_FINALIZER_TRUST"],
+                              finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],source]
+                        command="persistence-import-"+role
+                        destination=commissioned/("gateway-gateway" if role=="gateway" else "gateway-l4")/"config"
+                        rejected=run([*base,"0"*64,command],False,timeout=180)
+                        if rejected.returncode!=78 or any((destination/n).exists() for n in ("persistence.json","persistence.sha256")):
+                            raise RuntimeError("Signed import wrong pin mutated role authority")
+                        observed=run([*base,pin,command],timeout=180)
+                        expected="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" "+role
+                        if observed.stdout.strip()!=expected:raise RuntimeError("Signed persistence import evidence absent")
+                        repeated=run([*base,pin,command],False,timeout=180)
+                        if repeated.returncode!=78 or (destination/"persistence.json").read_bytes()!=raw:
+                            raise RuntimeError("Signed repeat import changed role authority")
+                        print("ADC_LINUX_SIGNED_PERSISTENCE_IMPORT_PASS",flush=True)
+                    else:
+                        run([dotnet,gateway/"GatewayCoreYarp.dll","--adc-import-persistence",role,pin])
+                finally:source.unlink()
+            def binding_snapshot():
+                names=redis_cli("KEYS","gatewaycore:persistence:v1:*:bindings").splitlines()
+                result={}
+                for name in sorted(names):
+                    values=redis_cli("HGETALL",name).splitlines()
+                    expiry=redis_cli("ZRANGE",name.removesuffix("bindings")+"expiry","0","-1","WITHSCORES").splitlines()
+                    if len(values)<4 or len(values)%2 or len(expiry)!=len(values)-2:
+                        raise RuntimeError("Redis binding or expiration inventory differs")
+                    result[name]=(sorted(zip(values[::2],values[1::2])),sorted(zip(expiry[::2],expiry[1::2])))
+                return result
         def files(directory,t,v,marker):
             manifest=[{"id":i,"ip":ip,"port":port,"protocol":proto} for i,ip,port,proto in [
                 ("gateway-http","127.0.0.1",http_port,"HTTP"),("gateway-https","127.0.0.1",https_port,"HTTPS3"),
@@ -285,6 +420,13 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                    "Clusters":{"backend":{"Destinations":{"a":{"Address":f"http://127.0.0.1:{backend.server_port}/"}},
                      "HealthCheck":{"Active":{"Enabled":True,"Interval":"00:00:01","Timeout":"00:00:01",
                                 "Policy":"ConsecutiveFailures","Path":"/api/identity"}}}}}
+            if rotation:
+                proxy["Routes"]["shared"]={"ClusterId":"shared","Match":{"Path":"/persist"}}
+                proxy["Clusters"]["shared"]={"LoadBalancingPolicy":"RoundRobin",
+                    "Metadata":{"ADC.Persistence.Profile":"SourceIp","ADC.Persistence.SharedRequired":"true"},
+                    "SessionAffinity":{"Enabled":True,"Policy":"GatewayCoreKeyHash",
+                        "AffinityKeyName":"GatewayCorePeerIp","FailurePolicy":"Return503Error"},
+                    "Destinations":{"a":{"Address":f"http://127.0.0.1:{backend.server_port}/"}}}
             # Explicit empty catalogs make both forward and reverse
             # transitions reviewable; omission must never erase objects.
             for key in ("AdminRealServers","AdminMonitorProfiles","AdminServiceGroups","AdminCrossEngineBindings"):
@@ -294,6 +436,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                   "Backends":[{"Host":"127.0.0.1","Port":tcp_backend.getsockname()[1]}]}],
                   "Udp":[{"Name":"udp","ListenHost":"127.0.0.1","ListenPort":udp,
                   "Backends":[{"Host":"127.0.0.1","Port":udp_backend.getsockname()[1]}]}]})
+            if rotation:
+                config=json.loads((directory/"l4.json").read_bytes())
+                for protocol in ("Tcp","Udp"):
+                    config[protocol][0].update(BalancingPolicy="SourceIpHash",RequireSharedPersistence=True)
+                config["Udp"][0].update(UdpProbePayload="probe",UdpProbeExpectedResponse="probe",UdpProbeIntervalSeconds=1)
+                write(directory/"l4.json",config)
         files(cfg,tcp,vip,"before")
         active={name:cfg/name for name in ("manifest.json","appsettings.json","l4.json","listeners.json")}
         engine_state=state
@@ -464,7 +612,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             commercial_root=pathlib.Path(commercial)
             agent=commercial_root/"agent/GatewayCoreGatewayAgent.dll"
             fixture=commercial_root/"fixture/OfflineLicensing.dll"
-            keys=commercial_root/"keys"
+            license_fixture_keys=commercial_root/"keys"
             # Existing offline license implementation, real installation
             # identity and signed site-bound allocation. No gate bypass.
             def license_engine(binary,store,name,kind,feature):
@@ -472,7 +620,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 request=sec/(name+".gcr");envelope=sec/(name+".lic")
                 run([dotnet,binary,"--license-init"],env=env)
                 run([dotnet,binary,"--license-request",request],env=env)
-                run([dotnet,fixture,kind,keys,request,envelope,feature])
+                run([dotnet,fixture,kind,license_fixture_keys,request,envelope,feature])
                 run([dotnet,binary,"--license-import",envelope],env=env)
             if separate:
                 # The integrated shipping runtime requires both role services
@@ -503,7 +651,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     # The commissioning tool registered the fixed executable,
                     # identity and environment; only the disposable fixture
                     # transitions startup to demand after verified import.
-                    run(["sc.exe","config",name,"start=","demand"])
+                    run(["sc.exe","config",name,"start=","disabled" if rotation else "demand"])
                 else:
                     run(["sc.exe","create",name,"binPath=",binary,"start=","demand"])
                     created.append(name)
@@ -603,11 +751,16 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             # A two-version Windows fixture initially runs the independently
             # pinned PREVIOUS binary, so derive its notice from that revision.
             policy_path="control-center/ManagementPrivacyPolicy.cs"
-            if licensed_windows and upgrade_target:
+            if (licensed_windows or paired_upgrade) and upgrade_target:
                 installed_source=(pathlib.Path(commercial)/"source.commit").read_text(encoding="ascii").strip()
                 if not re.fullmatch(r"[0-9a-f]{40}",installed_source):
                     raise RuntimeError("Invalid pinned previous source")
-                policy_source=subprocess.check_output(["git","-C",str(repo),"show",installed_source+":"+policy_path],
+                git=["git"]
+                if paired_upgrade and not windows:
+                    # This disposable fixture is root; trust only this exact
+                    # hosted checkout for the read-only Git object lookup.
+                    git+=["-c","safe.directory="+str(repo)]
+                policy_source=subprocess.check_output([*git,"-C",str(repo),"show",installed_source+":"+policy_path],
                                                        timeout=30).decode("utf-8")
             else:
                 policy_source=(repo/policy_path).read_text(encoding="utf-8")
@@ -658,14 +811,102 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                         print(line,flush=True)
                 if r.returncode or "ADC_NATIVE_"+op.upper().replace("-","_")+"_PASS" not in r.stdout:
                     raise RuntimeError("Signed activation acceptance failed: "+r.stderr[-4000:])
-            if scenario!="positive":
+            if rotation:
+                # Dedicated pristine paired-authority scenario: no previous
+                # activation or administrator bootstrap. The ordinary licensed
+                # native fixture still exercises legacy OTP/SSO refusals.
+                if (engine_state/"admin-users.json").exists() or not all(stopped(name) for name in names):
+                    raise RuntimeError("Pristine paired activation requires absent administrator inventory and stopped engines")
+                l4_digest=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper()
+                gateway_digest=hashlib.sha256(active["appsettings.json"].read_bytes()).hexdigest().upper()
+                fingerprint_command=[dotnet,gateway/"GatewayCoreYarp.dll","--adc-offline-persistence-fingerprint","shared"]
+                rejected=run([*fingerprint_command,"0"*64],False,timeout=30)
+                if rejected.returncode!=78:raise RuntimeError("Unapproved offline fingerprint accepted")
+                result=run([*fingerprint_command,gateway_digest],timeout=30)
+                match=re.fullmatch(r"ADC_OFFLINE_PERSISTENCE_FINGERPRINT ([0-9A-F]{64})",result.stdout.strip())
+                if not match:raise RuntimeError("Offline typed fingerprint absent")
+                fingerprint=match.group(1)
+                pair_raw={"gateway":persistence_authority("gateway","old",fingerprint),
+                          "l4":persistence_authority("l4","old",l4_digest)}
+                pair_stage=commissioned/"controller/persistence-import"
+                if windows:run([dotnet,controller,"--disposable-create-windows-persistence-stage"])
+                else:pair_stage.mkdir(mode=0o700,exist_ok=True)
+                for role,raw in pair_raw.items():private_create(pair_stage/(role+".json"),raw)
+                pair_manifest=json.dumps({role+".json":hashlib.sha256(raw).hexdigest().upper() for role,raw in pair_raw.items()}).encode()
+                private_create(pair_stage/"pair.json",pair_manifest)
+                pair_pin=hashlib.sha256(pair_manifest).hexdigest().upper()
+                if windows:
+                    setup=pathlib.Path(finalizer_env["GC_ADC_SIGNED_SETUP"])
+                    if digest(setup)!=finalizer_env["GC_ADC_SIGNED_SETUP_SHA256"]:raise RuntimeError("Signed Setup pin differs")
+                    def pair_import(pin):return run([setup,"authority","persistence-import","pair",pin],False,timeout=180)
+                    expected_pair="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE persistence-import pair"
+                else:
+                    base=["/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],finalizer_env["GC_ADC_FINALIZER_SOURCE"],
+                          finalizer_env["GC_ADC_FINALIZER_VERIFIER"],finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],
+                          finalizer_env["GC_ADC_FINALIZER_TRUST"],finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],pair_stage/"pair.json"]
+                    def pair_import(pin):return run([*base,pin,"persistence-import-pair"],False,timeout=180)
+                    expected_pair="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" pair"
+                try:
+                    role_accounts=("gateway","l4") if windows else ("gateway-gateway","gateway-l4")
+                    def authority_absent():
+                        return not (commissioned/"controller/persistence-pair-install.json").exists() and not any(
+                            (commissioned/account/"config"/name).exists()
+                            for account in role_accounts for name in
+                            ("persistence.json","persistence.sha256","persistence.json.pair-pending","persistence.sha256.pair-pending"))
+                    if pair_import("0"*64).returncode!=78 or not authority_absent():
+                        raise RuntimeError("Wrong signed paired pin changed authority")
+                    # A different, valid Redis credential alone must invalidate
+                    # the original exact-byte manifest, even though it would
+                    # authenticate to the same disposable Redis instance.
+                    staged_l4=pair_stage/"l4.json"
+                    changed_l4=persistence_authority("l4","new",l4_digest)
+                    if changed_l4==pair_raw["l4"]:
+                        raise RuntimeError("Disposable credential substitution fixture not distinct")
+                    staged_l4.unlink()
+                    try:
+                        private_create(staged_l4,changed_l4)
+                        refused=pair_import(pair_pin)
+                        if refused.returncode!=78 or not authority_absent():
+                            raise RuntimeError("Signed pair accepted credential-only substitution or changed authority")
+                    finally:
+                        staged_l4.unlink(missing_ok=True)
+                        private_create(staged_l4,pair_raw["l4"])
+                    print("ADC_SIGNED_PAIR_CREDENTIAL_SUBSTITUTION_REFUSED",flush=True)
+                    result=pair_import(pair_pin)
+                    if result.returncode or expected_pair not in result.stdout.splitlines():
+                        raise RuntimeError("Signed paired import evidence absent")
+                    if windows:
+                        for name in names:run(["sc.exe","config",name,"start=","demand"])
+                finally:
+                    for name in ("gateway.json","l4.json","pair.json"):(pair_stage/name).unlink()
+                for name,path in active.items():(candidate/name).write_bytes(path.read_bytes())
+                changed=json.loads((candidate/"appsettings.json").read_bytes())
+                changed["FixtureMarker"]="paired-signed-activation"
+                write(candidate/"appsettings.json",changed)
+                for role,raw in pair_raw.items():private_create(candidate/(role+"-authority.json"),raw)
+                if (engine_state/"admin-users.json").exists() or not all(stopped(name) for name in names):
+                    raise RuntimeError("Offline authority provisioning changed runtime state")
+                if paired_refusal:
+                    activate("paired-activation-rollback",105,dict(approved_input,privacyVersion=wrong_version))
+                    if not all(stopped(name) for name in names) or (engine_state/"admin-users.json").exists():
+                        raise RuntimeError("Pristine paired refusal did not restore stopped uninitialized baseline")
+                    if any((commissioned/account/"config"/name).exists()
+                           for account in role_accounts
+                           for name in ("persistence.json","persistence.sha256")):
+                        raise RuntimeError("Combined rollback left provisioned authority files")
+                    if binding_snapshot():raise RuntimeError("Refused activation unexpectedly created Redis bindings")
+                    print("ADC_LICENSED_PRISTINE_PAIRED_ACTIVATION_ROLLBACK_PASS",flush=True)
+                    raise SystemExit(0)
+                activate("paired-activation-commit",105,approved_input)
+                print("ADC_LICENSED_PRISTINE_PAIRED_ACTIVATION_PASS",flush=True)
+            elif scenario!="positive":
                 activate("activation-rollback",101,dict(approved_input,privacyVersion=wrong_version))
                 if not all(stopped(name) for name in names):
                     raise RuntimeError("Signed refusal did not restore stopped services")
             if scenario=="rollback":
                 print("ADC_WINDOWS_ISOLATED_SIGNED_ROLLBACK_PASS",flush=True)
                 raise SystemExit(0) # finally still restores/disables disposable services
-            activate("activation-commit",102,approved_input)
+            if not rotation:activate("activation-commit",102,approved_input)
             if baseline_only:
                 print("ADC_WINDOWS_PINNED_PREVIOUS_BASELINE_PASS",flush=True)
                 raise SystemExit(0)
@@ -704,7 +945,10 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 udp_member=members[("UDP","udp")]
                 if tcp_member["status"]!="healthy" or not tcp_member["observedUtc"]:
                     return False
-                if udp_member["status"]!="not-configured" or udp_member["observedUtc"] is not None:
+                if rotation:
+                    if udp_member["status"]!="healthy" or not udp_member["observedUtc"] or report.get("authorityReady") is not True:
+                        return False
+                elif udp_member["status"]!="not-configured" or udp_member["observedUtc"] is not None:
                     raise RuntimeError("Unprobed UDP member falsely reported as healthy")
                 if not windows:
                     if evidence.stat().st_mode&0o777!=0o600:
@@ -793,7 +1037,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         if len(accounts)!=1 or accounts[0]["username"]!="native_ci_admin" or accounts[0]["role"]!="Administrator":
             raise RuntimeError("Initial bootstrap/login changed administrator inventory")
         print("ADC_NATIVE_CSRF_PRIVACY_SINGLE_ADMIN_PASS",flush=True)
-        if licensed_initial:
+        if licensed_initial and not rotation:
             # Enable a verified real mail relay through the authenticated
             # product API, not by replacing private state or faking a challenge.
             mail={"enabled":False,"host":"127.0.0.1","port":mailport,
@@ -859,7 +1103,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if admin_call("GET","/admin/api/mail")["enabled"]:
                 raise RuntimeError("Disposable relay state not restored")
             print("ADC_LICENSED_SIGNED_INSTALL_INTERACTIVE_OTP_ROLLBACK_PASS",flush=True)
-        if licensed_windows and not upgrade_target:
+        if licensed_windows and not upgrade_target and not rotation:
             # A real enterprise policy requiring interactive federation
             # must reject this existing non-recovery administrator before
             # issuing any session. No token is minted or IdP contacted for
@@ -930,18 +1174,87 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         def invoke(op,seq):
             r=run([dotnet,controller,"--disposable-dual-engine",op,state,str(seq)],False,timeout=420)
             print(r.stdout,flush=True)
-            if r.returncode or ("ADC_NATIVE_DUAL_"+op.upper()+"_PASS") not in r.stdout:
+            marker="ADC_NATIVE_DUAL_"+op.removeprefix("persistence-").upper()+"_PASS"
+            if r.returncode or marker not in r.stdout:
                 raise RuntimeError("native transaction failed: "+r.stderr[-10000:])
-        def run_two_version_upgrade():
+        def run_persistence():
+            # The first licensed activation already provisioned both roles.
+            # Confirm the live authenticated model matches the offline typed
+            # fingerprint, not merely the expected staged bytes.
+            observed_fingerprint=admin_call("GET","/admin/api/virtual-servers/persistence-fingerprint/shared")["clusterSha256"]
+            if observed_fingerprint!=fingerprint:raise RuntimeError("Live typed fingerprint differs from independently pinned offline observation")
+            print("ADC_OFFLINE_LIVE_PERSISTENCE_FINGERPRINT_MATCH_PASS",flush=True)
+            def shared_http(expected):
+                try:
+                    with opener.open(f"https://127.0.0.1:{https_port}/persist",timeout=5) as response:
+                        return expected==200 and response.status==200 and response.read()==b"native-adc-ok"
+                except urllib.error.HTTPError as exc:
+                    status=exc.code;exc.close();return expected==status
+            def all_traffic():
+                if not shared_http(200):return False
+                payload=b"native-adc-echo"
+                with socket.create_connection(("127.0.0.1",tcp),timeout=3) as client:
+                    client.sendall(payload);reply=b""
+                    while len(reply)<len(payload):
+                        chunk=client.recv(len(payload)-len(reply))
+                        if not chunk:break
+                        reply+=chunk
+                    if reply!=payload:return False
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as client:
+                    client.settimeout(3);client.connect(("127.0.0.1",udp));client.send(payload)
+                    return client.recv(1024)==payload
+            wait(all_traffic,"real commissioned shared HTTPS TCP UDP")
+            baseline=binding_snapshot()
+            if len(baseline)!=3 or any(not value for value in baseline.values()):
+                raise RuntimeError("Expected actual Redis bindings for all three protocols")
+            role_dirs={role:commissioned/account/"config" for role,account in zip(("gateway","l4"),role_accounts)}
+            def exact_authorities():
+                return {role:tuple((directory/name).read_bytes() for name in ("persistence.json","persistence.sha256"))
+                    for role,directory in role_dirs.items()}
+            if paired_upgrade:
+                run_two_version_upgrade(all_traffic, binding_snapshot, exact_authorities, baseline)
+                return
+            def prepare_rotation(gateway_side,l4_side):
+                for name,path in active.items():(candidate/name).write_bytes(path.read_bytes())
+                for role,side,digest in (("gateway",gateway_side,fingerprint),("l4",l4_side,l4_digest)):
+                    target=candidate/(role+"-authority.json")
+                    target.unlink(missing_ok=True)
+                    private_create(target,persistence_authority(role,side,digest))
+            prepare_rotation("new","new")
+            invoke("persistence-commit",106)
+            wait(all_traffic,"signed rotated shared HTTPS TCP UDP")
+            committed=exact_authorities()
+            for role in role_dirs:
+                raw=(candidate/(role+"-authority.json")).read_bytes()
+                if committed[role]!=(raw,hashlib.sha256(raw).hexdigest().upper().encode()):
+                    raise RuntimeError("Rotated authority differs from signed candidate")
+            if binding_snapshot()!=baseline:raise RuntimeError("Rotation changed existing Redis bindings")
+            print("ADC_LICENSED_REDIS_SIGNED_ROTATION_ASSIGNMENT_PASS",flush=True)
+            # L4 candidate is valid but Gateway authentication is invalid:
+            # actual partial startup must restore both role settings and pins.
+            prepare_rotation("invalid","old")
+            invoke("persistence-rollback",107)
+            wait(all_traffic,"restored shared HTTPS TCP UDP")
+            if exact_authorities()!=committed or binding_snapshot()!=baseline:
+                raise RuntimeError("Signed rollback changed prior authority or Redis bindings")
+            print("ADC_LICENSED_REDIS_SIGNED_ROTATION_ROLLBACK_PASS",flush=True)
+            if windows:print("ADC_WINDOWS_LICENSED_PAIRED_ACTIVATION_REDIS_ROTATION_PASS",flush=True)
+            print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
+            raise SystemExit(0)
+        def run_two_version_upgrade(traffic=None, bindings=None, authorities=None, binding_baseline=None):
             # A second separately compiled source, signed by the disposable
             # release authority. Never relabel one installed binary as another.
             target=pathlib.Path(upgrade_target)
             previous=(pathlib.Path(commercial)/"source.commit").read_text().strip()
             selected=(target/"source.commit").read_text().strip()
             if previous==selected:raise RuntimeError("Distinct built source revisions required")
-            for role,exe in (("gateway","GatewayCoreYarp"),("l4","L4Proxy")):
-                if hashlib.sha256((installed/role/(exe+".dll")).read_bytes()).digest()==hashlib.sha256(((target/"payload" if windows else target)/role/(exe+".dll")).read_bytes()).digest():
-                    raise RuntimeError("Distinct compiled engine assemblies required")
+            def engine_hashes(directory):
+                return {role:hashlib.sha256((directory/role/(exe+".dll")).read_bytes()).digest()
+                        for role,exe in (("gateway","GatewayCoreYarp"),("l4","L4Proxy"))}
+            previous_hashes=engine_hashes(installed)
+            target_hashes=engine_hashes(target/"payload" if windows else target)
+            if any(previous_hashes[role]==target_hashes[role] for role in previous_hashes):
+                raise RuntimeError("Distinct compiled engine assemblies required")
             worker=target/"payload" if windows else root/"upgrade-worker"
             if not windows:
                 worker.mkdir(mode=0o700)
@@ -967,11 +1280,78 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if result.stdout.strip()!=marker:raise RuntimeError("Missing signed target staging evidence")
             upgrade_env=dict(os.environ,GC_ADC_UPGRADE_WORKER=str(worker),GC_ADC_UPGRADE_TARGET_SOURCE=selected)
             def native_upgrade(operation,sequence):
-                result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=2100,env=upgrade_env)
-                print(result.stdout,flush=True)
-                if "ADC_NATIVE_TWO_VERSION_"+("ROLLBACK" if operation=="upgrade-rollback" else "COMMIT")+"_PASS" not in result.stdout:
-                    raise RuntimeError("Native two-source terminal acceptance missing")
+                if paired_upgrade:
+                    # Avoid dumping arbitrary worker output from authority-bearing tests.
+                    result=run([dotnet,controller,"--disposable-dual-engine","paired-"+operation,state,str(sequence)],
+                               False,timeout=2100,env=upgrade_env)
+                    outcome="ROLLBACK" if operation=="upgrade-rollback" else "COMMIT"
+                    required={"ADC_NATIVE_PAIRED_TWO_VERSION_"+outcome+"_PASS",
+                              "ADC_NATIVE_TWO_VERSION_"+outcome+"_PASS",
+                              "ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS"}
+                    observed=set(result.stdout.splitlines())
+                    for line in result.stderr.splitlines():
+                        if re.fullmatch(r"ADC_UPGRADE_STAGE [a-z-]{1,48}|ADC_UPGRADE_COMMAND_EXIT -?[0-9]{1,10}",line):
+                            print(line,flush=True)
+                    if result.returncode or not required.issubset(observed):
+                        raise RuntimeError("Paired native signed two-source terminal evidence missing")
+                    for line in sorted(required):print(line,flush=True)
+                else:
+                    result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=2100,env=upgrade_env)
+                    print(result.stdout,flush=True)
+                    if "ADC_NATIVE_TWO_VERSION_"+("ROLLBACK" if operation=="upgrade-rollback" else "COMMIT")+"_PASS" not in result.stdout:
+                        raise RuntimeError("Native two-source terminal acceptance missing")
             original={name:f.read_bytes() for name,f in active.items()}
+            if paired_upgrade:
+                if not all(callable(fn) for fn in (traffic,bindings,authorities)) or not binding_baseline:
+                    raise RuntimeError("Missing real paired traffic/authority baseline")
+                stable_authorities=authorities()
+                for raw,pin in stable_authorities.values():
+                    if hashlib.sha256(raw).hexdigest().upper().encode()!=pin:
+                        raise RuntimeError("Commissioned authority digest mismatch")
+                def prepare_paired(vip_port,marker):
+                    for name,data in original.items():(candidate/name).write_bytes(data)
+                    manifest=json.loads(original["manifest.json"])
+                    next(x for x in manifest["listeners"] if x["id"]=="vip-http")["port"]=vip_port
+                    write(candidate/"manifest.json",manifest)
+                    settings=json.loads(original["listeners.json"])
+                    next(x for x in settings["virtualServices"] if x["id"]=="vip-http")["port"]=vip_port
+                    write(candidate/"listeners.json",settings)
+                    gateway_config=json.loads(original["appsettings.json"])
+                    gateway_config["FixtureMarker"]=marker
+                    write(candidate/"appsettings.json",gateway_config)
+                    # The exact L4 configuration digest and typed shared HTTP
+                    # cluster must not change during a binary-only authority upgrade.
+                    if (candidate/"l4.json").read_bytes()!=original["l4.json"]:
+                        raise RuntimeError("Paired upgrade changed L4 authority configuration")
+                    for role,(raw,_) in stable_authorities.items():
+                        path=candidate/(role+"-authority.json")
+                        path.unlink(missing_ok=True)
+                        private_create(path,raw)
+                def verify_paired(expected_files,expected_hashes,label):
+                    wait(readiness,"authenticated "+label)
+                    wait(traffic,"real shared HTTPS TCP UDP "+label)
+                    if (authorities()!=stable_authorities or bindings()!=binding_baseline or
+                        engine_hashes(installed)!=expected_hashes or
+                        any(active[name].read_bytes()!=data for name,data in expected_files.items())):
+                        raise RuntimeError("Paired upgrade changed authority, Redis bindings, release or approved bytes")
+                    if admin_call("GET","/admin/api/virtual-servers/persistence-fingerprint/shared")["clusterSha256"]!=fingerprint:
+                        raise RuntimeError("Typed shared HTTP cluster changed during binary upgrade")
+                # Fail on a newly allocated Gateway VIP port rather than
+                # changing the L4 configuration whose digest the authority pins.
+                with bound() as blocker:
+                    blocker.listen()
+                    prepare_paired(blocker.getsockname()[1],"paired-upgrade-failure")
+                    native_upgrade("upgrade-rollback",106)
+                verify_paired(original,previous_hashes,"after paired rollback")
+                print("ADC_LICENSED_PAIRED_UPGRADE_ROLLBACK_HTTPS_TCP_UDP_BINDINGS_PASS",flush=True)
+                prepare_paired(unique(),"paired-upgrade-success")
+                expected={name:(candidate/name).read_bytes() for name in original}
+                native_upgrade("upgrade-commit",107)
+                verify_paired(expected,target_hashes,"after paired upgrade")
+                print("ADC_LICENSED_PAIRED_UPGRADE_COMMIT_HTTPS_TCP_UDP_BINDINGS_PASS",flush=True)
+                print("ADC_LICENSED_PAIRED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
+                print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
+                return
             with bound() as blocker:
                 blocker.listen()
                 files(candidate,blocker.getsockname()[1],unique(),"upgrade-failure")
@@ -1004,6 +1384,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             wait(readiness,"ordinary deployment after reconciled native upgrade")
             print("ADC_LICENSED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
             if windows:print("ADC_WINDOWS_SIGNED_SETUP_TWO_VERSION_ACCEPTANCE_PASS",flush=True)
+        if rotation:
+            run_persistence()
+            raise SystemExit(0)
         if windows and upgrade_target:
             run_two_version_upgrade()
             raise SystemExit(0)
@@ -1192,6 +1575,114 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         for name,data in unlinked.items():
             if active[name].read_bytes()!=data:raise RuntimeError("Shared object deletion failed exact baseline restoration")
         print("ADC_NATIVE_SHARED_OBJECT_DELETE_PASS",flush=True)
+        # Exercise the new Phase 3 policy through the same real signed
+        # four-file transaction and protected independent service identities.
+        # A previous-source two-version fixture has its own sequence-10 gate;
+        # never assume that old installed binary knows this new policy.
+        if separate and not upgrade_target:
+            policy_baseline={name:f.read_bytes() for name,f in active.items()}
+            def prepare_priority(primary_tcp_port,primary_udp_port,only_unavailable=False):
+                for name,data in policy_baseline.items():(candidate/name).write_bytes(data)
+                cfg=json.loads(policy_baseline["l4.json"])
+                for protocol,primary_port in (("Tcp",primary_tcp_port),("Udp",primary_udp_port)):
+                    listener=cfg[protocol][0]
+                    backup=dict(listener["Backends"][0],Priority=1)
+                    listener["BalancingPolicy"]="PrimaryBackup"
+                    listener["Backends"]=[{"Host":"127.0.0.1","Port":primary_port,
+                        "Weight":1,"Priority":0}]
+                    if not only_unavailable:listener["Backends"].append(backup)
+                    if protocol=="Udp":
+                        listener["UdpProbePayload"]="adc-phase3-probe"
+                        listener["UdpProbeExpectedResponse"]="adc-phase3-probe"
+                write(candidate/"l4.json",cfg)
+            def verify_priority_bytes():
+                for name,f in active.items():
+                    if f.read_bytes()!=(candidate/name).read_bytes():
+                        raise RuntimeError("Signed Phase 3 policy active bytes differ: "+name)
+                    if name!="l4.json" and f.read_bytes()!=policy_baseline[name]:
+                        raise RuntimeError("Phase 3 policy changed unrelated configuration: "+name)
+                wait(readiness,"Phase 3 signed policy authenticated readiness")
+            used_udp_sources=set()
+            def policy_traffic(protocol,expected,port=None):
+                cfg=json.loads(active["l4.json"].read_bytes())
+                target=("127.0.0.1",port if port is not None else cfg[protocol][0]["ListenPort"])
+                if protocol=="Tcp":
+                    with socket.create_connection(target,timeout=2) as client:
+                        client.sendall(PHASE3_POLICY_PAYLOAD)
+                        reply=b""
+                        while len(reply)<len(expected):
+                            chunk=client.recv(len(expected)-len(reply))
+                            if not chunk:break
+                            reply+=chunk
+                        return reply==expected
+                # The OS may reuse a closed client's ephemeral port before
+                # its existing UDP relay expires. Explicitly reject reuse.
+                for _ in range(64):
+                    with bound(socket.SOCK_DGRAM) as client:
+                        source=client.getsockname()
+                        if source in used_udp_sources:continue
+                        used_udp_sources.add(source)
+                        client.settimeout(2)
+                        client.connect(target)
+                        client.send(PHASE3_POLICY_PAYLOAD)
+                        return client.recv(1024)==expected
+                raise RuntimeError("Unable to allocate fresh UDP policy source")
+            def verify_policy_traffic(expected,label):
+                for protocol in ("Tcp","Udp"):
+                    wait(lambda:policy_traffic(protocol,expected),label+" "+protocol)
+                    print("ADC_PHASE3_PRIORITY_"+protocol.upper()+"_"+label.replace(" ","_").upper()+"_PASS",flush=True)
+            def recoverable_udp(origin,enabled,shutdown):
+                # Drain unavailable-phase probes immediately without replying.
+                # Starting recvfrom after recovery would reply to expired
+                # Windows UDP peers and can produce WSAECONNRESET (10054).
+                origin.settimeout(.25)
+                while not shutdown.is_set():
+                    try:
+                        data,peer=origin.recvfrom(1024)
+                        if enabled.is_set():origin.sendto(policy_echo(data,b"primary:"),peer)
+                    except socket.timeout:continue
+                    except ConnectionResetError as exc:
+                        if windows and getattr(exc,"winerror",None)==10054:
+                            continue
+                        raise
+                    except OSError:
+                        if shutdown.is_set():return
+                        raise
+            with bound() as primary_tcp,bound(socket.SOCK_DGRAM) as primary_udp:
+                # Primary TCP remains non-listening; UDP drains without
+                # replies until deliberate recovery, so backup alone is healthy.
+                enabled=threading.Event();shutdown=threading.Event()
+                udp_worker=threading.Thread(target=recoverable_udp,args=(primary_udp,enabled,shutdown),daemon=True)
+                udp_worker.start()
+                prepare_priority(primary_tcp.getsockname()[1],primary_udp.getsockname()[1])
+                invoke("commit",10)
+                verify_priority_bytes()
+                verify_policy_traffic(PHASE3_POLICY_PAYLOAD,"backup")
+                threading.Thread(target=echo_tcp,args=(primary_tcp,b"primary:"),daemon=True).start()
+                enabled.set()
+                preferred=b"primary:"+PHASE3_POLICY_PAYLOAD
+                # Prove the recovered fixture directly before asking the
+                # native engine to detect recovery and select new flows.
+                for protocol,origin in (("Tcp",primary_tcp),("Udp",primary_udp)):
+                    wait(lambda:policy_traffic(protocol,preferred,origin.getsockname()[1]),
+                        "direct recovered primary "+protocol,seconds=10)
+                    print("ADC_PHASE3_DIRECT_PRIMARY_"+protocol.upper()+"_PASS",flush=True)
+                verify_policy_traffic(preferred,"recovered primary")
+                original={name:f.read_bytes() for name,f in active.items()}
+                with bound() as bad_tcp,bound(socket.SOCK_DGRAM) as bad_udp:
+                    prepare_priority(bad_tcp.getsockname()[1],bad_udp.getsockname()[1],True)
+                    invoke("rollback",11)
+                    verify_restored()
+                    verify_policy_traffic(preferred,"rollback restored primary")
+                for name,data in policy_baseline.items():(candidate/name).write_bytes(data)
+                invoke("commit",12)
+                verify_priority_bytes()
+                verify_policy_traffic(PHASE3_POLICY_PAYLOAD,"baseline restored")
+                original={name:f.read_bytes() for name,f in active.items()}
+                shutdown.set()
+                udp_worker.join(timeout=2)
+                if udp_worker.is_alive():raise RuntimeError("Primary UDP fixture did not stop")
+            print("ADC_PHASE3_SIGNED_PRIMARY_BACKUP_RECOVERY_ROLLBACK_PASS",flush=True)
         if separate:print("ADC_"+("WINDOWS" if windows else "LINUX")+"_INDEPENDENT_NATIVE_ROLLBACK_PASS",flush=True)
         if separate:
             boot_state=state/"journal"/"boot-interrupted"

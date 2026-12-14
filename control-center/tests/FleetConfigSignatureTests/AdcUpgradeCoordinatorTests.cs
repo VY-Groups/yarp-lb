@@ -8,6 +8,9 @@ internal static class AdcUpgradeCoordinatorTests
         internal bool Running=true,Authority=true,FailArchive,FailRollback,LoseAuthority;
         internal string? Fail;
         internal int Mutations;
+        internal Action<AdcDeploymentJournal.Snapshot>? ReplaceAuthorityFiles;
+        internal Action? VerifyArchive;
+        internal Action? VerifyAuthorityFiles;
         internal void Fault(string point)
         {
             if(Fail!=point)return;
@@ -20,6 +23,7 @@ internal static class AdcUpgradeCoordinatorTests
             RequireAuthority();
             if(FailArchive||previous!=intent.PreviousSource||target!=intent.TargetSource||before!=intent.Before||after!=intent.After)
                 throw new InvalidDataException("Invalid archive.");
+            VerifyArchive?.Invoke();
         }
         public void RequireAuthority(){if(!Authority)throw new InvalidOperationException("Fence lost.");}
         public void StopAndInhibitBoth(){RequireAuthority();Mutations++;Running=false;Fault("stop");}
@@ -32,11 +36,16 @@ internal static class AdcUpgradeCoordinatorTests
             Source=desired;Fault("exchange");
         }
         public void RestoreOrMigrateConfiguration(AdcDeploymentJournal.Snapshot desired)
-        {VerifyStoppedAndInhibited();Mutations++;Configuration=desired;Fault("configuration");}
+        {
+            VerifyStoppedAndInhibited();Mutations++;
+            ReplaceAuthorityFiles?.Invoke(desired);
+            Configuration=desired;Fault("configuration");
+        }
         public void RestoreApprovedStartupAndStart(){RequireAuthority();Mutations++;Running=true;Fault("start");}
         public AdcUpgradeObservation Observe()
         {
             RequireAuthority();
+            VerifyAuthorityFiles?.Invoke();
             if(Source==intent.TargetSource&&Fail=="readiness"){Fail=null;return new(Source,Configuration,false,true);}
             return new(Source,Configuration,Running,Running);
         }
@@ -122,6 +131,102 @@ internal static class AdcUpgradeCoordinatorTests
                 "original unresolved dispatch survives simulated reboot");
             Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.RolledBack&&coordinator.Read()?.DispatchBootIdentity==D('A'),
                 "original dispatch boot identity survives rollback recovery");
+            // Separate authority-bound binary exchange: exact paired
+            // snapshot is retained across each failure and reboot proof.
+            var pairedBefore=before with {GatewayAuthoritySha256=D('7'),L4AuthoritySha256=D('8')};
+            var pairedAfter=after with {GatewayAuthoritySha256=D('7'),L4AuthoritySha256=D('8')};
+            AdcUpgradeCoordinator.Intent PairedIntent()=>NewIntent() with {Before=pairedBefore,After=pairedAfter};
+            foreach(var invalid in new[]{
+                pairedAfter with {GatewayAuthoritySha256=null},
+                pairedAfter with {L4AuthoritySha256=D('6')},
+                after})
+            {
+                var badIntent=PairedIntent() with {After=invalid};
+                Refused(()=>new AdcUpgradeCoordinator(dir,badIntent,new Runtime(badIntent)));
+            }
+            foreach(var point in new[]{"exchange","configuration","start","readiness"})
+            {
+                intent=PairedIntent();runtime=new Runtime(intent){Fail=point};
+                boot=D('A');coordinator=new(dir,intent,runtime,()=>boot);
+                var rolled=coordinator.Run();
+                Must(rolled.Phase==AdcUpgradeCoordinator.Phase.RolledBack&&
+                    rolled.Evidence?.Configuration==pairedBefore&&runtime.Configuration==pairedBefore&&
+                    AdcDeploymentJournal.UpgradeBaseline(rolled).Schema==4,"paired rollback evidence "+point);
+                boot=D('B');mutations=runtime.Mutations;
+                Must(coordinator.VerifyAfterReboot()==(D('A'),D('B'))&&runtime.Mutations==mutations,
+                    "paired rollback changed boot proof "+point);
+                runtime.Configuration=pairedBefore with {L4AuthoritySha256=D('6')};
+                Refused(()=>coordinator.VerifyAfterReboot());
+            }
+            intent=PairedIntent();runtime=new Runtime(intent);
+            boot=D('A');coordinator=new(dir,intent,runtime,()=>boot);
+            var pairedCommitted=coordinator.Run();
+            Must(pairedCommitted.Evidence?.Configuration==pairedAfter&&
+                AdcDeploymentJournal.UpgradeBaseline(pairedCommitted).Schema==4,"paired committed upgrade history");
+            Refused(()=>coordinator.VerifyAfterReboot());
+            boot=D('B');mutations=runtime.Mutations;
+            Must(coordinator.VerifyAfterReboot()==(D('A'),D('B'))&&runtime.Mutations==mutations,
+                "paired committed upgrade changed boot proof");
+            runtime.Configuration=pairedAfter with {GatewayAuthoritySha256=D('6')};
+            Refused(()=>coordinator.VerifyAfterReboot());
+            // Real private archive and authority file adapter with a
+            // simulated binary exchange/service lifecycle. Corrupt the
+            // first pin during application and prove compensation uses
+            // the original archive, not the damaged active files.
+            byte[] Bytes(string value)=>System.Text.Encoding.UTF8.GetBytes(value);
+            var rows=new AdcListenerPlan.Entry[]{
+                new("gateway-http","127.0.0.1",18080,"HTTP"),
+                new("gateway-https","127.0.0.1",18443,"HTTPS"),
+                new("gateway-admin","127.0.0.2",19443,"ADMIN"),
+                new("gateway-metrics","127.0.0.2",19444,"METRICS"),
+                new("tcp","127.0.0.1",19000,"TCP")};
+            var plan=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new AdcListenerPlan.Document(1,rows),
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+            var l4=Bytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":19000}],\"Udp\":[]}");
+            var gwAuthority=Bytes("{\"fixture\":\"gateway\"}");var l4Authority=Bytes("{\"fixture\":\"l4\"}");
+            AdcDeploymentBundle Bundle(string marker)=>new(plan,Bytes("{\"fixture\":\""+marker+"\"}"),l4,D('D'),
+                Bytes("{\"listener\":true}"),gwAuthority,l4Authority);
+            var archiveBefore=Bundle("before");var archiveAfter=Bundle("after");
+            intent=NewIntent() with {Before=archiveBefore.Identity,After=archiveAfter.Identity};
+            var files=AdcPersistenceDeploymentFiles.PrivateFixture(dir);
+            var filePaths=files.Paths;
+            var expectedBytes=new[]{gwAuthority,Bytes(archiveBefore.Identity.GatewayAuthoritySha256!),
+                l4Authority,Bytes(archiveBefore.Identity.L4AuthoritySha256!)};
+            for(var index=0;index<filePaths.Count;index++)
+            {
+                File.WriteAllBytes(filePaths[index],expectedBytes[index]);
+                if(OperatingSystem.IsLinux())File.SetUnixFileMode(filePaths[index],UnixFileMode.UserRead|UnixFileMode.UserWrite);
+            }
+            var archiveStore=new AdcDeploymentBackupStore(dir);
+            archiveStore.Store(intent.Transaction,intent.Sequence,archiveBefore);
+            runtime=new Runtime(intent);
+            runtime.VerifyArchive=()=>{_=archiveStore.Load(intent.Transaction,intent.Sequence,intent.Before);};
+            runtime.VerifyAuthorityFiles=()=>
+            {
+                var observed=files.Read();
+                Must(observed.Gateway.SequenceEqual(gwAuthority)&&observed.L4.SequenceEqual(l4Authority),
+                    "exact active paired authority files observed");
+            };
+            runtime.ReplaceAuthorityFiles=desired=>
+            {
+                var bundle=desired==intent.Before?archiveStore.Load(intent.Transaction,intent.Sequence,intent.Before):archiveAfter;
+                files.Replace(bundle,runtime.VerifyStoppedAndInhibited);
+                if(desired==intent.After)
+                {
+                    File.WriteAllText(filePaths[1],"interrupted-pin");
+                    throw new IOException("Injected interrupted authority publication during upgrade");
+                }
+            };
+            boot=D('A');coordinator=new(dir,intent,runtime,()=>boot);
+            var archiveRollback=coordinator.Run();
+            Must(archiveRollback.Phase==AdcUpgradeCoordinator.Phase.RolledBack&&
+                filePaths.Select((path,index)=>File.ReadAllBytes(path).SequenceEqual(expectedBytes[index])).All(ok=>ok),
+                "upgrade rollback restores all four real authority files byte-for-byte");
+            boot=D('B');Must(coordinator.VerifyAfterReboot()==(D('A'),D('B')),"archive rollback exact authority reboot proof");
+            File.WriteAllText(filePaths[3],"substituted-pin");
+            Refused(()=>coordinator.VerifyAfterReboot());
+            Console.WriteLine("ADC_AUTHORITY_BOUND_UPGRADE_REAL_ARCHIVE_COMPENSATION_PASS");
+            Console.WriteLine("ADC_AUTHORITY_BOUND_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");
             Console.WriteLine("ADC_TWO_VERSION_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");
         }
         finally{Directory.Delete(root,true);}

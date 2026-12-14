@@ -46,6 +46,7 @@ internal sealed class AdcUpgradeCoordinator
             !Commit(intent.PreviousSource)||!Commit(intent.TargetSource)||intent.PreviousSource==intent.TargetSource||
             !Valid(intent.Before)||!Valid(intent.After)||intent.Before.ApprovedRevision!=intent.After.ApprovedRevision)
             throw new InvalidDataException("Invalid independently approved upgrade intent.");
+        RequireStablePersistence(intent.Before,intent.After);
         AdcHostApproval.PrivateDirectory(directory);
         path=Path.Combine(directory,"adc-upgrade-"+intent.Transaction+".json");
     }
@@ -54,6 +55,20 @@ internal sealed class AdcUpgradeCoordinator
         FleetRolloutJournal.IsDigest(s.GatewayConfigSha256)&&FleetRolloutJournal.IsDigest(s.L4ConfigSha256)&&
         FleetRolloutJournal.IsDigest(s.ApprovedRevision)&&FleetRolloutJournal.IsDigest(s.ManifestBytesSha256)&&
         FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256);
+    // Binary exchange must not also rotate authority credentials. The
+    // separately signed rotation/enrollment lifecycle owns that change.
+    internal static void RequireStablePersistence(Snapshot before,Snapshot after)
+    {
+        static bool Complete(Snapshot s)=>
+            s.GatewayAuthoritySha256 is null&&s.L4AuthoritySha256 is null||
+            s.HasPersistence&&FleetRolloutJournal.IsDigest(s.GatewayAuthoritySha256)&&
+            FleetRolloutJournal.IsDigest(s.L4AuthoritySha256)&&
+            FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256);
+        if(!Complete(before)||!Complete(after)||
+            before.GatewayAuthoritySha256!=after.GatewayAuthoritySha256||
+            before.L4AuthoritySha256!=after.L4AuthoritySha256)
+            throw new InvalidDataException("Binary upgrade cannot rotate, enroll or remove persistence authority.");
+    }
     private bool Ready(AdcUpgradeObservation? e,bool target)=>e is {GatewayReady:true,L4Ready:true}&&
         e.Source==(target?intent.TargetSource:intent.PreviousSource)&&e.Configuration==(target?intent.After:intent.Before);
     private static bool Terminal(Phase p)=>p is Phase.Committed or Phase.RolledBack;

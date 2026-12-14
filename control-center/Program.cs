@@ -138,6 +138,52 @@ if(args.Length>0&&args[0]=="--adc-import-bootstrap")
     return;
 }
 
+// Separate protected native persistence authority import; never a routing write.
+if(args.Length>0&&args[0]=="--adc-import-persistence")
+{
+    try{Environment.ExitCode=AdcCommissioningImport.ImportPersistence(args);}
+    catch(Exception ex){Console.Error.WriteLine("ADC persistence import refused: "+ex.GetType().Name);Environment.ExitCode=78;}
+    return;
+}
+
+// Read the same typed YARP cluster configuration before first activation.
+// This command is observation-only: an independently approved authority
+// inventory and signed activation are still required. Live readiness must
+// prove the exact loaded cluster digest; a mismatch fails closed.
+if(args.Length>0&&args[0]=="--adc-offline-persistence-fingerprint")
+{
+    byte[]? snapshot=null;
+    try
+    {
+        if(args.Length!=3)throw new InvalidDataException("Expected cluster ID and independently approved Gateway digest.");
+        snapshot=AdcCommissioningImport.ReadOfflinePersistenceFingerprintInput(args[2]);
+        using var input=new MemoryStream(snapshot,writable:false);
+        var configuration=new ConfigurationBuilder().AddJsonStream(input).Build();
+        var services=new ServiceCollection();
+        services.AddLogging();
+        services.AddReverseProxy().LoadFromConfig(configuration.GetSection("ReverseProxy"));
+        using var provider=services.BuildServiceProvider();
+        var config=provider.GetRequiredService<Yarp.ReverseProxy.Configuration.IProxyConfigProvider>().GetConfig();
+        var cluster=config.Clusters.Single(c=>c.ClusterId==args[1]);
+        // Mirror the current shipping cluster filters in their registration
+        // order. VirtualServiceRouteFilter changes routes only.
+        foreach(var filter in new Yarp.ReverseProxy.Configuration.IProxyConfigFilter[]{
+            new DestinationAdmissionConfigFilter(),new ActiveCompoundConfigFilter(),
+            new SecureAffinityContract(),new ApplicationAccessFilter()})
+            cluster=await filter.ConfigureClusterAsync(cluster,CancellationToken.None);
+        if(!DistributedHttpPersistence.Reviewed(cluster))
+            throw new InvalidDataException("Reviewed shared persistence profile required.");
+        Console.WriteLine("ADC_OFFLINE_PERSISTENCE_FINGERPRINT "+DistributedHttpPersistence.ClusterDigest(cluster));
+    }
+    catch(Exception ex)
+    {
+        Console.Error.WriteLine("ADC offline persistence fingerprint refused: "+ex.GetType().Name);
+        Environment.ExitCode=78;
+    }
+    finally{if(snapshot is not null)CryptographicOperations.ZeroMemory(snapshot);}
+    return;
+}
+
 // Initial TLS cannot depend on a web dashboard that has not started yet.
 // This local command validates existing host-provisioned credentials and
 // writes only a new configuration file; no listeners or runtime state start.
@@ -338,7 +384,7 @@ using var sharedOidcRevocation = SharedOidcRevocation.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_OIDC_REVOCATION_REDIS_FILE"), oidcPolicy);
 using var distributedHttpPersistence = DistributedHttpPersistence.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_FILE"),
-    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_SHA256"));
+    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_SHA256"), adcManaged);
 using var externalAuditIntent = ExternalAuditIntent.FromEnvironment(
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_INTENT_URL"),
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_NODE_ID"),
@@ -2730,7 +2776,7 @@ app.MapGet("/admin/api/gateway-readiness", (IProxyStateLookup proxy) =>
 
 // The native deployment runner must use the existing authenticated mTLS
 // management listener, never a data-plane health response or a session bypass.
-app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateLookup proxy) =>
+app.MapGet("/admin/api/adc-deployment-readiness", async (HttpContext ctx, IProxyStateLookup proxy) =>
 {
     if (isolatedListeners?.UnifiedPlan is not { } loadedPlan || !isolatedListeners.OnAdmin(ctx))
         return Results.StatusCode(503);
@@ -2741,6 +2787,22 @@ app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateL
     { return Results.StatusCode(503); }
     var loadedHash=deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,bytes);
     if(loadedHash is null) return Results.StatusCode(503);
+    // The existing response shape is unchanged for legacy controllers.
+    // Only authenticated managed authority verification asks for this proof.
+    if(ctx.Request.Query.TryGetValue("persistence",out var requested))
+    {
+        if(requested.Count!=1||requested[0]!="1"||!adcManaged||distributedHttpPersistence is null||
+            !await distributedHttpPersistence.ProbeAuthorityAsync(proxy,ctx.RequestAborted))
+            return Results.StatusCode(503);
+        return Results.Ok(new {
+            ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
+                GatewayListenerIsolation.AnyDestinationHealthy(proxy),
+            planSha256 = loadedPlan.Fingerprint(),
+            gatewayConfigSha256 = loadedHash,
+            gatewayListenerSettingsSha256 = isolatedListeners.SettingsSha256,
+            gatewayAuthoritySha256 = distributedHttpPersistence.AuthoritySha256
+        });
+    }
     return Results.Ok(new {
         ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
             GatewayListenerIsolation.AnyDestinationHealthy(proxy),

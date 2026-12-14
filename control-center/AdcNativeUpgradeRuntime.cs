@@ -17,6 +17,7 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
     private readonly AdcHostApproval approval;
     private readonly AdcCustomerMigrationPreparation preparation;
     private readonly AdcProvisionedActiveStorage storage;
+    private readonly AdcPersistenceDeploymentFiles? persistence;
     private readonly AdcNativeUpgradeServices services;
     private readonly Func<AdcDeploymentBundle> readActive,readCandidate;
     private readonly Func<AdcDeploymentBundle,AdcNativeHostLifecycle> host;
@@ -31,10 +32,16 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
     internal AdcNativeUpgradeRuntime(ReleasePolicy release,AdcShippingOperator.HostDocument cfg,AdcHostApproval approval,
         AdcCustomerMigrationPreparation preparation,AdcProvisionedActiveStorage storage,
         Func<AdcDeploymentBundle> readActive,Func<AdcDeploymentBundle> readCandidate,
-        Func<AdcDeploymentBundle,AdcNativeHostLifecycle> host,string scope,Action authority)
+        Func<AdcDeploymentBundle,AdcNativeHostLifecycle> host,string scope,Action authority,
+        AdcPersistenceDeploymentFiles? persistence=null)
     {
         this.release=release;this.cfg=cfg;this.approval=approval;this.preparation=preparation;this.storage=storage;
         this.readActive=readActive;this.readCandidate=readCandidate;this.host=host;this.authority=authority;
+        this.persistence=persistence;
+        var approved=approval.Read();
+        if((persistence is not null)!=approved.Before.HasPersistence)
+            throw new InvalidDataException("Explicit upgrade authority storage required.");
+        AdcUpgradeCoordinator.RequireStablePersistence(approved.Before,approved.After);
         if(!Commit(release.PreviousSource)||!Commit(release.TargetSource)||release.PreviousSource==release.TargetSource||
             !Path.IsPathFullyQualified(release.WorkerPayload)||release.Verifier is null||release.Trust is null)
             throw new InvalidDataException("Invalid independently pinned two-version release policy.");
@@ -169,6 +176,13 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
         storage.ReplaceForUpgrade(cfg.Active.Gateway,b.GatewayBytes(),262144,VerifyStoppedAndInhibited);
         storage.ReplaceForUpgrade(cfg.Active.L4,b.L4Bytes(),262144,VerifyStoppedAndInhibited);
         storage.ReplaceForUpgrade(cfg.Active.ListenerSettings,b.GatewayListenerSettingsBytes()!,65536,VerifyStoppedAndInhibited);
+        // Restore the exact role settings AND their digest files from the
+        // protected rollback archive or signed candidate. Do not infer
+        // success from unchanged routing bytes. Partial writes remain
+        // recoverable under the original fence; never recreate missing or
+        // incorrectly protected commissioning destinations.
+        if(persistence is not null)persistence.Replace(b,VerifyStoppedAndInhibited);
+        VerifyStoppedAndInhibited();
         if(readActive().Identity!=desired)throw new InvalidDataException("Restored upgrade snapshot differs.");
     }
     public void RestoreApprovedStartupAndStart(){RequireAuthority();services.RestoreApprovedStartupAndStart();}

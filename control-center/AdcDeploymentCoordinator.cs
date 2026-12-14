@@ -12,13 +12,15 @@ using Phase = AdcDeploymentJournal.Phase;
 internal sealed class AdcDeploymentBundle
 {
     private readonly byte[] planBytes, gatewayBytes, l4Bytes;
-    private readonly byte[]? gatewayListenerSettingsBytes;
+    private readonly byte[]? gatewayListenerSettingsBytes, gatewayAuthorityBytes, l4AuthorityBytes;
     internal AdcListenerPlan Plan { get; }
     internal Snapshot Identity { get; }
     internal byte[] PlanBytes() => (byte[])planBytes.Clone();
     internal byte[] GatewayBytes() => (byte[])gatewayBytes.Clone();
     internal byte[] L4Bytes() => (byte[])l4Bytes.Clone();
     internal byte[]? GatewayListenerSettingsBytes() => gatewayListenerSettingsBytes is null ? null : (byte[])gatewayListenerSettingsBytes.Clone();
+    internal byte[]? GatewayAuthorityBytes() => gatewayAuthorityBytes is null?null:(byte[])gatewayAuthorityBytes.Clone();
+    internal byte[]? L4AuthorityBytes() => l4AuthorityBytes is null?null:(byte[])l4AuthorityBytes.Clone();
     private static byte[] Copy(byte[] bytes, int max)
     {
         if (bytes is null || bytes.Length < 1 || bytes.Length > max)
@@ -28,12 +30,29 @@ internal sealed class AdcDeploymentBundle
     private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
     internal AdcDeploymentBundle(byte[] plan, byte[] gateway, byte[] l4, string approvedRevision,
-        byte[]? gatewayListenerSettings = null)
+        byte[]? gatewayListenerSettings = null, byte[]? gatewayAuthority = null, byte[]? l4Authority = null)
     {
         planBytes = Copy(plan, 65536);
         gatewayBytes = Copy(gateway, 262144);
         l4Bytes = Copy(l4, 262144);
         gatewayListenerSettingsBytes = gatewayListenerSettings is null ? null : Copy(gatewayListenerSettings, 65536);
+        if((gatewayAuthority is null)!=(l4Authority is null) ||
+            (gatewayAuthority is not null && gatewayListenerSettingsBytes is null))
+            throw new InvalidDataException("Both persistence authorities and four routing files are required.");
+        byte[]? Authority(byte[]? input)
+        {
+            if(input is null)return null;
+            var copy=Copy(input,16384);
+            if(!GatewayCore.Gslb.Contracts.StrictJsonPropertyNames.HasNoDuplicates(copy) ||
+                JsonNode.Parse(copy) is not JsonObject)
+            {
+                CryptographicOperations.ZeroMemory(copy);
+                throw new InvalidDataException("Invalid persistence authority document.");
+            }
+            return copy;
+        }
+        gatewayAuthorityBytes=Authority(gatewayAuthority);
+        l4AuthorityBytes=Authority(l4Authority);
         if(gatewayListenerSettingsBytes is not null && JsonNode.Parse(gatewayListenerSettingsBytes) is not JsonObject)
             throw new InvalidDataException("Gateway listener settings must be a JSON object.");
         if (!FleetRolloutJournal.IsDigest(approvedRevision))
@@ -46,7 +65,9 @@ internal sealed class AdcDeploymentBundle
             throw new InvalidDataException("Both engine configurations must be JSON objects.");
         Plan.RequireL4(l4Config);
         Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision, Digest(planBytes),
-            gatewayListenerSettingsBytes is null ? null : Digest(gatewayListenerSettingsBytes));
+            gatewayListenerSettingsBytes is null ? null : Digest(gatewayListenerSettingsBytes),
+            gatewayAuthorityBytes is null?null:Digest(gatewayAuthorityBytes),
+            l4AuthorityBytes is null?null:Digest(l4AuthorityBytes));
     }
 }
 
@@ -59,10 +80,13 @@ internal sealed class AdcDeploymentBundle
 internal static class AdcDeploymentAuthorization
 {
     private const string Purpose = "gatewaycore-adc-listener-deployment-v1";
+    private const string EnrollmentPurpose = "gatewaycore-adc-persistence-history-enrollment-v1";
+    private static string PurposeFor(AdcDeploymentBundle before,AdcDeploymentBundle after)=>
+        AdcDeploymentJournal.IsEnrollment(before.Identity,after.Identity)?EnrollmentPurpose:Purpose;
     private static bool ValidNode(string node) => node is not null &&
         Regex.IsMatch(node, @"\A[A-Za-z0-9_-]{1,64}\z");
     private static JsonObject Payload(string node, AdcDeploymentBundle before, AdcDeploymentBundle after) =>
-        new() { ["purpose"] = Purpose, ["node"] = node,
+        new() { ["purpose"] = PurposeFor(before,after), ["node"] = node,
             ["before"] = JsonSerializer.SerializeToNode(before.Identity),
             ["after"] = JsonSerializer.SerializeToNode(after.Identity),
             ["beforeManifestBytesSha256"] = Convert.ToHexString(SHA256.HashData(before.PlanBytes())),
@@ -72,14 +96,14 @@ internal static class AdcDeploymentAuthorization
     {
         if (!FleetRolloutJournal.IsTransaction(transaction) || !ValidNode(node))
             throw new InvalidDataException("Invalid deployment identity.");
-        return FleetConfigSignature.SignV2(privatePem, Purpose + ":" + transaction,
+        return FleetConfigSignature.SignV2(privatePem, PurposeFor(before,after) + ":" + transaction,
             before.Identity.ApprovedRevision, Payload(node,before,after), expires, sequence);
     }
     internal static bool Verify(IReadOnlyDictionary<string,string> trusted, string transaction, string node,
         AdcDeploymentBundle before, AdcDeploymentBundle after, FleetConfigSignature.SignedV2 envelope, long now) =>
         FleetRolloutJournal.IsTransaction(transaction) && ValidNode(node) &&
         before.Identity.ApprovedRevision == after.Identity.ApprovedRevision &&
-        FleetConfigSignature.VerifyV2(trusted, Purpose + ":" + transaction,
+        FleetConfigSignature.VerifyV2(trusted, PurposeFor(before,after) + ":" + transaction,
             before.Identity.ApprovedRevision, Payload(node,before,after), envelope, now);
 }
 
@@ -108,6 +132,33 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
         value is { GatewayReady:true, L4Ready:true } && value.Snapshot == expected;
     private State Move(State state, Phase next, Observation? evidence = null) =>
         journal.Advance(state.Transaction,state.Sequence,state.Phase,next,evidence);
+
+    internal State Enroll(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
+        FleetConfigSignature.SignedV2 envelope)
+    {
+        void Verify()
+        {
+            if(!AdcDeploymentJournal.IsEnrollment(before.Identity,after.Identity)||
+                !AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                throw new InvalidOperationException("Invalid signed authority history enrollment.");
+        }
+        Verify();
+        using var authority=runtime.AcquireAuthority();
+        Verify();
+        runtime.Validate(after);
+        if(!Ready(runtime.Observe(),after.Identity))
+            throw new InvalidOperationException("Actual enrolled authority baseline is not ready.");
+        // Reobserve under the journal's final pre-publication fence check.
+        return journal.Enroll(transaction,envelope.Sequence,before.Identity,after.Identity,
+            runtime.Observe(),()=>
+            {
+                Verify();
+                runtime.Validate(after);
+                if(!Ready(runtime.Observe(),after.Identity))
+                    throw new InvalidOperationException("Enrollment baseline changed.");
+            });
+    }
 
     internal State Deploy(string transaction, AdcDeploymentBundle before, AdcDeploymentBundle after,
         IEnumerable<string> approvedRouteReferences, FleetConfigSignature.SignedV2 envelope)

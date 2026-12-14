@@ -5,7 +5,7 @@
 internal static class AdcHostPathLayout
 {
     internal static void Validate(string[] active,string[] candidate,IEnumerable<string> inputs,
-        IEnumerable<string> stateDirectories)
+        IEnumerable<string> stateDirectories,bool persistence=false)
     {
         var comparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
         var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
@@ -34,11 +34,11 @@ internal static class AdcHostPathLayout
             var prefix=Path.EndsInDirectorySeparator(directory)?directory:directory+Path.DirectorySeparatorChar;
             return comparer.Equals(directory,file)||file.StartsWith(prefix,comparison);
         }
-        if(active.Length!=4||candidate.Length!=4)
-            throw new InvalidDataException("Exactly four active and candidate paths required.");
+        if(active.Length!=(persistence?8:4)||candidate.Length!=(persistence?6:4))
+            throw new InvalidDataException("Exact active and candidate snapshot paths required.");
         var snapshots=active.Concat(candidate).Select(Canonical).ToArray();
         if(snapshots.Distinct(comparer).Count()!=snapshots.Length)
-            throw new InvalidDataException("Active and candidate ADC snapshots must use eight distinct files.");
+            throw new InvalidDataException("Active and candidate ADC snapshot paths must be distinct.");
         var protectedInputs=inputs.Select(Canonical).Distinct(comparer).ToArray();
         if(snapshots.Intersect(protectedInputs,comparer).Any())
             throw new InvalidDataException("ADC snapshot path overlaps a protected operator input.");
