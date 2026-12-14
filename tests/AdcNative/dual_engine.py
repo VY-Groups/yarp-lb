@@ -44,8 +44,21 @@ upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
 rotation=os.environ.get("GC_ADC_PERSISTENCE_ROTATION")=="true"
 paired_refusal=os.environ.get("GC_ADC_PAIRED_REFUSAL")=="true"
 if paired_refusal and not rotation:raise RuntimeError("Paired refusal requires dedicated licensed persistence fixture")
-if rotation and (not commercial or not separate or upgrade_target):
+paired_upgrade=bool(rotation and upgrade_target)
+approved_previous=os.environ.get("GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE")
+if rotation and (not commercial or not separate):
     raise RuntimeError("Dedicated hosted licensed native persistence rotation fixture required")
+if paired_upgrade:
+    if (paired_refusal or os.environ.get("GC_ADC_WINDOWS_BASELINE_ONLY")=="true" or
+        os.environ.get("GITHUB_EVENT_NAME")!="workflow_dispatch" or
+        not re.fullmatch(r"[0-9a-f]{40}",approved_previous or "")):
+        raise RuntimeError("Explicit reviewed previous source and paired upgrade scenario required")
+    actual_previous=(pathlib.Path(commercial)/"source.commit").read_text(encoding="ascii").strip()
+    actual_target=(pathlib.Path(upgrade_target)/"source.commit").read_text(encoding="ascii").strip()
+    if actual_previous!=approved_previous or not re.fullmatch(r"[0-9a-f]{40}",actual_target) or actual_previous==actual_target:
+        raise RuntimeError("Exact independently selected distinct source revisions required")
+elif approved_previous:
+    raise RuntimeError("Approved paired baseline supplied outside paired upgrade scenario")
 if upgrade_target and (not commercial or not separate or (windows and os.environ.get("GC_ADC_WINDOWS_TWO_VERSION")!="true")):raise RuntimeError("Explicit licensed two-source fixture required")
 licensed_windows=bool(windows and commercial and separate and os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
 if windows and rotation and (not licensed_windows or os.environ.get("GITHUB_EVENT_NAME")!="workflow_dispatch"):
@@ -738,11 +751,16 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             # A two-version Windows fixture initially runs the independently
             # pinned PREVIOUS binary, so derive its notice from that revision.
             policy_path="control-center/ManagementPrivacyPolicy.cs"
-            if licensed_windows and upgrade_target:
+            if (licensed_windows or paired_upgrade) and upgrade_target:
                 installed_source=(pathlib.Path(commercial)/"source.commit").read_text(encoding="ascii").strip()
                 if not re.fullmatch(r"[0-9a-f]{40}",installed_source):
                     raise RuntimeError("Invalid pinned previous source")
-                policy_source=subprocess.check_output(["git","-C",str(repo),"show",installed_source+":"+policy_path],
+                git=["git"]
+                if paired_upgrade and not windows:
+                    # This disposable fixture is root; trust only this exact
+                    # hosted checkout for the read-only Git object lookup.
+                    git+=["-c","safe.directory="+str(repo)]
+                policy_source=subprocess.check_output([*git,"-C",str(repo),"show",installed_source+":"+policy_path],
                                                        timeout=30).decode("utf-8")
             else:
                 policy_source=(repo/policy_path).read_text(encoding="utf-8")
@@ -1138,7 +1156,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             marker="ADC_NATIVE_DUAL_"+op.removeprefix("persistence-").upper()+"_PASS"
             if r.returncode or marker not in r.stdout:
                 raise RuntimeError("native transaction failed: "+r.stderr[-10000:])
-        if rotation:
+        def run_persistence():
             # The first licensed activation already provisioned both roles.
             # Confirm the live authenticated model matches the offline typed
             # fingerprint, not merely the expected staged bytes.
@@ -1172,6 +1190,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             def exact_authorities():
                 return {role:tuple((directory/name).read_bytes() for name in ("persistence.json","persistence.sha256"))
                     for role,directory in role_dirs.items()}
+            if paired_upgrade:
+                run_two_version_upgrade(all_traffic, binding_snapshot, exact_authorities, baseline)
+                return
             def prepare_rotation(gateway_side,l4_side):
                 for name,path in active.items():(candidate/name).write_bytes(path.read_bytes())
                 for role,side,digest in (("gateway",gateway_side,fingerprint),("l4",l4_side,l4_digest)):
@@ -1199,16 +1220,20 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if windows:print("ADC_WINDOWS_LICENSED_PAIRED_ACTIVATION_REDIS_ROTATION_PASS",flush=True)
             print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
             raise SystemExit(0)
-        def run_two_version_upgrade():
+        def run_two_version_upgrade(traffic=None, bindings=None, authorities=None, binding_baseline=None):
             # A second separately compiled source, signed by the disposable
             # release authority. Never relabel one installed binary as another.
             target=pathlib.Path(upgrade_target)
             previous=(pathlib.Path(commercial)/"source.commit").read_text().strip()
             selected=(target/"source.commit").read_text().strip()
             if previous==selected:raise RuntimeError("Distinct built source revisions required")
-            for role,exe in (("gateway","GatewayCoreYarp"),("l4","L4Proxy")):
-                if hashlib.sha256((installed/role/(exe+".dll")).read_bytes()).digest()==hashlib.sha256(((target/"payload" if windows else target)/role/(exe+".dll")).read_bytes()).digest():
-                    raise RuntimeError("Distinct compiled engine assemblies required")
+            def engine_hashes(directory):
+                return {role:hashlib.sha256((directory/role/(exe+".dll")).read_bytes()).digest()
+                        for role,exe in (("gateway","GatewayCoreYarp"),("l4","L4Proxy"))}
+            previous_hashes=engine_hashes(installed)
+            target_hashes=engine_hashes(target/"payload" if windows else target)
+            if any(previous_hashes[role]==target_hashes[role] for role in previous_hashes):
+                raise RuntimeError("Distinct compiled engine assemblies required")
             worker=target/"payload" if windows else root/"upgrade-worker"
             if not windows:
                 worker.mkdir(mode=0o700)
@@ -1234,11 +1259,78 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if result.stdout.strip()!=marker:raise RuntimeError("Missing signed target staging evidence")
             upgrade_env=dict(os.environ,GC_ADC_UPGRADE_WORKER=str(worker),GC_ADC_UPGRADE_TARGET_SOURCE=selected)
             def native_upgrade(operation,sequence):
-                result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=2100,env=upgrade_env)
-                print(result.stdout,flush=True)
-                if "ADC_NATIVE_TWO_VERSION_"+("ROLLBACK" if operation=="upgrade-rollback" else "COMMIT")+"_PASS" not in result.stdout:
-                    raise RuntimeError("Native two-source terminal acceptance missing")
+                if paired_upgrade:
+                    # Avoid dumping arbitrary worker output from authority-bearing tests.
+                    result=run([dotnet,controller,"--disposable-dual-engine","paired-"+operation,state,str(sequence)],
+                               False,timeout=2100,env=upgrade_env)
+                    outcome="ROLLBACK" if operation=="upgrade-rollback" else "COMMIT"
+                    required={"ADC_NATIVE_PAIRED_TWO_VERSION_"+outcome+"_PASS",
+                              "ADC_NATIVE_TWO_VERSION_"+outcome+"_PASS",
+                              "ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS"}
+                    observed=set(result.stdout.splitlines())
+                    for line in result.stderr.splitlines():
+                        if re.fullmatch(r"ADC_UPGRADE_STAGE [a-z-]{1,48}|ADC_UPGRADE_COMMAND_EXIT -?[0-9]{1,10}",line):
+                            print(line,flush=True)
+                    if result.returncode or not required.issubset(observed):
+                        raise RuntimeError("Paired native signed two-source terminal evidence missing")
+                    for line in sorted(required):print(line,flush=True)
+                else:
+                    result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=2100,env=upgrade_env)
+                    print(result.stdout,flush=True)
+                    if "ADC_NATIVE_TWO_VERSION_"+("ROLLBACK" if operation=="upgrade-rollback" else "COMMIT")+"_PASS" not in result.stdout:
+                        raise RuntimeError("Native two-source terminal acceptance missing")
             original={name:f.read_bytes() for name,f in active.items()}
+            if paired_upgrade:
+                if not all(callable(fn) for fn in (traffic,bindings,authorities)) or not binding_baseline:
+                    raise RuntimeError("Missing real paired traffic/authority baseline")
+                stable_authorities=authorities()
+                for raw,pin in stable_authorities.values():
+                    if hashlib.sha256(raw).hexdigest().upper().encode()!=pin:
+                        raise RuntimeError("Commissioned authority digest mismatch")
+                def prepare_paired(vip_port,marker):
+                    for name,data in original.items():(candidate/name).write_bytes(data)
+                    manifest=json.loads(original["manifest.json"])
+                    next(x for x in manifest["listeners"] if x["id"]=="vip-http")["port"]=vip_port
+                    write(candidate/"manifest.json",manifest)
+                    settings=json.loads(original["listeners.json"])
+                    next(x for x in settings["virtualServices"] if x["id"]=="vip-http")["port"]=vip_port
+                    write(candidate/"listeners.json",settings)
+                    gateway_config=json.loads(original["appsettings.json"])
+                    gateway_config["FixtureMarker"]=marker
+                    write(candidate/"appsettings.json",gateway_config)
+                    # The exact L4 configuration digest and typed shared HTTP
+                    # cluster must not change during a binary-only authority upgrade.
+                    if (candidate/"l4.json").read_bytes()!=original["l4.json"]:
+                        raise RuntimeError("Paired upgrade changed L4 authority configuration")
+                    for role,(raw,_) in stable_authorities.items():
+                        path=candidate/(role+"-authority.json")
+                        path.unlink(missing_ok=True)
+                        private_create(path,raw)
+                def verify_paired(expected_files,expected_hashes,label):
+                    wait(readiness,"authenticated "+label)
+                    wait(traffic,"real shared HTTPS TCP UDP "+label)
+                    if (authorities()!=stable_authorities or bindings()!=binding_baseline or
+                        engine_hashes(installed)!=expected_hashes or
+                        any(active[name].read_bytes()!=data for name,data in expected_files.items())):
+                        raise RuntimeError("Paired upgrade changed authority, Redis bindings, release or approved bytes")
+                    if admin_call("GET","/admin/api/virtual-servers/persistence-fingerprint/shared")["clusterSha256"]!=fingerprint:
+                        raise RuntimeError("Typed shared HTTP cluster changed during binary upgrade")
+                # Fail on a newly allocated Gateway VIP port rather than
+                # changing the L4 configuration whose digest the authority pins.
+                with bound() as blocker:
+                    blocker.listen()
+                    prepare_paired(blocker.getsockname()[1],"paired-upgrade-failure")
+                    native_upgrade("upgrade-rollback",106)
+                verify_paired(original,previous_hashes,"after paired rollback")
+                print("ADC_LICENSED_PAIRED_UPGRADE_ROLLBACK_HTTPS_TCP_UDP_BINDINGS_PASS",flush=True)
+                prepare_paired(unique(),"paired-upgrade-success")
+                expected={name:(candidate/name).read_bytes() for name in original}
+                native_upgrade("upgrade-commit",107)
+                verify_paired(expected,target_hashes,"after paired upgrade")
+                print("ADC_LICENSED_PAIRED_UPGRADE_COMMIT_HTTPS_TCP_UDP_BINDINGS_PASS",flush=True)
+                print("ADC_LICENSED_PAIRED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
+                print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
+                return
             with bound() as blocker:
                 blocker.listen()
                 files(candidate,blocker.getsockname()[1],unique(),"upgrade-failure")
@@ -1271,6 +1363,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             wait(readiness,"ordinary deployment after reconciled native upgrade")
             print("ADC_LICENSED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
             if windows:print("ADC_WINDOWS_SIGNED_SETUP_TWO_VERSION_ACCEPTANCE_PASS",flush=True)
+        if rotation:
+            run_persistence()
+            raise SystemExit(0)
         if windows and upgrade_target:
             run_two_version_upgrade()
             raise SystemExit(0)

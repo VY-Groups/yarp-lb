@@ -17,6 +17,14 @@ $twoVersion=$env:GC_ADC_WINDOWS_TWO_VERSION -eq 'true'
 $baselineOnly=$env:GC_ADC_WINDOWS_BASELINE_ONLY -eq 'true'
 if($baselineOnly -and (-not $twoVersion -or $env:GITHUB_EVENT_NAME -ne 'workflow_dispatch')){throw 'Baseline diagnosis requires manual two-version dispatch'}
 $previousSource='8e9f69c6cc3cde29053d33f75a6baf34d4778b3c'
+$pairedUpgrade=$twoVersion -and $env:GC_ADC_PERSISTENCE_ROTATION -ceq 'true'
+if($pairedUpgrade){
+    if($dedicated -or $baselineOnly -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+        $env:GC_ADC_PAIRED_REFUSAL -ceq 'true' -or $env:GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE -cnotmatch '^[0-9a-f]{40}$'){
+        throw 'Explicit hosted paired upgrade and independently reviewed previous source required'
+    }
+    $previousSource=$env:GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE
+}elseif($env:GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE){throw 'Paired previous source supplied outside combined scenario'}
 $previousWorktree=Join-Path $env:RUNNER_TEMP 'adc-previous-windows-source'
 $fixture=Join-Path $env:RUNNER_TEMP ('adc-role-'+[Guid]::NewGuid().ToString('N'))
 if((Test-Path $install) -or (Test-Path $root)){throw 'Existing fixture root'}

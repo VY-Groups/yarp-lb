@@ -168,3 +168,30 @@ receipt unchanged. Run for both committed and rolled-back upgrades on separate
 Windows and Linux disposable VMs. The harness does not reboot a host, change
 trust, fabricate receipts, or claim interrupted nonterminal recovery. Real
 native runs and the combined licensed Redis traffic driver remain required.
+
+### Combined licensed Redis and distinct-source upgrade driver
+
+The dedicated manual `adc-paired-two-version.yml` workflow requires an
+independently reviewed authority-capable previous source SHA; it builds that
+exact checkout and the distinct workflow target with the same disposable
+licensing and release authority. Existing legacy pins and automatic checks
+are unchanged. Windows additionally requires the independently pinned native
+TLS Redis artifact from the existing Windows paired fixture; disabling that
+job is Linux-only evidence, not Windows acceptance.
+
+The combined mode performs the real pristine signed paired activation and
+preserves its automatic startup policy. It requires real HTTPS/TCP/UDP
+assignment and a three-protocol Redis binding/expiry baseline, then injects
+a blocked Gateway VIP listener into a signed upgrade candidate while keeping
+the L4 bytes and both authority inputs unchanged. It verifies the previous
+engine assembly bytes, all approved active files, exact role authority
+settings/pins and Redis binding/expiry inventory after fenced rollback.
+A second signed candidate uses a free VIP, verifies distinct target engine
+assembly bytes and repeats the live protocol and authority checks after
+commit. The signed native fixture also checks terminal history, fence
+release, native process replacement, idempotent recovery and same-boot
+refusal. Existing standalone rotation and boot-fault fixtures are retained.
+This hosted workflow tears down its disposable resources; it does not
+perform a real OS reboot. Actual native runs, reviewed source selection,
+Windows artifact availability and disposable VM reboot/power-loss acceptance
+remain outstanding.
