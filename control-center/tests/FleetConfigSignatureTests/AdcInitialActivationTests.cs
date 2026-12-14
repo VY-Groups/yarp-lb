@@ -208,7 +208,7 @@ internal static class AdcInitialActivationTests
         Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,Data,Isolation)==(true,true)&&
             dataCalls==2&&isolationCalls==1,"positive readiness requires management, data and isolation");
         foreach(var authorityBound in new[]{false,true})
-        foreach(var scenario in new[]{"success","startup","readiness","management-refusal","forward-budget","stop-refusal","partition","lost-acquire","lost-release"})
+        foreach(var scenario in new[]{"success","startup","readiness","management-refusal","forward-budget","stop-refusal","partition","lost-acquire","lost-release","provisioning-interrupted"})
         {
             var root=Path.Combine(Path.GetTempPath(),"adc-initial-test-"+Guid.NewGuid().ToString("N"));
             var dir=root;
@@ -243,16 +243,33 @@ internal static class AdcInitialActivationTests
                 var pin=Convert.ToHexString(SHA256.HashData(bytes));
                 var a=new AdcHostApproval(path,pin,allowPersistence:authorityBound);
                 var f=new Fence{LoseAcquire=scenario=="lost-acquire",LoseRelease=scenario=="lost-release"};
-                var h=new Host{Fence=f,FailStart=scenario=="startup",FailProbe=scenario is "readiness" or "stop-refusal",ManagementRefusal=scenario=="management-refusal",LoseDuringStart=scenario=="partition",FailStopGateway=scenario=="stop-refusal"};
+                var h=new Host{Fence=f,FailStart=scenario is "startup" or "provisioning-interrupted",FailProbe=scenario is "readiness" or "stop-refusal",ManagementRefusal=scenario=="management-refusal",LoseDuringStart=scenario=="partition",FailStopGateway=scenario=="stop-refusal"};
                 var active=before;
+                int compensationCalls=0;
+                void Compensate(string outcome,Action require)
+                {
+                    Must(outcome=="rolled-back"&&!h.Gateway&&!h.L4,"provisioning compensation after stopped service outcome");
+                    require();
+                    Must(f.Releases==0,"provisioning compensation precedes original fence release");
+                    if(++compensationCalls==1)throw new IOException("injected interruption during compensation");
+                }
                 AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>active,()=>{},()=>!h.Gateway&&!h.L4,
-                    ()=>scenario!="forward-budget"||!h.L4);
+                    ()=>scenario!="forward-budget"||!h.L4,scenario=="provisioning-interrupted"?Compensate:null);
                 Reject(()=>Open().Run(true));
                 Must(f.Acquires==0,"activation recovery cannot acquire an absent transaction");
                 h.Gateway=true;
                 Reject(()=>Open().Run(false));
                 Must(f.Acquires==0&&h.Calls.Count==0&&h.Gateway,"running baseline refused without fence or service mutation");
                 h.Gateway=false;
+                if(scenario=="provisioning-interrupted")
+                {
+                    Reject(()=>Open().Run(false));
+                    Must(compensationCalls==1&&f.Releases==0&&f.Epoch>0,"interrupted compensation retains original fence");
+                    var mutations=h.Calls.Count;
+                    Must(Open().Run(true)==78&&compensationCalls==2&&f.Releases==1&&h.Calls.Count==mutations,
+                        "recovery completes compensation without repeating service mutations");
+                    continue;
+                }
                 if(scenario is "success" or "startup" or "readiness" or "management-refusal" or "forward-budget")
                 {
                     var success=scenario=="success";
