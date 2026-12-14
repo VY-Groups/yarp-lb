@@ -317,6 +317,7 @@ try
     await ValidateTcpFailureBoundaries();
     await ValidateNoReplay();
     ValidateSourceHashPrimitive();
+    if(OperatingSystem.IsWindows())await ValidateUdpEchoAfterClosedPeer();
     await ValidateWeightedRandom();
     await ValidateWeightedRandom(sourceHash:true);
     await ValidatePriorityFailover();
@@ -351,9 +352,16 @@ return 0;
 async Task<SocketError?> ProbeAdmission(int port, CancellationToken token)
 {
     using var candidate = new TcpClient(AddressFamily.InterNetwork);
-    try { await candidate.ConnectAsync(IPAddress.Loopback, port, token); return null; }
+    // A single SYN racing a closed Windows listener can consume the
+    // entire outer deadline. Bound individual attempts, not the required
+    // refusal deadline. Timeout is NOT evidence of closed admission.
+    using var attempt=CancellationTokenSource.CreateLinkedTokenSource(token);
+    attempt.CancelAfter(TimeSpan.FromMilliseconds(250));
+    try { await candidate.ConnectAsync(IPAddress.Loopback, port, attempt.Token); return null; }
     catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset)
     { return ex.SocketErrorCode; }
+    catch(OperationCanceledException) when(!token.IsCancellationRequested&&attempt.IsCancellationRequested)
+    { return SocketError.TimedOut; }
 }
 
 async Task<bool> WaitForAdmissionRefusal(Stopwatch elapsed, TimeSpan budget,
@@ -374,6 +382,8 @@ async Task<bool> WaitForAdmissionRefusal(Stopwatch elapsed, TimeSpan budget,
             if (outcome == SocketError.ConnectionRefused) return elapsed.Elapsed < budget;
             if (outcome == SocketError.ConnectionReset)
                 Console.WriteLine("L4 shutdown probe observed reset; awaiting actual refusal");
+            else if(outcome==SocketError.TimedOut)
+                Console.WriteLine("L4 shutdown probe timed out; awaiting actual refusal");
             else if (outcome is not null)
                 throw new InvalidOperationException($"Unexpected admission probe result: {outcome}");
             await Task.Delay(25, bounded.Token);
@@ -394,6 +404,13 @@ async Task ValidateAdmissionProbeRace()
     Assert(!await WaitForAdmissionRefusal(Stopwatch.StartNew(), TimeSpan.FromMilliseconds(100),
         _ => Task.FromResult<SocketError?>(SocketError.ConnectionReset), CancellationToken.None),
         "shutdown admission probe never treats resets alone as refusal");
+    attempts=0;
+    Assert(await WaitForAdmissionRefusal(Stopwatch.StartNew(),TimeSpan.FromSeconds(3),
+        _=>Task.FromResult<SocketError?>(++attempts==1?SocketError.TimedOut:SocketError.ConnectionRefused),
+        CancellationToken.None)&&attempts==2,"shutdown admission probe retries timeout until actual refusal");
+    Assert(!await WaitForAdmissionRefusal(Stopwatch.StartNew(),TimeSpan.FromMilliseconds(100),
+        _=>Task.FromResult<SocketError?>(SocketError.TimedOut),CancellationToken.None),
+        "shutdown admission probe never treats timeouts alone as refusal");
     Assert(!await WaitForAdmissionRefusal(Stopwatch.StartNew(), TimeSpan.FromMilliseconds(100),
         _ => Task.FromResult<SocketError?>(null), CancellationToken.None),
         "shutdown admission probe never treats successful connects as refusal");
@@ -1233,13 +1250,56 @@ static async Task TcpEcho(TcpListener listener,string id,CancellationToken token
     }
     catch(SocketException) when(token.IsCancellationRequested){}
 }
+// A real unconnected fixture backend must survive a late ICMP error from
+// a retired peer and still serve an independent live client. The OS need
+// not deliver ICMP on every run; success always requires a real echo.
+async Task ValidateUdpEchoAfterClosedPeer()
+{
+    using var backend=new UdpClient(new IPEndPoint(IPAddress.Loopback,0));
+    using var closedPeer=new UdpClient(new IPEndPoint(IPAddress.Loopback,0));
+    var retired=(IPEndPoint)closedPeer.Client.LocalEndPoint!;
+    closedPeer.Close();
+    using var lifetime=new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    int received=0;
+    var worker=UdpEcho(backend,"fixture",lifetime.Token,()=>Interlocked.Increment(ref received));
+    try
+    {
+        await backend.SendAsync(Encoding.UTF8.GetBytes("late-reply"),retired,lifetime.Token);
+        using var live=new UdpClient(AddressFamily.InterNetwork);
+        live.Connect((IPEndPoint)backend.Client.LocalEndPoint!);
+        await live.SendAsync(Encoding.UTF8.GetBytes("after-retired-peer"),lifetime.Token);
+        var reply=await live.ReceiveAsync(lifetime.Token);
+        Assert(Encoding.UTF8.GetString(reply.Buffer)=="fixture|after-retired-peer"&&
+            Volatile.Read(ref received)==1&&!worker.IsCompleted,
+            "Windows unconnected UDP echo remains available after retired peer");
+    }
+    finally
+    {
+        lifetime.Cancel();
+        await worker;
+    }
+}
 static async Task UdpEcho(UdpClient listener,string id,CancellationToken token,Action recordReceived,Func<bool>? probeHealthy = null, Func<string,bool>? dropResponse = null)
 {
     try
     {
         while(!token.IsCancellationRequested)
         {
-            var packet=await listener.ReceiveAsync(token);
+            UdpReceiveResult packet;
+            try { packet=await listener.ReceiveAsync(token); }
+            catch(SocketException ex) when(OperatingSystem.IsWindows() &&
+                ex.SocketErrorCode==SocketError.ConnectionReset && !listener.Client.Connected)
+            {
+                // Winsock reports a late ICMP port-unreachable on the next
+                // receive of an unconnected UDP server socket. A completed
+                // probe/retired relay may have closed its source port before
+                // our reply arrived. This is not a failure of the listener.
+                // Keep receiving for other clients; do not retry any send.
+                // Connected sockets, other errors and all traffic assertions
+                // retain their existing failure semantics.
+                if(token.IsCancellationRequested)break;
+                continue;
+            }
             if (packet.Buffer.Length > 0 && packet.Buffer[0] == 0xff)
             {
                 var prefix = Encoding.ASCII.GetBytes(id + "|");
