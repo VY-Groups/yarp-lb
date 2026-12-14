@@ -144,3 +144,27 @@ The separate manually dispatched hosted Windows workflow preserves every existin
 ### Authority-bound two-version binary upgrade
 
 The dedicated schema-3 host policy purpose `persistence-two-version-upgrade` requires a licensed detached worker, a schema-4 approval and exact protected active/candidate authority settings. Both authority identities must remain unchanged across the signed upgrade; rotation or enrollment remains a separate operation. The preparation receipt uses schema 2 and the existing private schema-3 archive includes the two authority payloads. Both settings and their digest files are restored under the original fence while both services are stopped and startup inhibited; readback validates exact bytes, ownership and pins before service startup. Runtime observation checks both the authenticated Gateway authority and the actual independent L4 role evidence, plus exact signed release, configuration, PID identity and startup modes. Terminal history and release use the matching schema-4 snapshot; reboot proof is read-only and requires a distinct actual boot identity and the same terminal release/authority evidence. Fault-injection tests cover paired rollback, refusal of authority substitution, and simulated reboot verification. Real two-source paired native execution and actual OS reboot remain required; no legacy migration gate, trust pin or existing release was changed.
+
+### Native paired upgrade and disposable VM reboot proof
+
+The native controller test fixture accepts `paired-upgrade-rollback` and
+`paired-upgrade-commit` with explicit licensed two-source and persistence gates.
+The private candidate must contain exact copies of both commissioned role
+authority payloads. This selects the schema-3 upgrade policy and schema-4
+approval and verifies schema-4 terminal history. The combined hosted driver
+and independently reviewed authority-capable prior source are still required;
+the legacy previous-source pins have not been changed.
+
+On a separately provisioned **disposable native VM**, run
+`python tests/AdcNative/authority_upgrade_reboot.py before --disposable-vm`
+with the required arguments shown by `--help`. Supply independently recorded
+SHA256 pins for the original terminal receipt, policy, signed launcher, and
+Linux release trust, and the exact distinct source commits and detached worker.
+Preserve all files and original pins, perform an actual OS reboot externally,
+then run the same command with `after` instead of `before`. The harness
+requires same-boot refusal, exact native boot identity change, signed readiness,
+signed terminal recovery and repeat readiness with the original policy and
+receipt unchanged. Run for both committed and rolled-back upgrades on separate
+Windows and Linux disposable VMs. The harness does not reboot a host, change
+trust, fabricate receipts, or claim interrupted nonterminal recovery. Real
+native runs and the combined licensed Redis traffic driver remain required.
