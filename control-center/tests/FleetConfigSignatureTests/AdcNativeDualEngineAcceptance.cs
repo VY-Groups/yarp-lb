@@ -98,7 +98,22 @@ internal static class AdcNativeDualEngineAcceptance
                 throw new InvalidOperationException("Dedicated licensed native paired activation fixture required.");
             operation=operation["paired-".Length..];
         }
-        var authorityBound=rotation||pairedActivation;
+        var pairedUpgrade=operation is "paired-upgrade-rollback" or "paired-upgrade-commit";
+        if(pairedUpgrade)
+        {
+            if((!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows())||
+                Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
+                Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT") is null||
+                Environment.GetEnvironmentVariable("GC_ADC_UPGRADE_TARGET_ROOT") is null||
+                Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true"||
+                (OperatingSystem.IsWindows()&&(Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_SIGNED_ACTIVATION")!="true"||
+                    Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_TWO_VERSION")!="true"||
+                    Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME")!="workflow_dispatch"||
+                    Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_REDIS_MANIFEST_SHA256") is not {Length:64})))
+                throw new InvalidOperationException("Dedicated licensed native paired upgrade fixture required.");
+            operation=operation["paired-".Length..];
+        }
+        var authorityBound=rotation||pairedActivation||pairedUpgrade;
         var activation=operation is "activation-rollback" or "activation-commit";
         var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
         if(!activation&&!upgrade&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
@@ -183,6 +198,11 @@ internal static class AdcNativeDualEngineAcceptance
             return;
         }
         var before=Read(config);var after=Read(candidate);
+        if(pairedUpgrade)
+            Must(before.Identity.HasPersistence&&after.Identity.HasPersistence&&
+                before.Identity.GatewayAuthoritySha256==after.Identity.GatewayAuthoritySha256&&
+                before.Identity.L4AuthoritySha256==after.Identity.L4AuthoritySha256,
+                "paired binary upgrade requires unchanged exact commissioned authorities");
         var timeout=TimeSpan.FromSeconds(30);
         AdcNativeServiceControl.ProcessIdentity Identity(Engine engine)
         {
@@ -320,7 +340,7 @@ internal static class AdcNativeDualEngineAcceptance
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
-                    purpose=pairedActivation?"persistence-initial-activation":rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy},json)!.AsObject();
+                    purpose=pairedActivation?"persistence-initial-activation":rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?(pairedUpgrade?"persistence-two-version-upgrade":"two-version-upgrade"):null,upgrade=upgradePolicy},json)!.AsObject();
             if(authorityBound)policyDocument["persistence"]=JsonSerializer.SerializeToNode(new {
                 gateway=Path.Combine(candidate,"gateway-authority.json"),l4=Path.Combine(candidate,"l4-authority.json")},json);
             Write(policyPath,policyDocument);
@@ -684,6 +704,14 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(InvokeUpgrade("verify-upgrade-reboot")==78&&InvokeUpgrade("recover-upgrade-after-reboot")==78&&
                     Identity(Engine.Gateway)==gatewayTerminalIdentity&&Identity(Engine.L4)==l4TerminalIdentity&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
                     "same native boot cannot certify post-reboot recovery or readiness");
+                if(pairedUpgrade)
+                {
+                    Must(history?.Schema==4&&Read(config).Identity.HasPersistence&&
+                        Read(config).Identity.GatewayAuthoritySha256==before.Identity.GatewayAuthoritySha256&&
+                        Read(config).Identity.L4AuthoritySha256==before.Identity.L4AuthoritySha256,
+                        "paired terminal upgrade preserves both authority pins and schema-4 history");
+                    Console.WriteLine("ADC_NATIVE_PAIRED_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
+                }
                 Console.WriteLine("ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS");
                 Console.WriteLine("ADC_NATIVE_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
                 return;
