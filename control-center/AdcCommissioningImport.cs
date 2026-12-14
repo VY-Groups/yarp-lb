@@ -184,9 +184,9 @@ internal static class AdcCommissioningImport
     // overwrite, rotation or live configuration mutation is performed here.
     internal static int ImportPersistence(string[] args)
     {
-        if (args.Length!=3 || args[1] is not ("gateway" or "l4") ||
+        if (args.Length!=3 || args[1] is not ("gateway" or "l4" or "pair") ||
             !FleetRolloutJournal.IsDigest(args[2]))
-            throw new InvalidDataException("Persistence import requires role and independent SHA256.");
+            throw new InvalidDataException("Persistence import requires role or pair and independent SHA256.");
         if (Windows)
         {
             using var identity=WindowsIdentity.GetCurrent();
@@ -207,33 +207,57 @@ internal static class AdcCommissioningImport
             }
         }
         RequireStopped();
-        var role=args[1];
-        var account=role=="gateway"?Gw:L4;
-        var directory=Path.Combine(Root,account,"config");
+        var paired=args[1]=="pair";
+        var roles=paired?new[]{"gateway","l4"}:new[]{args[1]};
         var staging=Path.Combine(Root,"controller","persistence-import");
         AdcHostApproval.PrivateDirectory(staging);
-        var source=role+".json";
+        var expected=roles.Select(role=>role+".json").Concat(paired?new[]{"pair.json"}:Array.Empty<string>());
         if(!Directory.EnumerateFileSystemEntries(staging).Select(Path.GetFileName)
-            .ToHashSet(StringComparer.Ordinal).SetEquals(new[]{source}))
-            throw new InvalidDataException("Exact role persistence staging inventory required.");
-        var settings=Path.Combine(directory,AdcManagedPersistenceAuthority.SettingsName);
-        var pin=Path.Combine(directory,AdcManagedPersistenceAuthority.PinName);
-        var entry=new Entry(source,account+"/config/"+AdcManagedPersistenceAuthority.SettingsName,role,false,16384);
-        CheckDestinationParent(entry,settings);
-        CheckDestinationParent(entry,pin);
-        byte[] bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(staging,source),
-            "ADC persistence import",16384,requireSingleLink:true);
+            .ToHashSet(StringComparer.Ordinal).SetEquals(expected))
+            throw new InvalidDataException("Exact persistence staging inventory required.");
+        Dictionary<string,string> pins;
+        if(paired)
+        {
+            var manifest=PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(staging,"pair.json"),
+                "ADC paired persistence inventory",4096,requireSingleLink:true);
+            if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(manifest),Convert.FromHexString(args[2]))||
+                !StrictJsonPropertyNames.HasNoDuplicates(manifest))
+                throw new InvalidDataException("Unapproved paired persistence inventory.");
+            pins=JsonSerializer.Deserialize<Dictionary<string,string>>(manifest)
+                ??throw new InvalidDataException("Missing paired persistence inventory.");
+            if(!pins.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(roles.Select(role=>role+".json"))||
+                pins.Values.Any(pin=>!FleetRolloutJournal.IsDigest(pin)))
+                throw new InvalidDataException("Exact paired persistence pins required.");
+        }
+        else pins=new(StringComparer.Ordinal){{roles[0]+".json",args[2]}};
+        var staged=new List<(Entry Entry,string Settings,string Pin,string Digest,byte[] Bytes,uint Group)>();
         var created=new List<string>();
         try
         {
-            if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(args[2]))||
-                !StrictJsonPropertyNames.HasNoDuplicates(bytes))
-                throw new InvalidDataException("Unapproved persistence input.");
-            using(var document=JsonDocument.Parse(bytes))
-                if(document.RootElement.ValueKind!=JsonValueKind.Object)
-                    throw new InvalidDataException("Persistence input must be an object.");
-            uint group=Windows?0:Gid(account);
-            void Create(string path,byte[] data)
+            // Validate BOTH inputs and ALL destinations before the first write.
+            foreach(var role in roles)
+            {
+                var account=role=="gateway"?Gw:L4;
+                var directory=Path.Combine(Root,account,"config");
+                var source=role+".json";
+                var settings=Path.Combine(directory,AdcManagedPersistenceAuthority.SettingsName);
+                var pin=Path.Combine(directory,AdcManagedPersistenceAuthority.PinName);
+                var entry=new Entry(source,account+"/config/"+AdcManagedPersistenceAuthority.SettingsName,role,false,16384);
+                CheckDestinationParent(entry,settings);
+                CheckDestinationParent(entry,pin);
+                uint group=Windows?0:Gid(account);
+                var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(staging,source),
+                    "ADC persistence import",16384,requireSingleLink:true);
+                var digest=pins[source];
+                staged.Add((entry,settings,pin,digest,bytes,group));
+                if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(digest))||
+                    !StrictJsonPropertyNames.HasNoDuplicates(bytes))
+                    throw new InvalidDataException("Unapproved persistence input.");
+                using(var document=JsonDocument.Parse(bytes))
+                    if(document.RootElement.ValueKind!=JsonValueKind.Object)
+                        throw new InvalidDataException("Persistence input must be an object.");
+            }
+            void Create(Entry entry,uint group,string path,byte[] data)
             {
                 CheckDestinationParent(entry,path);
                 var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
@@ -255,7 +279,7 @@ internal static class AdcCommissioningImport
                     if(Chown(path,0,group)!=0)throw new IOException("Persistence role ownership failed.");
                     File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead);
                 }
-                using var verified=Windows?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(role,path)
+                using var verified=Windows?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path)
                     :PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group);
                 if(verified.Length!=data.Length)throw new InvalidDataException("Persistence readback length differs.");
                 var actual=new byte[data.Length];
@@ -268,8 +292,11 @@ internal static class AdcCommissioningImport
                 finally{CryptographicOperations.ZeroMemory(actual);}
             }
             RequireStopped();
-            Create(settings,bytes);
-            Create(pin,System.Text.Encoding.ASCII.GetBytes(args[2]));
+            foreach(var row in staged)
+            {
+                Create(row.Entry,row.Group,row.Settings,row.Bytes);
+                Create(row.Entry,row.Group,row.Pin,System.Text.Encoding.ASCII.GetBytes(row.Digest));
+            }
             RequireStopped();
             Console.WriteLine("ADC_MANAGED_PERSISTENCE_IMPORTED_NO_SERVICE_START");
             return 0;
@@ -279,7 +306,7 @@ internal static class AdcCommissioningImport
             foreach(var path in created.AsEnumerable().Reverse())File.Delete(path);
             throw;
         }
-        finally{CryptographicOperations.ZeroMemory(bytes);}
+        finally{foreach(var row in staged)CryptographicOperations.ZeroMemory(row.Bytes);}
     }
 
     [DllImport("libc",EntryPoint="chown",SetLastError=true)]
