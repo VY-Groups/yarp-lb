@@ -14,15 +14,16 @@ internal sealed class AdcHostApproval
     internal sealed record Document(int Schema,string Node,string Transaction,long Sequence,long MinimumFenceEpoch,
         string ApprovedRevision,Snapshot Before,Snapshot After,string[] RouteReferences);
     private readonly string path,pin;
+    private readonly bool allowPersistence;
     internal string Digest=>pin.ToUpperInvariant();
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
 
-    internal AdcHostApproval(string path,string sha256)
+    internal AdcHostApproval(string path,string sha256,bool allowPersistence=false)
     {
         if(!Path.IsPathFullyQualified(path)||!FleetRolloutJournal.IsDigest(sha256))
             throw new InvalidDataException("Protected approval path and independent digest required.");
-        this.path=Path.GetFullPath(path);pin=sha256;
+        this.path=Path.GetFullPath(path);pin=sha256;this.allowPersistence=allowPersistence;
         _=Read();
     }
 
@@ -39,23 +40,26 @@ internal sealed class AdcHostApproval
         FleetRolloutJournal.IsDigest(s.ManifestBytesSha256)&&FleetRolloutJournal.IsDigest(s.GatewayConfigSha256)&&
         FleetRolloutJournal.IsDigest(s.L4ConfigSha256) &&
         (s.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256)) &&
-        s.GatewayAuthoritySha256 is null && s.L4AuthoritySha256 is null;
-    // Schema 2/3 host approvals remain four-file only. Authority-bound
-    // shipping policy requires a separately reviewed enrollment and gate.
+        ((s.GatewayAuthoritySha256 is null&&s.L4AuthoritySha256 is null)||
+         (s.HasPersistence&&s.GatewayListenerSettingsSha256 is not null&&
+          FleetRolloutJournal.IsDigest(s.GatewayAuthoritySha256!)&&FleetRolloutJournal.IsDigest(s.L4AuthoritySha256!)));
+    // The ordinary operator cannot opt into schema 4 accidentally.
     internal Document Read()
     {
         PrivateDirectory(Path.GetDirectoryName(path)!);
         var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"ADC deployment approval",32768,requireSingleLink:true);
         if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(pin)))
             throw new InvalidDataException("Local deployment approval differs from provisioned digest.");
+        if(!StrictJsonPropertyNames.HasNoDuplicates(bytes))
+            throw new InvalidDataException("Ambiguous host approval.");
         var row=JsonSerializer.Deserialize<Document>(bytes,Json);
-        if(row is null||row.Schema is not (2 or 3)||row.Node is null||
+        if(row is null||(allowPersistence?row.Schema!=4:row.Schema is not (2 or 3))||row.Node is null||
             !System.Text.RegularExpressions.Regex.IsMatch(row.Node,@"\A[A-Za-z0-9_-]{1,64}\z")||
             !FleetRolloutJournal.IsTransaction(row.Transaction)||row.Sequence<=0||row.MinimumFenceEpoch<0||
             !FleetRolloutJournal.IsDigest(row.ApprovedRevision)||
             !ValidSnapshot(row.Before,row.ApprovedRevision)||!ValidSnapshot(row.After,row.ApprovedRevision)||
-            (row.Schema==3)!=(row.Before.GatewayListenerSettingsSha256 is not null)||
-            (row.Schema==3)!=(row.After.GatewayListenerSettingsSha256 is not null)||
+            row.Schema!=AdcDeploymentJournal.SchemaFor(row.Before)||
+            row.Schema!=AdcDeploymentJournal.SchemaFor(row.After)||
             !AdcDeploymentJournal.IsReversibleChange(row.Before,row.After)||
             row.RouteReferences is null||row.RouteReferences.Length>4096||
             row.RouteReferences.Any(x=>x is null||!System.Text.RegularExpressions.Regex.IsMatch(x,@"\A[A-Za-z0-9_-]{1,64}\z"))||
@@ -136,6 +140,7 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
     private readonly string lockPath;
     private readonly Func<AdcDeploymentBundle,AdcProtocolReadiness> probes;
     private readonly AdcManagementReadiness management;
+    private readonly Func<AdcDeploymentBundle,AdcNativeServiceControl.ProcessIdentity,bool>? persistenceProof;
     private readonly Action<AdcDeploymentBundle> validateGateway;
     private readonly bool allowPublicL4,recoveryOnly;
     private FileStream? held;
@@ -143,9 +148,10 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
 
     internal AdcProtectedHostPolicy(AdcHostApproval approval,FleetQuorum quorum,string privateLockDirectory,
         Func<AdcDeploymentBundle,AdcProtocolReadiness> probes,AdcManagementReadiness management,
-        Action<AdcDeploymentBundle> validateGateway,bool allowPublicL4,bool recoveryOnly=false)
+        Action<AdcDeploymentBundle> validateGateway,bool allowPublicL4,bool recoveryOnly=false,
+        Func<AdcDeploymentBundle,AdcNativeServiceControl.ProcessIdentity,bool>? persistenceProof=null)
     {
-        this.approval=approval;this.probes=probes;
+        this.approval=approval;this.probes=probes;this.persistenceProof=persistenceProof;
         this.management=management;this.validateGateway=validateGateway;this.allowPublicL4=allowPublicL4;this.recoveryOnly=recoveryOnly;
         AdcHostApproval.PrivateDirectory(privateLockDirectory);
         // Provision the lock file with the same private ACL and single-link
@@ -215,6 +221,12 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
         var ready=management.VerifyAsync(bundle,deadline.Token).GetAwaiter().GetResult();
         RequireAuthority();return ready;
     }
+    public bool VerifyPersistence(AdcDeploymentBundle bundle,AdcNativeServiceControl.ProcessIdentity l4)
+    {
+        RequireAuthority();approval.RequireBundle(bundle);
+        var ready=!bundle.Identity.HasPersistence||persistenceProof?.Invoke(bundle,l4)==true;
+        RequireAuthority();return ready;
+    }
 }
 
 /// <summary>Privileged registration entry point. Trusted installation code
@@ -232,15 +244,17 @@ internal sealed class AdcProtectedDeployment
     internal AdcProtectedDeployment(AdcHostApproval approval,AdcProtectedHostPolicy policy,
         string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,string listenerSettingsPath,
         string node,IReadOnlyDictionary<string,string> keys,AdcNativeServiceControl.Pin gatewayPin,
-        AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout,AdcProvisionedActiveStorage? provisioned=null)
+        AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout,AdcProvisionedActiveStorage? provisioned=null,
+        AdcPersistenceDeploymentFiles? persistence=null)
     {
         this.approval=approval;this.node=node;this.policy=policy;
         journal=new AdcDeploymentJournal(journalDirectory);
         this.keys=new Dictionary<string,string>(keys,StringComparer.Ordinal);
         var approved=approval.Read();
-        if(approved.Node!=node || approved.Schema!=3)
-            throw new InvalidOperationException("Native deployment requires a node-bound four-file approval.");
-        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,listenerSettingsPath,node,keys,policy,gatewayPin,l4Pin,timeout,provisioned);
+        if(approved.Node!=node || approved.Schema!=(persistence is null?3:4) ||
+           (persistence is not null&&provisioned is null))
+            throw new InvalidOperationException("Native deployment requires a matching node-bound approved snapshot.");
+        runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,listenerSettingsPath,node,keys,policy,gatewayPin,l4Pin,timeout,provisioned,persistence);
     }
     internal AdcDeploymentJournal.State Deploy(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
         FleetConfigSignature.SignedV2 grant)

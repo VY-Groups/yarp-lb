@@ -144,7 +144,7 @@ L4ProbeEvidence? health = null;
 // Neither the Gateway role nor an unauthenticated network caller can read it.
 if (managedScope is not null)
     health = new L4ProbeEvidence(Path.GetDirectoryName(AdcRoleLicense.DirectoryFor("l4"))!,
-        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(configurationBytes)), config);
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(configurationBytes)), config,sharedPersistence);
 #endif
 var loops = new List<Task>();
 foreach (var tcp in config.Tcp)
@@ -692,11 +692,13 @@ sealed class L4ProbeEvidence
     private readonly string directory;
     private readonly string configSha256;
     private readonly string instance = Guid.NewGuid().ToString("N");
+    private readonly L4SharedPersistence? persistence;
 
-    public L4ProbeEvidence(string directory, string configSha256, L4Config config)
+    public L4ProbeEvidence(string directory, string configSha256, L4Config config,L4SharedPersistence? persistence=null)
     {
         this.directory = directory;
         this.configSha256 = configSha256;
+        this.persistence = persistence;
         foreach (var (protocol, listeners) in new[] { ("TCP", config.Tcp), ("UDP", config.Udp) })
             foreach (var listener in listeners)
                 for (var index = 0; index < listener.Backends.Length; index++)
@@ -726,7 +728,8 @@ sealed class L4ProbeEvidence
             {
                 try
                 {
-                    Write(true);
+                    var authorityReady=persistence is not null&&await persistence.ProbeAuthorityAsync(token);
+                    Write(true,authorityReady);
                     failed = false;
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -739,13 +742,13 @@ sealed class L4ProbeEvidence
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         finally
         {
-            try { Write(false); }
+            try { Write(false,false); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             { if (!failed) Console.Error.WriteLine("L4_HEALTH_EVIDENCE_UNAVAILABLE"); }
         }
     }
 
-    private void Write(bool running)
+    private void Write(bool running,bool authorityReady)
     {
         var path = Path.Combine(directory, "l4-health.json");
         var temporary = Path.Combine(directory, ".l4-health-" + Guid.NewGuid().ToString("N"));
@@ -755,13 +758,19 @@ sealed class L4ProbeEvidence
             if (OperatingSystem.IsLinux()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             using (var output = new FileStream(temporary, options))
             {
-                JsonSerializer.Serialize(output, new
+                var evidence=System.Text.Json.JsonSerializer.SerializeToNode(new
                 {
                     schema = 1, configSha256, instance, processId = Environment.ProcessId, running,
                     publishedUtc = DateTimeOffset.UtcNow,
                     members = rows.Values.OrderBy(x => x.Protocol, StringComparer.Ordinal)
                         .ThenBy(x => x.Listener, StringComparer.Ordinal).ThenBy(x => x.MemberIndex).ToArray()
-                }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!.AsObject();
+                if(persistence is not null)
+                {
+                    evidence["authoritySha256"]=persistence.AuthoritySha256;
+                    evidence["authorityReady"]=authorityReady;
+                }
+                JsonSerializer.Serialize(output,evidence);
                 output.Flush(true);
             }
             // Replace the directory entry, never open a previous snapshot for writing.

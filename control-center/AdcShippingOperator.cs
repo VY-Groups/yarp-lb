@@ -14,6 +14,7 @@ internal static class AdcShippingOperator
 {
     internal sealed record PinnedFile(string Path,string Sha256);
     internal sealed record BundleFiles(string Manifest,string Gateway,string L4,string ListenerSettings);
+    internal sealed record PersistenceCandidateFiles(string Gateway,string L4);
     internal sealed record ManagementFiles(PinnedFile ClientCertificate,PinnedFile ClientKey,
         PinnedFile Root,string ServerSha256,string SessionFile,PinnedFile? InitialCredentials=null);
     internal sealed record Session(string SessionToken,string PrivacyToken);
@@ -25,7 +26,8 @@ internal static class AdcShippingOperator
         AdcNativeServiceControl.Pin GatewayService,AdcNativeServiceControl.Pin L4Service,
         Dictionary<string,string> SigningKeys,ManagementFiles Management,
         ProbeFile[] BeforeProbes,ProbeFile[] AfterProbes,bool AllowPublicL4,string? Purpose=null,
-        AdcNativeUpgradeRuntime.ReleasePolicy? Upgrade=null);
+        AdcNativeUpgradeRuntime.ReleasePolicy? Upgrade=null,
+        PersistenceCandidateFiles? Persistence=null);
 
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
@@ -59,10 +61,12 @@ internal static class AdcShippingOperator
         }
         finally{CryptographicOperations.ZeroMemory(bytes);}
     }
-    private static AdcDeploymentBundle Bundle(BundleFiles f,string revision,AdcProvisionedActiveStorage? active=null)
+    private static AdcDeploymentBundle Bundle(BundleFiles f,string revision,AdcProvisionedActiveStorage? active=null,
+        byte[]? gatewayAuthority=null,byte[]? l4Authority=null)
     {
         byte[] Load(string path,int limit)=>active is null?Read(path,limit):active.Read(path,limit);
-        return new(Load(f.Manifest,65536),Load(f.Gateway,262144),Load(f.L4,262144),revision,Load(f.ListenerSettings,65536));
+        return new(Load(f.Manifest,65536),Load(f.Gateway,262144),Load(f.L4,262144),revision,
+            Load(f.ListenerSettings,65536),gatewayAuthority,l4Authority);
     }
 
     private static X509Certificate2 Root(PinnedFile file,List<X509Certificate2> owned)
@@ -113,7 +117,7 @@ internal static class AdcShippingOperator
     private sealed record ProbeRow(string Protocol,string Listener,int MemberIndex,string Host,int Port,int Weight,
         string Status,DateTimeOffset? ObservedUtc);
     private sealed record HealthReport(int Schema,string ConfigSha256,string Instance,int ProcessId,bool Running,
-        DateTimeOffset PublishedUtc,ProbeRow[] Members);
+        DateTimeOffset PublishedUtc,ProbeRow[] Members,string? AuthoritySha256=null,bool? AuthorityReady=null);
 
     // Only fixed configuration-derived endpoints are emitted. Never print
     // the role file verbatim, untrusted error text, credentials or cookies.
@@ -410,6 +414,10 @@ internal static class AdcShippingOperator
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         if(args[1]=="activate")AdcInitialTiming.Mark("read-policy");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
+        bool rotation=cfg.Schema==3;
+        if(rotation?(!requireProvisioned||cfg.Purpose!="persistence-rotation"||cfg.Persistence is null||
+            args[1] is not ("deploy" or "recover")):cfg.Persistence is not null)
+            throw new InvalidDataException("Dedicated licensed authority rotation policy required.");
         var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot";
         if(upgrade?(!requireProvisioned||requireLicense is null||cfg.Upgrade is null||cfg.Purpose!="two-version-upgrade"):cfg.Upgrade is not null)
             throw new InvalidDataException("Dedicated licensed two-version upgrade policy required.");
@@ -422,11 +430,11 @@ internal static class AdcShippingOperator
         var rebootProof=args[1]=="verify-reboot";
         var boot=rebootProof||args[1] is "enable-boot" or "recover-boot";
         var activation=boot||args[1] is "activate" or "recover-activation";
-        if(upgrade ? cfg.Schema!=2 : migration ? (cfg.Schema!=2||cfg.Purpose!="customer-state-migration") :
+        if(rotation ? false : upgrade ? cfg.Schema!=2 : migration ? (cfg.Schema!=2||cfg.Purpose!="customer-state-migration") :
             health||runtimeProof ? (cfg.Schema!=2||cfg.Purpose is not (null or "initial-activation" or "customer-state-migration")) :
             activation?(!requireProvisioned||cfg.Schema!=2||cfg.Purpose!="initial-activation"):cfg.Purpose is not null)
             throw new InvalidDataException("Dedicated initial-activation policy required; cannot reuse deployment approval.");
-        if((requireProvisioned&&cfg.Schema!=2)||cfg.Schema is not (1 or 2) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
+        if((requireProvisioned&&cfg.Schema is not (2 or 3))||cfg.Schema is not (1 or 2 or 3) || cfg.SigningKeys is not {Count:>=1 and <=16} ||
             cfg.SigningKeys.Any(x=>x.Key!=FleetConfigSignature.KeyIdFromPublicKey(x.Value)) ||
             cfg.Active is null||cfg.Candidate is null||cfg.Management is null||cfg.Approval is null||
             cfg.GatewayService is null||cfg.L4Service is null)
@@ -456,12 +464,27 @@ internal static class AdcShippingOperator
         }
         if(activation)AdcInitialTiming.Mark("validate-host-layout");
         if(boot)AdcInitialTiming.Mark("boot-policy-layout");
-        AdcHostPathLayout.Validate(Paths(cfg.Active),Paths(cfg.Candidate),inputs,
-            [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory]);
-        var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256);
+        var persistence=rotation?AdcPersistenceDeploymentFiles.Commissioned():null;
+        var activePaths=Paths(cfg.Active);
+        var candidatePaths=Paths(cfg.Candidate);
+        if(rotation)
+        {
+            activePaths=activePaths.Concat(persistence!.Paths).ToArray();
+            candidatePaths=candidatePaths.Concat(new[]{cfg.Persistence!.Gateway,cfg.Persistence.L4}).ToArray();
+        }
+        AdcHostPathLayout.Validate(activePaths,candidatePaths,inputs,
+            [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory],rotation);
+        var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256,allowPersistence:rotation);
         var approved=approval.Read();
-        if(approved.Schema!=3||approved.Node!=cfg.Node)
-            throw new InvalidDataException("Node-bound four-file approval required.");
+        if(approved.Schema!=(rotation?4:3)||approved.Node!=cfg.Node)
+            throw new InvalidDataException("Node-bound matching deployment approval required.");
+        // No forward legacy operation may ignore already commissioned
+        // authority files. Keep recovery of previously journaled work
+        // available, but require the new explicit contract for rotation.
+        if(requireProvisioned&&!rotation&&
+            args[1] is ("deploy" or "prepare-migration" or "migrate-state" or "prepare-upgrade" or "upgrade")&&
+            AdcPersistenceDeploymentFiles.HasCommissionedInputs())
+            throw new InvalidOperationException("Commissioned persistence requires authority-bound deployment; legacy migration/upgrade not supported.");
         if(upgrade)return RunUpgrade(args,cfg,approval,quorum,requireLicense!);
         var migrationPreparation=migration?new AdcCustomerMigrationPreparation(cfg.BackupDirectory,args[3],quorum.Scope,approval):null;
         if(migration&&!preparing)migrationPreparation!.RequirePrepared();
@@ -473,7 +496,7 @@ internal static class AdcShippingOperator
         }
         AdcProvisionedActiveStorage? provisioned=null;
         var committedOnlyRecovery=false;
-        if(cfg.Schema==2)
+        if(cfg.Schema is 2 or 3)
         {
             if(boot)AdcInitialTiming.Mark("boot-service-pins");
             var allowBootMode=boot||((health||runtimeProof)&&cfg.Purpose=="initial-activation")||args[1]=="recover-activation";
@@ -635,16 +658,50 @@ internal static class AdcShippingOperator
                 }
                 return initial.Run(args[1]=="recover-activation",committedOnlyRecovery);
             }
+            AdcDeploymentBundle RotationBundle(bool current)
+            {
+                var source=current?cfg.Active:cfg.Candidate;
+                var storage=current?provisioned:null;
+                if(persistence is null)return Bundle(source,approved.ApprovedRevision,storage);
+                byte[]? gw=null,l4Bytes=null;
+                try
+                {
+                    if(current)(gw,l4Bytes)=persistence.Read();
+                    else
+                    {
+                        gw=Read(cfg.Persistence!.Gateway,16384);
+                        l4Bytes=Read(cfg.Persistence.L4,16384);
+                    }
+                    return Bundle(source,approved.ApprovedRevision,storage,gw,l4Bytes);
+                }
+                finally
+                {
+                    if(gw is not null)CryptographicOperations.ZeroMemory(gw);
+                    if(l4Bytes is not null)CryptographicOperations.ZeroMemory(l4Bytes);
+                }
+            }
+            bool VerifyLoadedL4(AdcDeploymentBundle observed,AdcNativeServiceControl.ProcessIdentity identity)
+            {
+                // The existing private role-health read validates ACLs,
+                // actual licensed Linux role identity and fixed path.
+                var bytes=OperatingSystem.IsWindows()?AdcProvisionedActiveStorage.ReadWindowsRoleHealth():
+                    Encoding.UTF8.GetBytes(AdcNativeServiceControl.Run("/usr/sbin/runuser",
+                        ["-u","gateway-l4","--","/usr/bin/env","-i","PATH=/usr/bin:/bin",
+                         "/opt/gatewaycore/adc/l4/L4Proxy","--adc-role-health",quorum.Scope],TimeSpan.FromSeconds(10)));
+                return AdcManagementReadiness.MatchesL4Authority(bytes,observed.Identity,identity.Pid,
+                    identity.StartUtcTicks,DateTimeOffset.UtcNow);
+            }
             var policy=new AdcProtectedHostPolicy(approval,quorum,cfg.LockDirectory,Select,management,
-                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1] is "recover" or "recover-migration");
+                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1] is "recover" or "recover-migration",
+                persistenceProof:rotation?VerifyLoadedL4:null);
             var runtime=new AdcProtectedDeployment(approval,policy,cfg.JournalDirectory,cfg.BackupDirectory,
                 cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,cfg.Node,
-                cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30),provisioned);
+                cfg.SigningKeys,cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30),provisioned,persistence);
             AdcDeploymentJournal.State state;
             if(args[1] is "deploy" or "migrate-state")
             {
-                var before=Bundle(cfg.Active,approved.ApprovedRevision,provisioned);
-                var after=Bundle(cfg.Candidate,approved.ApprovedRevision);
+                var before=RotationBundle(true);
+                var after=RotationBundle(false);
                 approval.RequireBundle(before);approval.RequireBundle(after);
                 if(before.Identity!=approved.Before||after.Identity!=approved.After)
                     throw new InvalidDataException("Forward snapshots differ from approved exact identities.");
@@ -666,7 +723,7 @@ internal static class AdcShippingOperator
                 state=runtime.Deploy(approved.Transaction,before,after,grant);
             }
             else state=runtime.Recover(approved.Transaction,approved.Sequence,
-                ()=> (Bundle(cfg.Active,approved.ApprovedRevision,provisioned),Bundle(cfg.Candidate,approved.ApprovedRevision)));
+                ()=> (RotationBundle(true),RotationBundle(false)));
             Console.WriteLine((migration?"ADC_CUSTOMER_MIGRATION_":"ADC_DEPLOYMENT_")+state.Phase.ToString().ToUpperInvariant());
             return state.Phase is AdcDeploymentJournal.Phase.Committed or AdcDeploymentJournal.Phase.RolledBack?0:78;
         }

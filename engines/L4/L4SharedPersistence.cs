@@ -25,14 +25,16 @@ internal sealed class L4SharedPersistence : IDisposable
     }
 
     private readonly ConnectionMultiplexer connection;
+    internal string AuthoritySha256 { get; }
     private readonly byte[] secret;
     private readonly Dictionary<string, (string Scope, BoundedDistributedPersistence Store)> listeners;
     private readonly SemaphoreSlim admission = new(64, 64);
 
     private L4SharedPersistence(ConnectionMultiplexer connection, byte[] secret,
-        Dictionary<string, (string, BoundedDistributedPersistence)> listeners)
+        Dictionary<string, (string, BoundedDistributedPersistence)> listeners,string authoritySha256)
     {
         this.connection = connection;
+        AuthoritySha256 = authoritySha256;
         this.secret = secret;
         this.listeners = listeners;
     }
@@ -127,7 +129,7 @@ internal sealed class L4SharedPersistence : IDisposable
             var stores = selected.ToDictionary(p => p.Key,
                 p => (p.Value, new BoundedDistributedPersistence(redis.GetDatabase(), p.Value, options.Capacity,
                     TimeSpan.FromSeconds(options.LifetimeSeconds))), StringComparer.Ordinal);
-            var result = new L4SharedPersistence(redis, key, stores);
+            var result = new L4SharedPersistence(redis, key, stores, pin!);
             redis = null;
             key = null;
             return result;
@@ -141,6 +143,20 @@ internal sealed class L4SharedPersistence : IDisposable
             if (bytes is not null) CryptographicOperations.ZeroMemory(bytes);
             if (key is not null) CryptographicOperations.ZeroMemory(key);
         }
+    }
+
+    // Called serially by the existing private evidence publisher. No
+    // mutation, fallback or detached timeout task.
+    internal async Task<bool> ProbeAuthorityAsync(CancellationToken cancellation)
+    {
+        if(cancellation.IsCancellationRequested||!connection.IsConnected)return false;
+        try
+        {
+            await connection.GetDatabase().PingAsync().ConfigureAwait(false);
+            return !cancellation.IsCancellationRequested&&connection.IsConnected;
+        }
+        catch(Exception ex) when(ex is RedisException or TimeoutException or InvalidOperationException)
+        {return false;}
     }
 
     internal bool Applies(L4Listener listener) => listeners.ContainsKey(listener.Name);

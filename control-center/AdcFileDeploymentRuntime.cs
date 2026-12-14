@@ -216,11 +216,18 @@ internal sealed class AdcPersistenceDeploymentFiles
     {
         this.paths=paths;this.open=open;
     }
+    private static string[] CommissionedPaths()=>new[]{"gateway","l4"}.SelectMany(role=>new[]{
+        Path.Combine(AdcManagedPersistenceAuthority.DirectoryFor(role),AdcManagedPersistenceAuthority.SettingsName),
+        Path.Combine(AdcManagedPersistenceAuthority.DirectoryFor(role),AdcManagedPersistenceAuthority.PinName)}).ToArray();
+    internal static bool HasCommissionedInputs()
+    {
+        var comparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
+        return CommissionedPaths().GroupBy(path=>Path.GetDirectoryName(path)!,comparer).Any(group=>
+            Directory.EnumerateFileSystemEntries(group.Key).Intersect(group,comparer).Any());
+    }
     internal static AdcPersistenceDeploymentFiles Commissioned()
     {
-        var paths=new[]{"gateway","l4"}.SelectMany(role=>new[]{
-            Path.Combine(AdcManagedPersistenceAuthority.DirectoryFor(role),AdcManagedPersistenceAuthority.SettingsName),
-            Path.Combine(AdcManagedPersistenceAuthority.DirectoryFor(role),AdcManagedPersistenceAuthority.PinName)}).ToArray();
+        var paths=CommissionedPaths();
         FileStream Open(int i)
         {
             var role=i<2?"gateway":"l4";

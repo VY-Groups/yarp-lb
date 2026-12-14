@@ -2738,7 +2738,7 @@ app.MapGet("/admin/api/gateway-readiness", (IProxyStateLookup proxy) =>
 
 // The native deployment runner must use the existing authenticated mTLS
 // management listener, never a data-plane health response or a session bypass.
-app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateLookup proxy) =>
+app.MapGet("/admin/api/adc-deployment-readiness", async (HttpContext ctx, IProxyStateLookup proxy) =>
 {
     if (isolatedListeners?.UnifiedPlan is not { } loadedPlan || !isolatedListeners.OnAdmin(ctx))
         return Results.StatusCode(503);
@@ -2749,6 +2749,22 @@ app.MapGet("/admin/api/adc-deployment-readiness", (HttpContext ctx, IProxyStateL
     { return Results.StatusCode(503); }
     var loadedHash=deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,bytes);
     if(loadedHash is null) return Results.StatusCode(503);
+    // The existing response shape is unchanged for legacy controllers.
+    // Only authenticated managed authority verification asks for this proof.
+    if(ctx.Request.Query.TryGetValue("persistence",out var requested))
+    {
+        if(requested.Count!=1||requested[0]!="1"||!adcManaged||distributedHttpPersistence is null||
+            !await distributedHttpPersistence.ProbeAuthorityAsync(proxy,ctx.RequestAborted))
+            return Results.StatusCode(503);
+        return Results.Ok(new {
+            ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
+                GatewayListenerIsolation.AnyDestinationHealthy(proxy),
+            planSha256 = loadedPlan.Fingerprint(),
+            gatewayConfigSha256 = loadedHash,
+            gatewayListenerSettingsSha256 = isolatedListeners.SettingsSha256,
+            gatewayAuthoritySha256 = distributedHttpPersistence.AuthoritySha256
+        });
+    }
     return Results.Ok(new {
         ready = !app.Lifetime.ApplicationStopping.IsCancellationRequested &&
             GatewayListenerIsolation.AnyDestinationHealthy(proxy),
