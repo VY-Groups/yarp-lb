@@ -127,7 +127,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.nuget/packages
-          key: ${{ runner.os }}-gc-nuget-v1-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/packages.lock.json', 'global.json', 'NuGet.config', 'nuget.config') }}
+          # Cache restored NuGet packages with a stable key; avoid post-job workspace hashing.
+          key: ${{ runner.os }}-gc-nuget-v1-licensed-native-10.0
           restore-keys: |
             ${{ runner.os }}-gc-nuget-v1-
       - uses: actions/setup-dotnet@v4
@@ -185,6 +186,8 @@ jobs:
             -o Acquire::http::Timeout=20 \
             -o Acquire::https::Timeout=20 \
             -o DPkg::Lock::Timeout=30
+      - name: Install pinned disposable authenticated STARTTLS fixture
+        run: python -m pip install aiosmtpd==1.4.6
       - name: Build licensed shipping engines with disposable authority
         shell: bash
         run: |
@@ -194,8 +197,16 @@ jobs:
           dotnet build tests/OfflineLicensing/OfflineLicensing.csproj -c Release -o "$root/fixture"
           dotnet "$root/fixture/OfflineLicensing.dll" --ci-engine-key "$root/keys"
           dotnet build control-center/GatewayAgent/GatewayCoreGatewayAgent.csproj -c Release -o "$root/agent" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
-          dotnet build control-center/GatewayCoreYarp.csproj -c Release -o "$root/gateway" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
-          dotnet build engines/L4/L4Proxy.csproj -c Release -o "$root/l4" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
+          dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-key "$root/release"
+          dotnet publish tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$root/verifier"
+          for row in gateway l4; do
+            if [[ $row == gateway ]]; then project=control-center/GatewayCoreYarp.csproj; else project=engines/L4/L4Proxy.csproj; fi
+            dotnet publish "$project" -c Release -o "$root/$row" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json" -p:GatewayCoreReleasePackage=true -p:GatewayCoreReleaseTrustFile="$root/release/release-trust.json" -p:GatewayCoreReleaseSourceCommit="$GITHUB_SHA" -p:UseAppHost=true
+            dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-manifest "$root/release" "$root/$row" "$GITHUB_SHA"
+          done
+          printf '%s' "$GITHUB_SHA" > "$root/source.commit"
+          sha256sum "$root/verifier/GatewayCore.ReleasePackageVerifier" | cut -d' ' -f1 > "$root/verifier.sha256"
+          sha256sum "$root/release/release-trust.json" | cut -d' ' -f1 > "$root/release.sha256"
           dotnet build control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj -c Release
           dotnet build tests/FleetQuorumAcceptance/FleetQuorumAcceptance.csproj -c Release
           image="quay.io/coreos/etcd@sha256:a9c7cc12156f4b26ca41f0b57ba5b76c45037ff6c1e47ea3d68cb7908d48a965"

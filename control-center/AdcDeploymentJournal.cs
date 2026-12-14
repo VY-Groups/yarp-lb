@@ -124,6 +124,15 @@ internal sealed class AdcDeploymentJournal
         FleetRolloutJournal.IsDigest(value.L4ConfigSha256) && FleetRolloutJournal.IsDigest(value.ApprovedRevision) &&
         FleetRolloutJournal.IsDigest(value.ManifestBytesSha256) &&
         (value.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(value.GatewayListenerSettingsSha256));
+    // Same-socket transactions may update reviewed engine configuration,
+    // but must not smuggle a raw manifest or listener-settings replacement
+    // under an unchanged normalized plan. Exact no-op remains invalid.
+    internal static bool IsReversibleChange(Snapshot before,Snapshot after) =>
+        before.PlanSha256 != after.PlanSha256 ||
+        (before.ManifestBytesSha256 == after.ManifestBytesSha256 &&
+         before.GatewayListenerSettingsSha256 == after.GatewayListenerSettingsSha256 &&
+         (before.GatewayConfigSha256 != after.GatewayConfigSha256 ||
+          before.L4ConfigSha256 != after.L4ConfigSha256));
     private static bool Confirmed(Observation? evidence, Snapshot expected) =>
         evidence is { GatewayReady: true, L4Ready: true } && evidence.Snapshot == expected;
     private static bool Terminal(Phase phase) => phase is Phase.Committed or Phase.RolledBack;
@@ -134,7 +143,7 @@ internal sealed class AdcDeploymentJournal
             value.Sequence <= 0 || !Enum.IsDefined(value.Phase) || !Valid(value.Before) || !Valid(value.After) ||
             (value.Schema==3) != (value.Before.GatewayListenerSettingsSha256 is not null) ||
             (value.Schema==3) != (value.After.GatewayListenerSettingsSha256 is not null) ||
-            value.Before.PlanSha256 == value.After.PlanSha256 ||
+            !IsReversibleChange(value.Before,value.After) ||
             value.Before.ApprovedRevision != value.After.ApprovedRevision ||
             (value.Phase == Phase.Committed ? !Confirmed(value.Evidence, value.After) :
              value.Phase == Phase.RolledBack ? !Confirmed(value.Evidence, value.Before) : value.Evidence is not null))
@@ -183,13 +192,78 @@ internal sealed class AdcDeploymentJournal
         finally { if (File.Exists(tmp)) File.Delete(tmp); }
     }
 
+    // Import only the exact durable release-bound terminal evidence from
+    // the upgrade coordinator. Caller holds the host lock and original
+    // fence until reconciliation and its remote completion are durable.
+    internal static State UpgradeBaseline(AdcUpgradeCoordinator.Receipt receipt)
+    {
+        var i=receipt.Intent;
+        var committed=receipt.Phase==AdcUpgradeCoordinator.Phase.Committed;
+        if(receipt.Schema is not (1 or 2)||(receipt.Schema==2&&!FleetRolloutJournal.IsDigest(receipt.DispatchBootIdentity))||receipt.Phase is not (AdcUpgradeCoordinator.Phase.Committed or AdcUpgradeCoordinator.Phase.RolledBack)||
+            receipt.Evidence is not {GatewayReady:true,L4Ready:true} observed||
+            observed.Source!=(committed?i.TargetSource:i.PreviousSource)||
+            observed.Configuration!=(committed?i.After:i.Before)||
+            i.PreviousSource==i.TargetSource||
+            new[]{i.PreviousSource,i.TargetSource}.Any(s=>s is not {Length:40}||s.Any(c=>c is not (>= 'a' and <= 'f' or >= '0' and <= '9'))))
+            throw new InvalidDataException("Exact release-bound terminal upgrade evidence required.");
+        var schema=i.Before.GatewayListenerSettingsSha256 is not null&&i.After.GatewayListenerSettingsSha256 is not null?3:2;
+        var state=new State(schema,i.Transaction,i.Sequence,committed?Phase.Committed:Phase.RolledBack,
+            i.Before,i.After,new(observed.Configuration,true,true));
+        Validate(state);
+        return state;
+    }
+    internal void ReconcileUpgrade(AdcUpgradeCoordinator.Receipt receipt,Action requireAuthority)
+    {
+        var next=UpgradeBaseline(receipt);
+        using var held=Lock();
+        requireAuthority();
+        var prior=ReadLocked();
+        if(prior==next)return;
+        if(prior is not null&&(!Terminal(prior.Phase)||prior.Sequence>=next.Sequence||
+            prior.Transaction==next.Transaction||prior.Evidence?.Snapshot!=next.Before))
+            throw new InvalidOperationException("Upgrade conflicts with durable deployment history.");
+        // Preserve the previous verified journal verbatim as an immutable
+        // audit checkpoint before publishing the next baseline. A retry
+        // may reuse only the same archived bytes, never overwrite them.
+        if(prior is not null)
+        {
+            var history=Path.Combine(directory,"adc-pre-upgrade-"+next.Transaction+".json");
+            CheckFile(history);
+            var bytes=File.ReadAllBytes(path);
+            if(Path.Exists(history))
+            {
+                if(!File.ReadAllBytes(history).AsSpan().SequenceEqual(bytes))
+                    throw new InvalidDataException("Prior deployment archive differs.");
+            }
+            else
+            {
+                var temp=Path.Combine(directory,".adc-history-"+Guid.NewGuid().ToString("N"));
+                try
+                {
+                    var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+                    if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+                    using(var stream=new FileStream(temp,options)){stream.Write(bytes);stream.Flush(true);}
+                    CheckFile(temp);requireAuthority();
+                    AdcDurablePublication.Publish(temp,history,overwrite:false);
+                    CheckFile(history);
+                    if(!File.ReadAllBytes(history).AsSpan().SequenceEqual(bytes))
+                        throw new InvalidDataException("Prior deployment archive readback differs.");
+                }
+                finally{if(File.Exists(temp))File.Delete(temp);}
+            }
+        }
+        requireAuthority();
+        WriteLocked(next);
+        if(ReadLocked()!=next)throw new InvalidDataException("Reconciled upgrade history differs.");
+    }
+
     // Begin pins both exact configuration identities and the approved route
     // revision before any side effect. A legacy migration cannot use this path.
     internal State Begin(string transaction, long sequence, AdcListenerPlan current, AdcListenerPlan candidate,
         IEnumerable<string> approvedRouteReferences, Snapshot before, Snapshot after)
     {
         var receipt = candidate.DescribeTransition(current, approvedRouteReferences);
-        if (!receipt.RollbackPlanCompatible || !receipt.RequiresServiceRestart ||
+        if (!receipt.RollbackPlanCompatible || !IsReversibleChange(before,after) ||
             receipt.ActivePlanSha256 != before.PlanSha256 || receipt.CandidatePlanSha256 != after.PlanSha256)
             throw new InvalidDataException("Deployment snapshots do not match a reversible listener transition.");
         var next = new State(before.GatewayListenerSettingsSha256 is null ? 2 : 3,

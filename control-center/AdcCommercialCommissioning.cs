@@ -70,6 +70,7 @@ internal static class AdcCommercialCommissioning
             throw new InvalidOperationException("Active site-bound controller ADC entitlement required.");
         return license.FleetScope();
     }
+
     private static void RequireControllerAllocation(VerifiedLicense candidate)
     {
         if(candidate.Validity!=LicenseValidity.Active||candidate.SiteId is null||
@@ -166,9 +167,7 @@ internal static class AdcCommercialCommissioning
                 {
                     RequireDigest(bytes,pin);
                     using var license=OpenLicense();
-                    // Validate all controller requirements before OfflineLicenseStore
-                    // commits the candidate state. A rejected allocation must leave
-                    // an existing valid controller license byte-for-byte intact.
+                    // Validate entitlement and site binding before the license state is published.
                     license.Import(bytes,false,RequireControllerAllocation);
                     _=Scope(license);
                 }
@@ -177,6 +176,10 @@ internal static class AdcCommercialCommissioning
                 break;
             case ["--adc-controller","quorum-import",var pin]:
                 ImportQuorum(pin);
+                break;
+            case ["--adc-controller","license-scope"]:
+                using(var license=OpenLicense())
+                    Console.WriteLine("ADC_CONTROLLER_LICENSE_SCOPE "+Scope(license));
                 break;
             case ["--adc-controller","verify"]:
                 using(var license=OpenLicense())
@@ -187,7 +190,68 @@ internal static class AdcCommercialCommissioning
                 }
                 Console.WriteLine("ADC_CONTROLLER_AUTHORITY_VERIFIED");
                 break;
-            case ["--adc-controller","deploy" or "recover" or "verify-identities",var policy,var digest]:
+            case ["--adc-controller","complete-initial-install",var installPolicy,var installDigest]:
+                AdcInitialTiming.Mark("controller-authority");
+                var activationWatch=System.Diagnostics.Stopwatch.StartNew();
+                using(var license=OpenLicense())
+                using(var quorum=OpenQuorum(Scope(license),true))
+                {
+                    AdcInitialTiming.Mark("controller-activation");
+                    // Reserve time for fenced rollback before the outer
+                    // Windows supervisor's hard deadline. This is cooperative
+                    // at stage boundaries, not cancellation of a mutation.
+                    var activated=AdcShippingOperator.Run(["--adc-deploy","activate",installPolicy,installDigest],quorum,requireProvisioned:true,
+                        activationMayProceed:OperatingSystem.IsWindows()?()=>activationWatch.Elapsed<TimeSpan.FromSeconds(360):null);
+                    if(activated!=0)return activated;
+                    AdcInitialTiming.Mark("boot-license-recheck");
+                    if(Scope(license)!=quorum.Scope)
+                        throw new InvalidOperationException("Initial install licensed scope changed.");
+                    AdcInitialTiming.Mark("controller-boot");
+                    return AdcShippingOperator.Run(["--adc-deploy","enable-boot",installPolicy,installDigest],quorum,requireProvisioned:true);
+                }
+            // Foreground periodic collector under the permanent controller
+            // identity. Each sample reopens the licensed authority and pinned
+            // policy. No cached entitlement or automatic login on expiry.
+            case ["--adc-controller","health-watch",var watchPolicy,var watchDigest]:
+                using(var stop=new CancellationTokenSource())
+                {
+                    ConsoleCancelEventHandler cancel=(_,e)=>{e.Cancel=true;stop.Cancel();};
+                    Console.CancelKeyPress+=cancel;
+                    try
+                    {
+                        while(!stop.IsCancellationRequested)
+                        {
+                            try
+                            {
+                                using var license=OpenLicense();
+                                using var quorum=OpenQuorum(Scope(license),false);
+                                if(AdcShippingOperator.Run(["--adc-deploy","health",watchPolicy,watchDigest],quorum,requireProvisioned:true)!=0)
+                                    Console.Error.WriteLine("ADC_HEALTH_SAMPLE_REFUSED");
+                            }
+                            catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or
+                                InvalidOperationException or JsonException or CryptographicException or ArgumentException or
+                                System.ComponentModel.Win32Exception or TimeoutException)
+                            {Console.Error.WriteLine("ADC_HEALTH_SAMPLE_REFUSED "+e.GetType().Name);}
+                            if(stop.Token.WaitHandle.WaitOne(TimeSpan.FromSeconds(5)))break;
+                        }
+                    }
+                    finally{Console.CancelKeyPress-=cancel;}
+                }
+                break;
+            case ["--adc-controller","health",var healthPolicy,var healthDigest]:
+                using(var license=OpenLicense())
+                using(var quorum=OpenQuorum(Scope(license),false))
+                    return AdcShippingOperator.Run(["--adc-deploy","health",healthPolicy,healthDigest],quorum,requireProvisioned:true);
+            case ["--adc-controller","prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot",var upgradePolicy,var upgradePin]:
+                using(var license=OpenLicense())
+                using(var quorum=OpenQuorum(Scope(license),true))
+                    return AdcShippingOperator.Run(["--adc-deploy",args[1],upgradePolicy,upgradePin],quorum,
+                        requireProvisioned:true,requireLicense:()=>
+                        {
+                            if(Scope(license)!=quorum.Scope)
+                                throw new InvalidOperationException("Original upgrade licensed scope changed.");
+                        });
+            case ["--adc-controller","deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration",var policy,var digest]:
                 using(var license=OpenLicense())
                 using(var quorum=OpenQuorum(Scope(license),true))
                     return AdcShippingOperator.Run(["--adc-deploy",args[1],policy,digest],quorum,requireProvisioned:true);

@@ -17,6 +17,19 @@ internal static class AdcHostApprovalTests
         else Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
         try
         {
+            if(OperatingSystem.IsWindows())
+            {
+                var inherited=Path.Combine(dir,"inherited-worker");
+                Directory.CreateDirectory(inherited);
+                bool refused=false;
+                try{AdcHostApproval.PrivateDirectory(inherited);}
+                catch(InvalidOperationException){refused=true;}
+                if(!refused)throw new InvalidOperationException("FAIL: inherited detached worker ACL accepted");
+                var worker=Path.Combine(dir,"protected-worker");
+                WindowsStateProtection.CreateNewOfflinePrivateDirectory(worker);
+                AdcHostApproval.PrivateDirectory(worker);
+                Console.WriteLine("ADC_WINDOWS_DETACHED_ROOT_ACL_REGRESSION_PASS");
+            }
             var path=Path.Combine(dir,"approval.json");
             var revision=new string('A',64);
             var rows=new AdcListenerPlan.Entry[]{
@@ -71,6 +84,19 @@ internal static class AdcHostApprovalTests
             }
             policy.RequireOperation("node1",tx,1);
             Console.WriteLine("PASS: original protected approval remains valid");
+            var unchangedPlan=approval with { After=before.Identity with { L4ConfigSha256=new string('F',64) } };
+            var objectBytes=JsonSerializer.SerializeToUtf8Bytes(unchangedPlan,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            File.WriteAllBytes(path,objectBytes);
+            var objectPolicy=new AdcHostApproval(path,Convert.ToHexString(SHA256.HashData(objectBytes)));
+            objectPolicy.RequireOperation("node1",tx,1);
+            objectPolicy.RequireBundle(before);
+            var disguised=unchangedPlan with { After=unchangedPlan.After with { ManifestBytesSha256=new string('F',64) } };
+            var disguisedBytes=JsonSerializer.SerializeToUtf8Bytes(disguised,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+            File.WriteAllBytes(path,disguisedBytes);
+            Reject(()=>new AdcHostApproval(path,Convert.ToHexString(SHA256.HashData(disguisedBytes))),
+                "same-socket approval refuses manifest substitution");
+            Console.WriteLine("PASS: independently pinned same-socket engine update");
+
         }
         finally{Directory.Delete(root,true);}
     }
