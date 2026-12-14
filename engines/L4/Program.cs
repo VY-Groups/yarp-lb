@@ -17,6 +17,15 @@ if(args.Length>0&&args[0]=="--adc-role-license")
     try{return AdcRoleLicense.Run(args,"l4");}
     catch(Exception ex){Console.Error.WriteLine("ADC role licensing refused: "+ex.GetType().Name);return 78;}
 }
+if(args.Length>0&&args[0]=="--adc-role-health")
+{
+    try
+    {
+        if(args.Length!=2)throw new InvalidDataException("Expected licensed health scope.");
+        return AdcRoleLicense.ReadL4Health(args[1]);
+    }
+    catch(Exception ex){Console.Error.WriteLine("ADC role health refused: "+ex.GetType().Name);return 78;}
+}
 if(EngineLicenseGate.Command(args,out var licenseExit))return licenseExit;
 var managedScope=AdcRoleLicense.RequireManagedL4(args);
 using var engineLicense=EngineLicenseGate.Start("l4");
@@ -31,7 +40,9 @@ if (args.Length != 1 || !File.Exists(args[0]))
 }
 using var stop = new CancellationTokenSource();
 await using var windowsService = await WindowsL4ServiceHost.StartIfServiceAsync(stop);
-var config = JsonSerializer.Deserialize<L4Config>(File.ReadAllText(args[0]), new JsonSerializerOptions
+var configBytes = File.ReadAllBytes(args[0]);
+using var configText = new StreamReader(new MemoryStream(configBytes), detectEncodingFromByteOrderMarks: true);
+var config = JsonSerializer.Deserialize<L4Config>(configText.ReadToEnd(), new JsonSerializerOptions
 {
     PropertyNameCaseInsensitive = true
 }) ?? throw new InvalidDataException("Missing L4 config");
@@ -112,11 +123,20 @@ async Task WatchEntitlement()
 #endif
 var activeTcp = new ConcurrentDictionary<long, Task>();
 long nextTcp = 0;
+L4ProbeEvidence? health = null;
+#if GATEWAYCORE_COMMERCIAL
+// Keep this diagnostic inside the already validated role-private state.
+// Neither the Gateway role nor an unauthenticated network caller can read it.
+if (managedScope is not null)
+    health = new L4ProbeEvidence(Path.GetDirectoryName(AdcRoleLicense.DirectoryFor("l4"))!,
+        Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(configBytes)), config);
+#endif
 var loops = new List<Task>();
 foreach (var tcp in config.Tcp)
     loops.Add(RunTcp(tcp, reserved.Tcp[tcp.Name], stop.Token));
 foreach (var udp in config.Udp)
     loops.Add(RunUdp(udp, reserved.Udp[udp.Name], stop.Token));
+var healthPublisher = health?.Publish(stop.Token) ?? Task.CompletedTask;
 try
 {
     // A listener can fail during bind or later while other listeners are
@@ -142,6 +162,8 @@ finally
         await Task.WhenAny(all, Task.Delay(TimeSpan.FromSeconds(2)));
     }
     if (all.IsCompleted) await all;
+    stop.Cancel();
+    await healthPublisher;
 #if GATEWAYCORE_COMMERCIAL
     stop.Cancel();
     await licenseWatch;
@@ -230,6 +252,8 @@ async Task ProbeTcpTargets(L4Listener cfg, TcpTarget[] targets, CancellationToke
                 var previous = Interlocked.Exchange(ref target.Healthy, healthy);
                 if (cfg.BalancingPolicy == "PrimaryBackup" && previous != healthy)
                     Console.WriteLine($"L4_TCP_HEALTH {cfg.Name} {target.Backend.Host}:{target.Backend.Port} healthy={healthy == 1}");
+                if (!token.IsCancellationRequested)
+                    health?.Observe("TCP", cfg.Name, Array.IndexOf(targets, target), healthy == 1);
             }
             await Task.Delay(TimeSpan.FromSeconds(cfg.ProbeIntervalSeconds), token);
         }
@@ -484,7 +508,7 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
         try { await probes; } catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
     }
 }
-static async Task ProbeUdpTargets(L4Listener cfg, UdpTarget[] targets, CancellationToken token)
+async Task ProbeUdpTargets(L4Listener cfg, UdpTarget[] targets, CancellationToken token)
 {
     if (cfg.UdpProbePayload is null || cfg.UdpProbeExpectedResponse is null) return;
     var payload = Encoding.UTF8.GetBytes(cfg.UdpProbePayload);
@@ -508,6 +532,8 @@ static async Task ProbeUdpTargets(L4Listener cfg, UdpTarget[] targets, Cancellat
                     healthy = response.Buffer.AsSpan().SequenceEqual(expected);
                 }
                 catch (Exception ex) when (ex is SocketException or OperationCanceledException or ObjectDisposedException) { }
+                if (!token.IsCancellationRequested)
+                    health?.Observe("UDP", cfg.Name, Array.IndexOf(targets, target), healthy);
                 var previous = Interlocked.Exchange(ref target.Healthy, healthy ? 1 : 0);
                 if (previous != (healthy ? 1 : 0))
                     Console.WriteLine($"L4_UDP_HEALTH {cfg.Name} {target.Backend.Host}:{target.Backend.Port} healthy={healthy}");
@@ -554,6 +580,95 @@ sealed record L4Backend(string Host, int Port)
     public int Priority { get; init; } = 0;
     public bool DrainNewConnections { get; init; }
 }
+// Diagnostic only. The availability-first forwarding policy is unchanged.
+// A heartbeat is not a new probe result; every result has its own timestamp.
+sealed class L4ProbeEvidence
+{
+    private sealed record Row(string Protocol, string Listener, int MemberIndex,
+        string Host, int Port, int Weight, string Status, DateTimeOffset? ObservedUtc);
+    private readonly ConcurrentDictionary<(string Protocol, string Listener, int Index),Row> rows = new();
+    private readonly string directory;
+    private readonly string configSha256;
+    private readonly string instance = Guid.NewGuid().ToString("N");
+
+    public L4ProbeEvidence(string directory, string configSha256, L4Config config)
+    {
+        this.directory = directory;
+        this.configSha256 = configSha256;
+        foreach (var (protocol, listeners) in new[] { ("TCP", config.Tcp), ("UDP", config.Udp) })
+            foreach (var listener in listeners)
+                for (var index = 0; index < listener.Backends.Length; index++)
+                {
+                    var backend = listener.Backends[index];
+                    var status = backend.DrainNewConnections ? "draining" :
+                        protocol == "UDP" && listener.UdpProbePayload is null ? "not-configured" : "unknown";
+                    rows[(protocol, listener.Name, index)] = new(protocol, listener.Name, index,
+                        backend.Host, backend.Port, backend.Weight, status, null);
+                }
+    }
+
+    public void Observe(string protocol, string listener, int index, bool healthy)
+    {
+        var key = (protocol, listener, index);
+        if (rows.TryGetValue(key, out var previous))
+            rows[key] = previous with { Status = healthy ? "healthy" : "unhealthy", ObservedUtc = DateTimeOffset.UtcNow };
+    }
+
+    public async Task Publish(CancellationToken token)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(2));
+        var failed = false;
+        try
+        {
+            do
+            {
+                try
+                {
+                    Write(true);
+                    failed = false;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    if (!failed) Console.Error.WriteLine("L4_HEALTH_EVIDENCE_UNAVAILABLE");
+                    failed = true;
+                }
+            } while (await timer.WaitForNextTickAsync(token));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        finally
+        {
+            try { Write(false); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            { if (!failed) Console.Error.WriteLine("L4_HEALTH_EVIDENCE_UNAVAILABLE"); }
+        }
+    }
+
+    private void Write(bool running)
+    {
+        var path = Path.Combine(directory, "l4-health.json");
+        var temporary = Path.Combine(directory, ".l4-health-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+            if (OperatingSystem.IsLinux()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            using (var output = new FileStream(temporary, options))
+            {
+                JsonSerializer.Serialize(output, new
+                {
+                    schema = 1, configSha256, instance, processId = Environment.ProcessId, running,
+                    publishedUtc = DateTimeOffset.UtcNow,
+                    members = rows.Values.OrderBy(x => x.Protocol, StringComparer.Ordinal)
+                        .ThenBy(x => x.Listener, StringComparer.Ordinal).ThenBy(x => x.MemberIndex).ToArray()
+                }, new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                output.Flush(true);
+            }
+            // Replace the directory entry, never open a previous snapshot for writing.
+            File.Move(temporary, path, true);
+        }
+        finally { File.Delete(temporary); }
+    }
+}
+
 sealed class TcpTarget
 {
     public TcpTarget(L4Backend backend) => Backend = backend;

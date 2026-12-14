@@ -1,5 +1,5 @@
 type Obj = Record<string, any>;
-type State = {name:string;gateway:string;time:string;routes:Obj;clusters:Obj;disabled:Obj;monitorProfiles?:Obj;realServers?:Obj;serviceGroups?:Obj;mode:string;telemetry:string;revision:string};
+type State = {name:string;gateway:string;time:string;routes:Obj;clusters:Obj;disabled:Obj;monitorProfiles?:Obj;realServers?:Obj;serviceGroups?:Obj;crossEngineBindings?:Obj;mode:string;telemetry:string;revision:string};
 let data:State = {name:'GatewayCore',gateway:'unknown',time:'',routes:{},clusters:{},disabled:{},mode:'Local testing',telemetry:'',revision:''};
 let viewHistory:string[]=[];let lastRenderedView='setup';let restoringNavigation=false;
 function navigateBack(){if(viewHistory.length){restoringNavigation=true;view=viewHistory.pop()!;render()}else if(view!=='setup'){restoringNavigation=true;view='setup';render()}}
@@ -654,6 +654,204 @@ function unlinkServiceGroup(id: string) {
     delete group.Metadata['ADC.ServiceGroupTemplate'];
     edit();
 }
+function changeCrossEngineBinding(bindings: Obj, id: string, clusterId: string, protocol: string, remove: boolean) {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id))
+        throw Error('Listener ID must contain 1–64 letters, digits, underscores or hyphens.');
+    const next = { ...bindings };
+    if (remove) {
+        if (!Object.prototype.hasOwnProperty.call(next, id))
+            throw Error('Select an existing binding to unlink.');
+        delete next[id];
+        return next;
+    }
+    if (protocol !== 'TCP' && protocol !== 'UDP')
+        throw Error('Select TCP or UDP.');
+    const groupId = Object.prototype.hasOwnProperty.call(data.clusters, clusterId) ? data.clusters[clusterId].Metadata?.['ADC.ServiceGroupTemplate'] : undefined;
+    const group = groupId && Object.prototype.hasOwnProperty.call(data.serviceGroups || {}, groupId) ? data.serviceGroups?.[groupId] : undefined;
+    if (!group || !['RoundRobin', 'WeightedRoundRobin'].includes(group.Policy) || keys(group.Members).length < 1 || keys(group.Members).length > 16 || keys(group.Members).some((key) => group.Members[key].TrafficRole !== 'primary'))
+        throw Error('Select a linked backend group with a compatible primary-member template.');
+    if (keys(data.disabled).some((key) => key.startsWith(clusterId + '::')))
+        throw Error('Shared groups cannot have disabled HTTP members.');
+    if (keys(next).some((key) => key !== id && key.toLowerCase() === id.toLowerCase()) || (!Object.prototype.hasOwnProperty.call(next, id) && keys(next).length >= 20))
+        throw Error('Use a unique listener ID; at most 20 bindings are supported.');
+    Object.defineProperty(next, id, { value: { Cluster: clusterId, ServiceGroup: groupId, Protocol: protocol }, enumerable: true, writable: true, configurable: true });
+    return next;
+}
+function wireCrossEngineEditor(form: HTMLFormElement) {
+    const storage = $('cross-engine-bindings') as HTMLTextAreaElement;
+    const select = $('cross-engine-existing') as HTMLSelectElement;
+    const id = $('cross-engine-id') as HTMLInputElement;
+    const cluster = $('cross-engine-cluster') as HTMLSelectElement;
+    const protocol = $('cross-engine-protocol') as HTMLSelectElement;
+    const l4 = $('cross-engine-l4') as HTMLTextAreaElement;
+    const file = $('cross-engine-file') as HTMLInputElement;
+    const result = $('cross-engine-result');
+    const generation = authGeneration;
+    const invalidate = () => {
+        result.textContent = 'Draft changed. Validate again before exporting.';
+    };
+    const refresh = () => {
+        const bindings = JSON.parse(storage.value);
+        select.innerHTML = '<option value="">New binding</option>' + keys(bindings).map((key) => '<option value="' + esc(key) + '">' + esc(key) + '</option>').join('');
+        $('cross-engine-draft-rows').textContent = keys(bindings).map((key) => key + ' · ' + bindings[key].Protocol + ' · ' + bindings[key].Cluster).join('; ') || 'No bindings in draft';
+    };
+    select.onchange = () => {
+        const bindings = JSON.parse(storage.value);
+        const row = Object.prototype.hasOwnProperty.call(bindings, select.value) ? bindings[select.value] : null;
+        id.value = row ? select.value : '';
+        cluster.value = row ? row.Cluster : '';
+        protocol.value = row ? row.Protocol : 'TCP';
+    };
+    $('cross-engine-upsert').onclick = () => {
+        try {
+            const bindings = JSON.parse(storage.value);
+            if (select.value && select.value !== id.value)
+                throw Error('Unlink the old listener before renaming a binding.');
+            storage.value = JSON.stringify(changeCrossEngineBinding(bindings, id.value, cluster.value, protocol.value, false));
+            refresh();
+            select.value = id.value;
+            invalidate();
+        }
+        catch (error) {
+            result.textContent = String(error);
+        }
+    };
+    $('cross-engine-unlink').onclick = () => {
+        try {
+            storage.value = JSON.stringify(changeCrossEngineBinding(JSON.parse(storage.value), select.value, '', '', true));
+            refresh();
+            id.value = '';
+            invalidate();
+        }
+        catch (error) {
+            result.textContent = String(error);
+        }
+    };
+    l4.oninput = invalidate;
+    file.onchange = async () => {
+        const chosen = file.files?.[0];
+        if (!chosen)
+            return;
+        try {
+            if (chosen.size > 524288)
+                throw Error('L4 snapshot exceeds the 512 KiB limit.');
+            const content = await chosen.text();
+            if (generation !== authGeneration || !form.isConnected || file.files?.[0] !== chosen)
+                return;
+            const snapshot = JSON.parse(content);
+            if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot))
+                throw Error('Expected an L4 configuration object.');
+            l4.value = JSON.stringify(snapshot);
+            invalidate();
+        }
+        catch (error) {
+            if (generation === authGeneration && form.isConnected)
+                result.textContent = String(error);
+        }
+    };
+    refresh();
+}
+function crossEnginePanel() {
+    const bindings = data.crossEngineBindings || {};
+    const rows = keys(bindings).map(id => {
+        const row = bindings[id];
+        return `<tr><td>${esc(id)}</td><td>${esc(row.Protocol)}</td><td>${esc(row.Cluster)}</td><td>${esc(row.ServiceGroup)}</td><td><span class="subtle">See controller snapshot below</span></td></tr>`;
+    }).join('');
+    const editor = currentRole === 'Viewer' ? '' : `<form id="cross-engine-draft"><p class="subtle">Create, update or unlink listener bindings in this unsigned draft. Import the matching L4 snapshot from the authorized host. Only loopback drafts are supported; do not import secrets.</p><label>Existing draft binding<select id="cross-engine-existing"></select></label><label>Listener ID<input id="cross-engine-id" maxlength="64"></label><label>Protocol<select id="cross-engine-protocol"><option>TCP</option><option>UDP</option></select></label><label>Linked HTTP backend group<select id="cross-engine-cluster"><option value="">Choose group</option>${keys(data.clusters).filter((key) => data.clusters[key].Metadata?.['ADC.ServiceGroupTemplate']).map((key) => `<option value="${esc(key)}">${esc(key)}</option>`).join('')}</select></label><button type="button" id="cross-engine-upsert" class="small-btn">Add / update binding</button> <button type="button" id="cross-engine-unlink" class="ghost">Unlink selected binding</button><p id="cross-engine-draft-rows" class="subtle"></p><textarea id="cross-engine-bindings" hidden></textarea><label>Import L4 snapshot<input id="cross-engine-file" type="file" accept=".json,application/json"></label><details><summary>Advanced: inspect or paste L4 snapshot</summary><label>Matching L4 configuration JSON<textarea id="cross-engine-l4" rows="10" spellcheck="false"></textarea></label></details><button type="submit" class="small-btn">Validate and export shared-object draft</button><div id="cross-engine-result" role="status"></div></form>`;
+    return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div><p><button type="button" class="small-btn" id="cross-engine-health-refresh">Refresh verified controller health</button></p><pre id="cross-engine-health-output" role="status" class="subtle">No runtime snapshot loaded.</pre>${editor}</div>`;
+}
+function wireCrossEnginePanel() {
+    const healthButton = document.getElementById('cross-engine-health-refresh');
+    const healthOutput = document.getElementById('cross-engine-health-output');
+    if (healthButton && healthOutput) {
+        const generation = authGeneration;
+        let busy = false;
+        const refresh = async () => {
+            if (busy || generation !== authGeneration || !healthOutput.isConnected)
+                return;
+            busy = true;
+            try {
+                const reply = await api('/admin/api/adc-runtime-health');
+                if (generation !== authGeneration || !healthOutput.isConnected)
+                    return;
+                if (!reply.available || !reply.snapshot) {
+                    healthOutput.textContent = String(reply.reason || 'Controller health unavailable.');
+                    return;
+                }
+                const snapshot = reply.snapshot;
+                const members = Array.isArray(reply.sharedMembers) ? reply.sharedMembers : [];
+                healthOutput.textContent = ['L4 controller snapshot: ' + String(snapshot.observedUtc), 'L7 runtime snapshot: ' + String(reply.l7ObservedUtc || 'unknown'), 'Shared member states (independent probes):', ...members.map((row: Obj) => [row.protocol, row.listener, row.host + ':' + row.port, 'L4: ' + row.l4Status, 'L7 active: ' + row.l7ActiveHealth, 'L7 passive: ' + row.l7PassiveHealth, row.l4ObservedUtc || 'no L4 observation'].join(' · ')), ...(members.length ? [] : ['No linked member evidence.'])].join('\n');
+            }
+            catch {
+                if (generation === authGeneration && healthOutput.isConnected)
+                    healthOutput.textContent = 'Verified controller health unavailable.';
+            }
+            finally {
+                busy = false;
+            }
+        };
+        healthButton.onclick = () => { void refresh(); };
+        const poll = () => {
+            if (generation !== authGeneration || !healthOutput.isConnected)
+                return;
+            void refresh().finally(() => {
+                if (generation === authGeneration && healthOutput.isConnected)
+                    setTimeout(poll, 5000);
+            });
+        };
+        poll();
+    }
+    const form = document.getElementById('cross-engine-draft') as HTMLFormElement | null;
+    if (!form)
+        return;
+    ($('cross-engine-bindings') as HTMLTextAreaElement).value = JSON.stringify(data.crossEngineBindings || {}, null, 2);
+    wireCrossEngineEditor(form);
+    const generation = authGeneration;
+    const result = $('cross-engine-result');
+    form.onsubmit = async event => {
+        event.preventDefault();
+        const submit = form.querySelector('button[type="submit"]') as HTMLButtonElement;
+        if (submit.disabled)
+            return;
+        submit.disabled = true;
+        result.textContent = 'Validating both object snapshots…';
+        try {
+            const bindings = JSON.parse(($('cross-engine-bindings') as HTMLTextAreaElement).value);
+            const l4 = JSON.parse(($('cross-engine-l4') as HTMLTextAreaElement).value);
+            const draftFingerprint = JSON.stringify([($('cross-engine-bindings') as HTMLTextAreaElement).value, ($('cross-engine-l4') as HTMLTextAreaElement).value]);
+            const reply = await api('/admin/api/specialist/cross-engine-draft', 'POST', { revision: data.revision,
+                payload: { routes: data.routes, clusters: data.clusters, disabled: data.disabled, monitorProfiles: data.monitorProfiles || {},
+                    realServers: data.realServers || {}, serviceGroups: data.serviceGroups || {}, crossEngineBindings: bindings }, l4 });
+            if (generation !== authGeneration || !form.isConnected || draftFingerprint !== JSON.stringify([($('cross-engine-bindings') as HTMLTextAreaElement).value, ($('cross-engine-l4') as HTMLTextAreaElement).value]))
+                return;
+            if (reply.status !== 'unsigned-draft-only' || reply.deploymentReady !== false || typeof reply.json !== 'string' || !/^[A-F0-9]{64}$/.test(reply.sha256) || reply.byteLength !== new TextEncoder().encode(reply.json).length)
+                throw Error('Candidate response could not be verified');
+            result.textContent = 'Validated unsigned review draft. SHA-256: ' + reply.sha256 + '. Not signed or deployed.';
+            const download = document.createElement('button');
+            download.type = 'button';
+            download.className = 'ghost';
+            download.textContent = 'Download cross-engine review JSON';
+            download.onclick = () => {
+                const url = URL.createObjectURL(new Blob([reply.json], { type: 'application/json' }));
+                const link = document.createElement('a');
+                link.href = url;
+                link.download = 'adc-cross-engine-unsigned.json';
+                document.body.append(link);
+                link.click();
+                link.remove();
+                setTimeout(() => URL.revokeObjectURL(url), 1000);
+            };
+            result.append(download);
+        }
+        catch (e) {
+            if (generation === authGeneration && form.isConnected)
+                result.textContent = String(e);
+        }
+        finally {
+            submit.disabled = false;
+        }
+    };
+}
 function serviceGroupPanel() {
     const templates = data.serviceGroups || {};
     const rows = keys(templates).map(id => {
@@ -695,7 +893,7 @@ function editSecurePersistence(id: string) {
         edit();
     });
 }
-function clusters(){const rows=keys(data.clusters).map(id=>{const c=data.clusters[id];const active=!!c.HealthCheck?.Active?.Enabled,passive=!!c.HealthCheck?.Passive?.Enabled;const health=active&&passive?'<span class="chip good">Active + passive</span>':active?'<span class="chip good">Active</span>':passive?'<span class="chip warn">Passive only</span>':'<span class="chip">Disabled</span>';return `<tr><td><b>${esc(id)}</b></td><td>${esc(c.LoadBalancingPolicy||'Default')}</td><td>${keys(c.Destinations||{}).length}</td><td>${health}${c.Metadata?.[monitorSourceKey]?`<div class="subtle">Linked to ${esc(c.Metadata[monitorSourceKey])}</div>`:""}</td><td>${actionBtn('Edit','cluster-edit',id)} ${currentRole==='Viewer'?'':actionBtn('Health monitor','monitor-edit',id)+' '+actionBtn('Reuse monitor','monitor-copy',id)+' '+actionBtn('Assign profile','profile-assign',id)+' '+actionBtn('Persistence','persistence-edit',id)+(c.Metadata?.[monitorSourceKey]?' '+actionBtn('Unlink monitor','monitor-unlink',id):'')} ${c.Metadata?.['ADC.ServiceGroupTemplate']?`<div class="subtle">Linked template: ${esc(c.Metadata['ADC.ServiceGroupTemplate'])}</div>${currentRole==='Viewer'?'':actionBtn('Synchronize linked group','group-sync',id)+' '+actionBtn('Unlink group','group-unlink',id)}`:''} ${actionBtn('Advanced','cluster-advanced',id)} ${actionBtn('Delete','cluster-delete',id,'danger-btn mini')}</td></tr>`}).join('');return `<div class="toolbar"><div><h2>Backend groups (clusters)</h2><p class="subtle">A group contains the servers for one application and defines traffic distribution. Use the policy guide below.</p></div>${actionBtn('+ Add cluster','cluster-add','')}</div><div class="tablewrap"><table><thead><tr><th>Cluster</th><th>Policy</th><th>Active backends</th><th>Health checks</th><th>Actions</th></tr></thead><tbody>${rows||'<tr><td colspan="5" class="empty">No clusters configured</td></tr>'}</tbody></table></div>${policyReference()}${monitorRegistryPanel()}${serviceGroupPanel()}`}
+function clusters(){const rows=keys(data.clusters).map(id=>{const c=data.clusters[id];const active=!!c.HealthCheck?.Active?.Enabled,passive=!!c.HealthCheck?.Passive?.Enabled;const health=active&&passive?'<span class="chip good">Active + passive</span>':active?'<span class="chip good">Active</span>':passive?'<span class="chip warn">Passive only</span>':'<span class="chip">Disabled</span>';return `<tr><td><b>${esc(id)}</b></td><td>${esc(c.LoadBalancingPolicy||'Default')}</td><td>${keys(c.Destinations||{}).length}</td><td>${health}${c.Metadata?.[monitorSourceKey]?`<div class="subtle">Linked to ${esc(c.Metadata[monitorSourceKey])}</div>`:""}</td><td>${actionBtn('Edit','cluster-edit',id)} ${currentRole==='Viewer'?'':actionBtn('Health monitor','monitor-edit',id)+' '+actionBtn('Reuse monitor','monitor-copy',id)+' '+actionBtn('Assign profile','profile-assign',id)+' '+actionBtn('Persistence','persistence-edit',id)+(c.Metadata?.[monitorSourceKey]?' '+actionBtn('Unlink monitor','monitor-unlink',id):'')} ${c.Metadata?.['ADC.ServiceGroupTemplate']?`<div class="subtle">Linked template: ${esc(c.Metadata['ADC.ServiceGroupTemplate'])}</div>${currentRole==='Viewer'?'':actionBtn('Synchronize linked group','group-sync',id)+' '+actionBtn('Unlink group','group-unlink',id)}`:''} ${actionBtn('Advanced','cluster-advanced',id)} ${actionBtn('Delete','cluster-delete',id,'danger-btn mini')}</td></tr>`}).join('');return `<div class="toolbar"><div><h2>Backend groups (clusters)</h2><p class="subtle">A group contains the servers for one application and defines traffic distribution. Use the policy guide below.</p></div>${actionBtn('+ Add cluster','cluster-add','')}</div><div class="tablewrap"><table><thead><tr><th>Cluster</th><th>Policy</th><th>Active backends</th><th>Health checks</th><th>Actions</th></tr></thead><tbody>${rows||'<tr><td colspan="5" class="empty">No clusters configured</td></tr>'}</tbody></table></div>${policyReference()}${monitorRegistryPanel()}${serviceGroupPanel()}${crossEnginePanel()}`}
 function validCatalogOrigin(value: string) {
     try {
         const uri = new URL(value);
@@ -1355,7 +1553,7 @@ function render(){
  restoringNavigation=false;
  $('page-back').hidden=view==='setup'&&viewHistory.length===0;
  const names:Obj={guide:'User guide',organization:'Organization profile',setup:'Setup Center · 0.1',onboarding:'Architecture & setup',overview:'Overview',adcmap:'ADC service map',routes:'Routing rules',clusters:'Backend clusters',backends:'Backend management',health:'Health and diagnostics',backups:'Backups and audit',inventory:'Infrastructure inventory',users:'Administrators and roles',mail:'Mail & OTP',directory:'Active Directory (LDAPS)',approvals:'Change approvals',metrics:'Gateway metrics',fleet:'Gateway fleet',capabilities:'YARP capabilities',featurematrix:'Traffic Engine & platform modules',peers:'Peer synchronization',tls:'Certificates & TLS',waf:'WAF policy workflow',gslb:'DNS & GSLB workflow'};$('page-title').textContent=names[view];contextualHelp();$('page-subtitle').textContent=dirty?'Unsaved configuration changes — submit for approval':'Choose a task or open the user guide';$('gateway-pill').textContent=gatewayReadyLabel;$('gateway-pill').className=gatewayReadyWarn?'pill warn':'pill';$('save').textContent=dirty?'Submit for approval':'Submit for approval';document.querySelectorAll<HTMLButtonElement>('.nav').forEach(n=>{const selected=n.dataset.view===view;n.classList.toggle('active',selected);if(selected)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current')});const pages:Obj={overview,adcmap:adcServiceMap,routes,clusters,backends,health,capabilities,guide};updateTopologyNavigation();if(view==='organization')void organizationPage();else if(view==='featurematrix')void featureMatrix();else if(view==='tls')void certificatePage();else if(view==='waf'||view==='gslb'){$('content').innerHTML=modulePage(view);wireSpecialistDraft(view)}else if(view==='setup')void setupPage();else if(view==='onboarding')$('content').innerHTML=topologyPage();else if(view==='approvals')void approvals();else if(view==='metrics')void metrics();
-    else if (view === 'peers') void peerSyncPage();else if(view==='backups')void backups();else if(view==='inventory')void inventory();else if(view==='fleet')void fleet();else if(view==='users')void users();else if(view==='mail')void mailPage();else if(view==='directory')void directoryPage();else {$('content').innerHTML=pages[view]();if(view==='guide')wireGuide();if(view==='adcmap'||view==='overview')wireAdcMap();}}
+    else if (view === 'peers') void peerSyncPage();else if(view==='backups')void backups();else if(view==='inventory')void inventory();else if(view==='fleet')void fleet();else if(view==='users')void users();else if(view==='mail')void mailPage();else if(view==='directory')void directoryPage();else {$('content').innerHTML=pages[view]();if(view==='guide')wireGuide();if(view==='clusters')wireCrossEnginePanel();if(view==='adcmap'||view==='overview')wireAdcMap();}}
 type Field={name:string;label:string;value:string;kind?:string;options?:string[];optional?:boolean;minLength?:number};
 function modal(title:string,help:string,fields:Field[],cb:(vals:Obj)=>void,confirmLabel='Apply to draft'){$('confirm').textContent=confirmLabel;$('modal-title').textContent=title;$('modal-help').textContent=help;$('modal-fields').innerHTML=fields.map(f=>`<div class="field"><label for="f-${esc(f.name)}">${esc(f.label)}</label>${f.options?`<select id="f-${esc(f.name)}">${f.options.map(o=>`<option value="${esc(o)}" ${o===f.value?'selected':''}>${esc(o)}</option>`).join('')}</select>`:`<input id="f-${esc(f.name)}" value="${esc(f.value)}" type="${f.kind||'text'}" autocomplete="off" ${f.optional?'':'required'} ${f.minLength?`minlength="${f.minLength}"`:''}>`}</div>`).join('');const dlg=$('modal') as HTMLDialogElement;const form=$('editor') as HTMLFormElement;form.onsubmit=e=>{if((e as SubmitEvent).submitter?.getAttribute('value')==='cancel')return; e.preventDefault();const vals:Obj={};for(const f of fields)vals[f.name]=($('f-'+f.name) as HTMLInputElement).value;try{cb(vals);dlg.close()}catch(err){show(String(err),true)}};dlg.showModal()}
 function validId(s:string){return /^[A-Za-z0-9_-]{1,80}$/.test(s)}
