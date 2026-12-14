@@ -53,7 +53,7 @@ internal sealed class AdcHostApproval
             !ValidSnapshot(row.Before,row.ApprovedRevision)||!ValidSnapshot(row.After,row.ApprovedRevision)||
             (row.Schema==3)!=(row.Before.GatewayListenerSettingsSha256 is not null)||
             (row.Schema==3)!=(row.After.GatewayListenerSettingsSha256 is not null)||
-            row.Before.PlanSha256==row.After.PlanSha256||
+            !AdcDeploymentJournal.IsReversibleChange(row.Before,row.After)||
             row.RouteReferences is null||row.RouteReferences.Length>4096||
             row.RouteReferences.Any(x=>x is null||!System.Text.RegularExpressions.Regex.IsMatch(x,@"\A[A-Za-z0-9_-]{1,64}\z"))||
             row.RouteReferences.Distinct(StringComparer.Ordinal).Count()!=row.RouteReferences.Length)
@@ -79,6 +79,9 @@ internal sealed class AdcHostApproval
             throw new InvalidDataException("Gateway configuration requires ReverseProxy routes and clusters.");
         if(FleetAdcContract.Validate(proxy,new JsonObject()) is { } error)
             throw new InvalidDataException("Shipping signed Gateway ADC validator refused snapshot: "+error);
+        if(JsonNode.Parse(bundle.L4Bytes()) is not JsonObject l4 ||
+            FleetAdcContract.ValidateCrossEngine(proxy,l4) is not null)
+            throw new InvalidDataException("Shipping signed cross-engine object validator refused snapshot.");
         var references=new HashSet<string>(StringComparer.Ordinal);
         foreach(var (_,value) in routes)
         {

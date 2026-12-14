@@ -10,6 +10,42 @@ try {
     New-Item -ItemType Directory -Path $install | Out-Null
     Copy-Item -Recurse -LiteralPath 'artifacts/adc-provision/gateway' -Destination $install
     Copy-Item -Recurse -LiteralPath 'artifacts/adc-provision/l4' -Destination $install
+    # A hostile staged executable prints the expected source marker even
+    # though its manifest is invalid. The provisioning path must refuse before
+    # executing it or mutating SCM/storage.
+    $marker=Join-Path $env:TEMP ('adc-fake-engine-'+[Guid]::NewGuid().ToString('N')+'.txt')
+    $env:GC_ADC_FAKE_ENGINE_MARKER=$marker
+    $env:GC_ADC_FAKE_ENGINE_SOURCE=('0'*40)
+    $fake=Join-Path $env:TEMP ('adc-fake-engine-'+[Guid]::NewGuid().ToString('N')+'.exe')
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+internal static class FakeReleaseEngine {
+    public static int Main() {
+        File.WriteAllText(Environment.GetEnvironmentVariable("GC_ADC_FAKE_ENGINE_MARKER"), "executed");
+        Console.WriteLine("COMMERCIAL_RELEASE_INTEGRITY_PASS " + Environment.GetEnvironmentVariable("GC_ADC_FAKE_ENGINE_SOURCE"));
+        return 0;
+    }
+}
+'@ -Language CSharp -OutputAssembly $fake -OutputType ConsoleApplication
+    Copy-Item -LiteralPath $fake -Destination (Join-Path $install 'gateway\GatewayCoreYarp.exe') -Force
+    Copy-Item -LiteralPath $fake -Destination (Join-Path $install 'l4\L4Proxy.exe') -Force
+    Set-Content -LiteralPath (Join-Path $install 'gateway\gatewaycore.integrity') -Value 'invalid signature'
+    Set-Content -LiteralPath (Join-Path $install 'l4\gatewaycore.integrity') -Value 'invalid signature'
+    $refused=$false
+    try {
+        & .\ops\adc\Provision-Identities.ps1 -CommercialSourceCommit ('0'*40)
+    } catch {
+        if ($_.Exception.Message -notmatch 'Commercial provisioning is disabled until a trusted installer verifies the complete package') { throw }
+        $refused=$true
+    }
+    if (-not $refused -or (Test-Path $marker) -or (Test-Path $root)) { throw 'Untrusted commercial executable ran or mutated state' }
+    foreach ($n in $names) {
+        if (Get-Service $n -ErrorAction SilentlyContinue) { throw 'Commercial preflight registered a service' }
+    }
+    Remove-Item -LiteralPath $fake -Force
+    Remove-Item Env:\GC_ADC_FAKE_ENGINE_MARKER,Env:\GC_ADC_FAKE_ENGINE_SOURCE -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath (Join-Path $install 'gateway\gatewaycore.integrity'),(Join-Path $install 'l4\gatewaycore.integrity') -Force
     & .\ops\adc\Provision-Identities.ps1
     $g=([Security.Principal.NTAccount]::new('NT SERVICE\GatewayCoreYarp')).Translate([Security.Principal.SecurityIdentifier]).Value
     $l=([Security.Principal.NTAccount]::new('NT SERVICE\GatewayCoreL4')).Translate([Security.Principal.SecurityIdentifier]).Value
