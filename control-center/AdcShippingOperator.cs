@@ -211,7 +211,11 @@ internal static class AdcShippingOperator
         Console.Error.WriteLine("ADC_UPGRADE_STAGE policy");
         if(cfg.Management.InitialCredentials is not null)throw new InvalidDataException("Upgrade requires existing authenticated administration.");
         var a=approval.Read();var release=cfg.Upgrade!;
-        var preparation=new AdcCustomerMigrationPreparation(cfg.BackupDirectory,args[3],quorum.Scope,approval);
+        var authorityUpgrade=cfg.Schema==3&&cfg.Purpose=="persistence-two-version-upgrade";
+        if(authorityUpgrade)AdcUpgradeCoordinator.RequireStablePersistence(a.Before,a.After);
+        var persistence=authorityUpgrade?AdcPersistenceDeploymentFiles.Commissioned():null;
+        var preparation=new AdcCustomerMigrationPreparation(cfg.BackupDirectory,args[3],quorum.Scope,approval,
+            allowPersistenceUpgrade:authorityUpgrade);
         Console.Error.WriteLine("ADC_UPGRADE_STAGE storage");
         var storage=AdcNativeUpgradeRuntime.Storage(cfg);
         var intent=new AdcUpgradeCoordinator.Intent(a.Transaction,a.Sequence,quorum.Scope,args[3],
@@ -233,8 +237,42 @@ internal static class AdcShippingOperator
                 quorum.VerifyAvailability(deadline.Token).GetAwaiter().GetResult();
             }
         }
-        AdcDeploymentBundle Active()=>Bundle(cfg.Active,a.ApprovedRevision,storage);
-        AdcDeploymentBundle Candidate()=>Bundle(cfg.Candidate,a.ApprovedRevision);
+        AdcDeploymentBundle ReadUpgradeBundle(bool current)
+        {
+            var source=current?cfg.Active:cfg.Candidate;
+            var activeStorage=current?storage:null;
+            if(persistence is null)return Bundle(source,a.ApprovedRevision,activeStorage);
+            byte[]? gatewayAuthority=null,l4Authority=null;
+            try
+            {
+                if(current)(gatewayAuthority,l4Authority)=persistence.Read();
+                else
+                {
+                    gatewayAuthority=Read(cfg.Persistence!.Gateway,16384);
+                    l4Authority=Read(cfg.Persistence.L4,16384);
+                }
+                return Bundle(source,a.ApprovedRevision,activeStorage,gatewayAuthority,l4Authority);
+            }
+            finally
+            {
+                if(gatewayAuthority is not null)CryptographicOperations.ZeroMemory(gatewayAuthority);
+                if(l4Authority is not null)CryptographicOperations.ZeroMemory(l4Authority);
+            }
+        }
+        AdcDeploymentBundle Active()=>ReadUpgradeBundle(true);
+        AdcDeploymentBundle Candidate()=>ReadUpgradeBundle(false);
+        bool VerifyUpgradeL4(AdcDeploymentBundle observed,AdcNativeServiceControl.ProcessIdentity identity)
+        {
+            Require();
+            var bytes=OperatingSystem.IsWindows()?AdcProvisionedActiveStorage.ReadWindowsRoleHealth():
+                Encoding.UTF8.GetBytes(AdcNativeServiceControl.Run("/usr/sbin/runuser",
+                    ["-u","gateway-l4","--","/usr/bin/env","-i","PATH=/usr/bin:/bin",
+                     "/opt/gatewaycore/adc/l4/L4Proxy","--adc-role-health",quorum.Scope],TimeSpan.FromSeconds(10)));
+            var verified=AdcManagementReadiness.MatchesL4Authority(bytes,observed.Identity,identity.Pid,
+                identity.StartUtcTicks,DateTimeOffset.UtcNow);
+            Require();
+            return verified;
+        }
         void VerifyGrant(AdcDeploymentBundle before,AdcDeploymentBundle after)
         {
             Require();
@@ -275,10 +313,11 @@ internal static class AdcShippingOperator
             var beforeProbes=Probes(cfg.BeforeProbes,owned);var afterProbes=Probes(cfg.AfterProbes,owned);
             AdcNativeHostLifecycle Host(AdcDeploymentBundle b)=>new(new AdcActivationHostPolicy(approval,Require,
                 b.Identity==a.Before?beforeProbes:b.Identity==a.After?afterProbes:throw new InvalidDataException("Unapproved upgrade snapshot."),
-                management,GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4),
+                management,GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,
+                authorityUpgrade?VerifyUpgradeL4:null),
                 cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
             Console.Error.WriteLine("ADC_UPGRADE_STAGE runtime");
-            var runtime=new AdcNativeUpgradeRuntime(release,cfg,approval,preparation,storage,Active,Candidate,Host,quorum.Scope,Require);
+            var runtime=new AdcNativeUpgradeRuntime(release,cfg,approval,preparation,storage,Active,Candidate,Host,quorum.Scope,Require,persistence);
             var coordinator=new AdcUpgradeCoordinator(cfg.JournalDirectory,intent,runtime);
             Console.Error.WriteLine("ADC_UPGRADE_STAGE authority");
             Require();
@@ -415,16 +454,20 @@ internal static class AdcShippingOperator
         if(args[1]=="activate")AdcInitialTiming.Mark("read-policy");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
         bool authorityInitial=cfg.Schema==3&&cfg.Purpose=="persistence-initial-activation";
-        bool rotation=cfg.Schema==3&&!authorityInitial;
+        bool authorityUpgrade=cfg.Schema==3&&cfg.Purpose=="persistence-two-version-upgrade";
+        bool rotation=cfg.Schema==3&&!authorityInitial&&!authorityUpgrade;
         bool enrollment=rotation&&cfg.Purpose=="persistence-enrollment";
-        bool boundAuthority=rotation||authorityInitial;
+        bool boundAuthority=rotation||authorityInitial||authorityUpgrade;
         if(authorityInitial?(!requireProvisioned||cfg.Persistence is null||
             args[1] is not ("activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot")):
+            authorityUpgrade?(!requireProvisioned||cfg.Persistence is null||
+                args[1] is not ("prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot")):
             rotation?(!requireProvisioned||cfg.Purpose is not ("persistence-rotation" or "persistence-enrollment")||cfg.Persistence is null||
             args[1] is not ("deploy" or "recover")):cfg.Persistence is not null)
             throw new InvalidDataException("Dedicated licensed authority operation policy required.");
         var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot";
-        if(upgrade?(!requireProvisioned||requireLicense is null||cfg.Upgrade is null||cfg.Purpose!="two-version-upgrade"):cfg.Upgrade is not null)
+        if(upgrade?(!requireProvisioned||requireLicense is null||cfg.Upgrade is null||
+            cfg.Purpose!=(authorityUpgrade?"persistence-two-version-upgrade":"two-version-upgrade")):cfg.Upgrade is not null)
             throw new InvalidDataException("Dedicated licensed two-version upgrade policy required.");
         var health=args[1]=="health";
         var migration=args[1] is "prepare-migration" or "migrate-state" or "recover-migration";
@@ -484,10 +527,11 @@ internal static class AdcShippingOperator
         if(approved.Schema!=(enrollment?5:boundAuthority?4:3)||approved.Node!=cfg.Node)
             throw new InvalidDataException("Node-bound matching deployment approval required.");
         if(authorityInitial)AdcInitialActivation.RequireStableAuthority(approved);
+        if(authorityUpgrade)AdcUpgradeCoordinator.RequireStablePersistence(approved.Before,approved.After);
         // No forward legacy operation may ignore already commissioned
         // authority files. Keep recovery of previously journaled work
         // available, but require the new explicit contract for rotation.
-        if(requireProvisioned&&!rotation&&
+        if(requireProvisioned&&!rotation&&!authorityUpgrade&&
             args[1] is ("deploy" or "prepare-migration" or "migrate-state" or "prepare-upgrade" or "upgrade")&&
             AdcPersistenceDeploymentFiles.HasCommissionedInputs())
             throw new InvalidOperationException("Commissioned persistence requires authority-bound deployment; legacy migration/upgrade not supported.");

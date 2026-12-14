@@ -122,6 +122,45 @@ internal static class AdcUpgradeCoordinatorTests
                 "original unresolved dispatch survives simulated reboot");
             Must(coordinator.Recover().Phase==AdcUpgradeCoordinator.Phase.RolledBack&&coordinator.Read()?.DispatchBootIdentity==D('A'),
                 "original dispatch boot identity survives rollback recovery");
+            // Separate authority-bound binary exchange: exact paired
+            // snapshot is retained across each failure and reboot proof.
+            var pairedBefore=before with {GatewayAuthoritySha256=D('7'),L4AuthoritySha256=D('8')};
+            var pairedAfter=after with {GatewayAuthoritySha256=D('7'),L4AuthoritySha256=D('8')};
+            AdcUpgradeCoordinator.Intent PairedIntent()=>NewIntent() with {Before=pairedBefore,After=pairedAfter};
+            foreach(var invalid in new[]{
+                pairedAfter with {GatewayAuthoritySha256=null},
+                pairedAfter with {L4AuthoritySha256=D('6')},
+                after})
+            {
+                var badIntent=PairedIntent() with {After=invalid};
+                Refused(()=>new AdcUpgradeCoordinator(dir,badIntent,new Runtime(badIntent)));
+            }
+            foreach(var point in new[]{"exchange","configuration","start","readiness"})
+            {
+                intent=PairedIntent();runtime=new Runtime(intent){Fail=point};
+                boot=D('A');coordinator=new(dir,intent,runtime,()=>boot);
+                var rolled=coordinator.Run();
+                Must(rolled.Phase==AdcUpgradeCoordinator.Phase.RolledBack&&
+                    rolled.Evidence?.Configuration==pairedBefore&&runtime.Configuration==pairedBefore&&
+                    AdcDeploymentJournal.UpgradeBaseline(rolled).Schema==4,"paired rollback evidence "+point);
+                boot=D('B');mutations=runtime.Mutations;
+                Must(coordinator.VerifyAfterReboot()==(D('A'),D('B'))&&runtime.Mutations==mutations,
+                    "paired rollback changed boot proof "+point);
+                runtime.Configuration=pairedBefore with {L4AuthoritySha256=D('6')};
+                Refused(()=>coordinator.VerifyAfterReboot());
+            }
+            intent=PairedIntent();runtime=new Runtime(intent);
+            boot=D('A');coordinator=new(dir,intent,runtime,()=>boot);
+            var pairedCommitted=coordinator.Run();
+            Must(pairedCommitted.Evidence?.Configuration==pairedAfter&&
+                AdcDeploymentJournal.UpgradeBaseline(pairedCommitted).Schema==4,"paired committed upgrade history");
+            Refused(()=>coordinator.VerifyAfterReboot());
+            boot=D('B');mutations=runtime.Mutations;
+            Must(coordinator.VerifyAfterReboot()==(D('A'),D('B'))&&runtime.Mutations==mutations,
+                "paired committed upgrade changed boot proof");
+            runtime.Configuration=pairedAfter with {GatewayAuthoritySha256=D('6')};
+            Refused(()=>coordinator.VerifyAfterReboot());
+            Console.WriteLine("ADC_AUTHORITY_BOUND_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");
             Console.WriteLine("ADC_TWO_VERSION_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");
         }
         finally{Directory.Delete(root,true);}
