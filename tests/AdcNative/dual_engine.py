@@ -44,10 +44,12 @@ upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
 rotation=os.environ.get("GC_ADC_PERSISTENCE_ROTATION")=="true"
 paired_refusal=os.environ.get("GC_ADC_PAIRED_REFUSAL")=="true"
 if paired_refusal and not rotation:raise RuntimeError("Paired refusal requires dedicated licensed persistence fixture")
-if rotation and (windows or not commercial or not separate or upgrade_target):
-    raise RuntimeError("Dedicated hosted licensed Linux persistence rotation fixture required")
+if rotation and (not commercial or not separate or upgrade_target):
+    raise RuntimeError("Dedicated hosted licensed native persistence rotation fixture required")
 if upgrade_target and (not commercial or not separate or (windows and os.environ.get("GC_ADC_WINDOWS_TWO_VERSION")!="true")):raise RuntimeError("Explicit licensed two-source fixture required")
 licensed_windows=bool(windows and commercial and separate and os.environ.get("GC_ADC_WINDOWS_SIGNED_ACTIVATION")=="true")
+if windows and rotation and (not licensed_windows or os.environ.get("GITHUB_EVENT_NAME")!="workflow_dispatch"):
+    raise RuntimeError("Explicit hosted signed Windows persistence scenario required")
 baseline_only=os.environ.get("GC_ADC_WINDOWS_BASELINE_ONLY")=="true"
 if baseline_only and not (licensed_windows and upgrade_target):
     raise RuntimeError("Baseline-only diagnosis requires the two-source Windows fixture")
@@ -279,36 +281,52 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             # Separate hosted VM, real authenticated TLS Redis and distinct
             # old/new credentials for each independently licensed role.
             issue("redis","DNS:localhost,IP:127.0.0.1","serverAuth")
-            anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-persistence-"+secrets.token_hex(8)+".crt")
-            if anchor.exists() or anchor.is_symlink():raise RuntimeError("Existing fixture trust anchor")
-            with anchor.open("xb") as out:out.write((sec/"ca.crt").read_bytes())
-            anchor.chmod(0o644)
-            def remove_redis_trust():
-                anchor.unlink(missing_ok=True)
+            if windows:
+                from windows_redis_fixture import stage_redis, trust_disposable_ca
+                redis_server,redis_client=stage_redis(root/"redis-runtime")
+                trust_disposable_ca(sec/"ca.crt",root,resources,run)
+            else:
+                redis_server,redis_client="redis-server","redis-cli"
+                anchor=pathlib.Path("/usr/local/share/ca-certificates/gatewaycore-persistence-"+secrets.token_hex(8)+".crt")
+                if anchor.exists() or anchor.is_symlink():raise RuntimeError("Existing fixture trust anchor")
+                with anchor.open("xb") as out:out.write((sec/"ca.crt").read_bytes())
+                anchor.chmod(0o644)
+                def remove_redis_trust():
+                    anchor.unlink(missing_ok=True)
+                    run(["/usr/sbin/update-ca-certificates"],timeout=90)
+                resources.callback(remove_redis_trust)
                 run(["/usr/sbin/update-ca-certificates"],timeout=90)
-            resources.callback(remove_redis_trust)
-            run(["/usr/sbin/update-ca-certificates"],timeout=90)
             redis_port=unique()
             passwords={role:{side:secrets.token_hex(24) for side in ("old","new")} for role in ("gateway","l4")}
             observer_secret=secrets.token_hex(24)
             persistence_hmac_keys={role:base64.b64encode(secrets.token_bytes(32)).decode() for role in passwords}
             redis_work=root/"redis"
-            redis_work.mkdir(mode=0o700)
+            if windows:redis_work.mkdir()
+            else:redis_work.mkdir(mode=0o700)
             redis_config=redis_work/"redis.conf"
             def private_create(path,data):
-                fd=os.open(path,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+                # All Windows destinations are inside fixed, private fixture
+                # directories. Exclusive publication cannot replace a link.
+                flags=os.O_CREAT|os.O_EXCL|os.O_WRONLY
+                flags|=os.O_BINARY if windows else os.O_NOFOLLOW
+                fd=os.open(path,flags,0o600)
                 with os.fdopen(fd,"wb") as out:
                     out.write(data);out.flush();os.fsync(out.fileno())
+            def redis_path(path):
+                value=path.as_posix()
+                if any(c in value for c in ('"', '\n', '\r')):raise RuntimeError("Invalid disposable Redis path")
+                return '"'+value+'"'
             lines=["bind 127.0.0.1","port 0",f"tls-port {redis_port}",
-                f"tls-cert-file {sec/'redis.crt'}",f"tls-key-file {sec/'redis.key'}",
-                f"tls-ca-cert-file {sec/'ca.crt'}","tls-auth-clients no",
+                f"tls-cert-file {redis_path(sec/'redis.crt')}",f"tls-key-file {redis_path(sec/'redis.key')}",
+                f"tls-ca-cert-file {redis_path(sec/'ca.crt')}","tls-auth-clients no",
                 "appendonly yes","appendfsync always","maxmemory-policy noeviction",
-                f"dir {redis_work}",'save ""',f"logfile {redis_work/'redis.log'}",
+                f"dir {redis_path(redis_work)}",'save ""',f"logfile {redis_path(redis_work/'redis.log')}",
                 "user default on >"+observer_secret+" ~* &* +@all"]
             for role,values in passwords.items():
                 lines.append("user "+role+" on >"+values["old"]+" >"+values["new"]+" ~* &* +@all")
             private_create(redis_config,("\n".join(lines)+"\n").encode())
-            redis_proc=subprocess.Popen(["redis-server",str(redis_config)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            redis_proc=subprocess.Popen([str(redis_server),str(redis_config)],cwd=redis_work,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             def stop_redis():
                 if redis_proc.poll() is None:
                     redis_proc.terminate()
@@ -316,7 +334,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     except subprocess.TimeoutExpired:redis_proc.kill();redis_proc.wait(timeout=5)
             resources.callback(stop_redis)
             def redis_cli(*args):
-                r=subprocess.run(["redis-cli","--tls","--cacert",str(sec/"ca.crt"),"-h","127.0.0.1",
+                r=subprocess.run([str(redis_client),"--tls","--cacert",str(sec/"ca.crt"),"-h","127.0.0.1",
                     "-p",str(redis_port),"--raw",*args],env=dict(os.environ,REDISCLI_AUTH=observer_secret),
                     capture_output=True,text=True,timeout=5)
                 if r.returncode:raise OSError("Disposable Redis observer refused")
@@ -620,7 +638,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     # The commissioning tool registered the fixed executable,
                     # identity and environment; only the disposable fixture
                     # transitions startup to demand after verified import.
-                    run(["sc.exe","config",name,"start=","demand"])
+                    run(["sc.exe","config",name,"start=","disabled" if rotation else "demand"])
                 else:
                     run(["sc.exe","create",name,"binPath=",binary,"start=","demand"])
                     created.append(name)
@@ -793,18 +811,33 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 pair_raw={"gateway":persistence_authority("gateway","old",fingerprint),
                           "l4":persistence_authority("l4","old",l4_digest)}
                 pair_stage=commissioned/"controller/persistence-import"
-                pair_stage.mkdir(mode=0o700,exist_ok=True)
+                if windows:run([dotnet,controller,"--disposable-create-windows-persistence-stage"])
+                else:pair_stage.mkdir(mode=0o700,exist_ok=True)
                 for role,raw in pair_raw.items():private_create(pair_stage/(role+".json"),raw)
                 pair_manifest=json.dumps({role+".json":hashlib.sha256(raw).hexdigest().upper() for role,raw in pair_raw.items()}).encode()
                 private_create(pair_stage/"pair.json",pair_manifest)
                 pair_pin=hashlib.sha256(pair_manifest).hexdigest().upper()
-                base=["/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],finalizer_env["GC_ADC_FINALIZER_SOURCE"],
-                      finalizer_env["GC_ADC_FINALIZER_VERIFIER"],finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],
-                      finalizer_env["GC_ADC_FINALIZER_TRUST"],finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],pair_stage/"pair.json"]
+                if windows:
+                    setup=pathlib.Path(finalizer_env["GC_ADC_SIGNED_SETUP"])
+                    if digest(setup)!=finalizer_env["GC_ADC_SIGNED_SETUP_SHA256"]:raise RuntimeError("Signed Setup pin differs")
+                    def pair_import(pin):return run([setup,"authority","persistence-import","pair",pin],False,timeout=180)
+                    expected_pair="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE persistence-import pair"
+                else:
+                    base=["/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],finalizer_env["GC_ADC_FINALIZER_SOURCE"],
+                          finalizer_env["GC_ADC_FINALIZER_VERIFIER"],finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],
+                          finalizer_env["GC_ADC_FINALIZER_TRUST"],finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],pair_stage/"pair.json"]
+                    def pair_import(pin):return run([*base,pin,"persistence-import-pair"],False,timeout=180)
+                    expected_pair="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" pair"
                 try:
-                    result=run([*base,pair_pin,"persistence-import-pair"],timeout=180)
-                    if result.stdout.strip()!="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" pair":
+                    role_accounts=("gateway","l4") if windows else ("gateway-gateway","gateway-l4")
+                    if pair_import("0"*64).returncode!=78 or any((commissioned/account/"config"/name).exists()
+                        for account in role_accounts for name in ("persistence.json","persistence.sha256")):
+                        raise RuntimeError("Wrong signed paired pin changed authority")
+                    result=pair_import(pair_pin)
+                    if result.returncode or expected_pair not in result.stdout.splitlines():
                         raise RuntimeError("Signed paired import evidence absent")
+                    if windows:
+                        for name in names:run(["sc.exe","config",name,"start=","demand"])
                 finally:
                     for name in ("gateway.json","l4.json","pair.json"):(pair_stage/name).unlink()
                 for name,path in active.items():(candidate/name).write_bytes(path.read_bytes())
@@ -819,7 +852,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     if not all(stopped(name) for name in names) or (engine_state/"admin-users.json").exists():
                         raise RuntimeError("Pristine paired refusal did not restore stopped uninitialized baseline")
                     if any((commissioned/account/"config"/name).exists()
-                           for account in ("gateway-gateway","gateway-l4")
+                           for account in role_accounts
                            for name in ("persistence.json","persistence.sha256")):
                         raise RuntimeError("Combined rollback left provisioned authority files")
                     if binding_snapshot():raise RuntimeError("Refused activation unexpectedly created Redis bindings")
@@ -1031,7 +1064,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if admin_call("GET","/admin/api/mail")["enabled"]:
                 raise RuntimeError("Disposable relay state not restored")
             print("ADC_LICENSED_SIGNED_INSTALL_INTERACTIVE_OTP_ROLLBACK_PASS",flush=True)
-        if licensed_windows and not upgrade_target:
+        if licensed_windows and not upgrade_target and not rotation:
             # A real enterprise policy requiring interactive federation
             # must reject this existing non-recovery administrator before
             # issuing any session. No token is minted or IdP contacted for
@@ -1135,7 +1168,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             baseline=binding_snapshot()
             if len(baseline)!=3 or any(not value for value in baseline.values()):
                 raise RuntimeError("Expected actual Redis bindings for all three protocols")
-            role_dirs={"gateway":commissioned/"gateway-gateway/config","l4":commissioned/"gateway-l4/config"}
+            role_dirs={role:commissioned/account/"config" for role,account in zip(("gateway","l4"),role_accounts)}
             def exact_authorities():
                 return {role:tuple((directory/name).read_bytes() for name in ("persistence.json","persistence.sha256"))
                     for role,directory in role_dirs.items()}
@@ -1163,6 +1196,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if exact_authorities()!=committed or binding_snapshot()!=baseline:
                 raise RuntimeError("Signed rollback changed prior authority or Redis bindings")
             print("ADC_LICENSED_REDIS_SIGNED_ROTATION_ROLLBACK_PASS",flush=True)
+            if windows:print("ADC_WINDOWS_LICENSED_PAIRED_ACTIVATION_REDIS_ROTATION_PASS",flush=True)
             print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
             raise SystemExit(0)
         def run_two_version_upgrade():

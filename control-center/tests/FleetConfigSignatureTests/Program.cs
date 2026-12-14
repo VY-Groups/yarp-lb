@@ -50,6 +50,17 @@ if(args.Length==2&&args[0]=="--adc-import-bootstrap")
     Environment.ExitCode=AdcCommissioningImport.Run(args);
     return;
 }
+if(args.Length==1&&args[0]=="--disposable-create-windows-persistence-stage")
+{
+    if(!OperatingSystem.IsWindows()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
+       Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME")!="workflow_dispatch"||
+       Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true")
+        throw new InvalidOperationException("Explicit disposable Windows persistence fixture only.");
+    WindowsStateProtection.CreateNewOfflinePrivateDirectory(
+        Path.Combine(AdcCommissioningImport.Root,"controller","persistence-import"));
+    return;
+}
 if(args.Length==3&&args[0]=="--disposable-interrupt-paired-import")
 {
     if((!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows())||
