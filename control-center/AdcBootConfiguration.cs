@@ -67,9 +67,9 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
     }
     // Caller owns adc-host.lock and the original activation fence. Never
     // reacquire the lock or publish a successful boot before readback.
-    internal void EnableWithinActivation()
+    internal void EnableWithinActivation(Action? afterL4Enabled=null)
     {
-        if(RunCore(false,integrated:true)!=0)
+        if(RunCore(false,integrated:true,afterL4Enabled:afterL4Enabled)!=0)
             throw new InvalidOperationException("Integrated automatic startup refused.");
     }
     internal void RestoreWithinActivation()
@@ -212,7 +212,7 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
         return RunCore(recovery,integrated:false);
     }
-    private int RunCore(bool recovery,bool integrated)
+    private int RunCore(bool recovery,bool integrated,Action? afterL4Enabled=null)
     {
         AdcInitialTiming.Mark("boot-require-committed");
         requireCommitted();
@@ -242,6 +242,9 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         {
             AdcInitialTiming.Mark("boot-enable-l4");
             requireMajority();AdcNativeServiceControl.SetBoot(Engine.L4,l4,true,Timeout);
+            // In-process disposable acceptance seam only. The shipping
+            // caller supplies no callback; no CLI/environment fault switch.
+            afterL4Enabled?.Invoke();
             AdcInitialTiming.Mark("boot-enable-gateway");
             requireMajority();AdcNativeServiceControl.SetBoot(Engine.Gateway,gateway,true,Timeout);
             AdcInitialTiming.Mark("boot-verify-running");

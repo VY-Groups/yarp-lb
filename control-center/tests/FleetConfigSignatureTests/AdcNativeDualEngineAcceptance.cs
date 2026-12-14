@@ -544,6 +544,49 @@ internal static class AdcNativeDualEngineAcceptance
                     AdcNativeServiceControl.SetBoot(Engine.L4,l4Pin,false,timeout);
                     Must(!BootEnabled(Engine.Gateway,gatewayPin)&&!BootEnabled(Engine.L4,l4Pin),
                         "disposable test teardown restored manual startup");
+                    if(pairedActivation)
+                    {
+                        // Real licensed Linux engines and real Raft quorum;
+                        // inject failure only AFTER native systemd readback
+                        // proves the first startup mode actually changed.
+                        // This checks boot compensation independently of the
+                        // signed installer; do not recycle its receipts.
+                        var faultTx="rollout_"+Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+                        using var faultQuorum=FleetQuorum.Open(Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!,true)
+                            ??throw new InvalidOperationException("Native boot failure fixture needs real quorum.");
+                        using var localGate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+                        var fence=new AdcRaftFence(faultQuorum);
+                        var epoch=fence.Acquire(faultTx,0);
+                        void RequireFaultFence()=>fence.Assert(faultTx,epoch);
+                        var faultBoot=new AdcBootConfiguration(journalDir,faultTx,rebootPin,gatewayPin,l4Pin,
+                            ()=>{RequireFaultFence();Must(Read(config).Identity==before.Identity,"boot failure exact authority baseline");},
+                            RequireFaultFence);
+                        var injected=false;var refusedBoot=false;
+                        try
+                        {
+                            faultBoot.EnableWithinActivation(()=>
+                            {
+                                RequireFaultFence();
+                                Must(BootEnabled(Engine.L4,l4Pin)&&!BootEnabled(Engine.Gateway,gatewayPin),
+                                    "actual first native startup mode changed before injected fault");
+                                injected=true;throw new IOException("Disposable failure after native L4 boot enablement.");
+                            });
+                        }
+                        catch(InvalidOperationException e) when(e.Message=="Integrated automatic startup refused.")
+                        {refusedBoot=true;}
+                        Must(injected&&refusedBoot,"native boot fault must reach compensation");
+                        faultBoot.RestoreWithinActivation();
+                        var faultReceipt=Path.Combine(journalDir,"adc-boot-"+faultTx+".json");
+                        using var faultProof=JsonDocument.Parse(File.ReadAllBytes(faultReceipt));
+                        RequireFaultFence();
+                        Must(faultProof.RootElement.GetProperty("state").GetString()=="restored"&&
+                             !BootEnabled(Engine.Gateway,gatewayPin)&&!BootEnabled(Engine.L4,l4Pin)&&
+                             Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4&&
+                             Read(config).Identity==before.Identity,
+                            "real boot failure restored startup modes without altering existing authority or process identity");
+                        fence.Release(faultTx,epoch,"rolled-back");
+                        Console.WriteLine("ADC_NATIVE_FENCED_BOOT_FAILURE_COMPENSATION_PASS");
+                    }
                 }
                 Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
                 return;
