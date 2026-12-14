@@ -179,6 +179,91 @@ internal static class AdcCommissioningImport
         finally{foreach(var row in staged)CryptographicOperations.ZeroMemory(row.Bytes);}
     }
 
+    // Separate one-shot commissioning operation. Existing bootstrap inventory
+    // and its exact signature contract stay unchanged. No service starts,
+    // overwrite, rotation or live configuration mutation is performed here.
+    internal static int ImportPersistence(string[] args)
+    {
+        if (!OperatingSystem.IsLinux() ||
+            AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!="0" ||
+            args.Length!=3 || args[1] is not ("gateway" or "l4") ||
+            !FleetRolloutJournal.IsDigest(args[2]))
+            throw new InvalidDataException("Root Linux persistence import requires role and independent SHA256.");
+        void RequireStopped()
+        {
+            foreach(var (engine,account) in new[]{
+                (AdcNativeServiceControl.Engine.Gateway,Gw),(AdcNativeServiceControl.Engine.L4,L4)})
+            {
+                var status=AdcNativeServiceControl.Inspect(engine,TimeSpan.FromSeconds(10));
+                if(status.State!="inactive/dead"||status.Pid!=0||status.Principal!=Id("-u",account))
+                    throw new InvalidDataException("Both registered dedicated services must be stopped.");
+            }
+        }
+        RequireStopped();
+        var role=args[1];
+        var account=role=="gateway"?Gw:L4;
+        var directory=Path.Combine(Root,account,"config");
+        var staging=Path.Combine(Root,"controller","persistence-import");
+        AdcHostApproval.PrivateDirectory(staging);
+        var source=role+".json";
+        if(!Directory.EnumerateFileSystemEntries(staging).Select(Path.GetFileName)
+            .ToHashSet(StringComparer.Ordinal).SetEquals(new[]{source}))
+            throw new InvalidDataException("Exact role persistence staging inventory required.");
+        var settings=Path.Combine(directory,AdcManagedPersistenceAuthority.SettingsName);
+        var pin=Path.Combine(directory,AdcManagedPersistenceAuthority.PinName);
+        var entry=new Entry(source,account+"/config/"+AdcManagedPersistenceAuthority.SettingsName,role,false,16384);
+        CheckDestinationParent(entry,settings);
+        CheckDestinationParent(entry,pin);
+        byte[] bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(staging,source),
+            "ADC persistence import",16384,requireSingleLink:true);
+        var created=new List<string>();
+        try
+        {
+            if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(args[2]))||
+                !StrictJsonPropertyNames.HasNoDuplicates(bytes))
+                throw new InvalidDataException("Unapproved persistence input.");
+            using(var document=JsonDocument.Parse(bytes))
+                if(document.RootElement.ValueKind!=JsonValueKind.Object)
+                    throw new InvalidDataException("Persistence input must be an object.");
+            uint group=Gid(account);
+            void Create(string path,byte[] data)
+            {
+                CheckDestinationParent(entry,path);
+                using(var output=new FileStream(path,new FileStreamOptions{
+                    Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None,
+                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite}))
+                {
+                    created.Add(path);
+                    output.Write(data);output.Flush(true);
+                }
+                if(Chown(path,0,group)!=0)throw new IOException("Persistence role ownership failed.");
+                File.SetUnixFileMode(path,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead);
+                using var verified=PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group);
+                if(verified.Length!=data.Length)throw new InvalidDataException("Persistence readback length differs.");
+                var actual=new byte[data.Length];
+                try
+                {
+                    verified.ReadExactly(actual);
+                    if(verified.ReadByte()!=-1||!CryptographicOperations.FixedTimeEquals(data,actual))
+                        throw new InvalidDataException("Persistence readback differs.");
+                }
+                finally{CryptographicOperations.ZeroMemory(actual);}
+            }
+            RequireStopped();
+            Create(settings,bytes);
+            Create(pin,System.Text.Encoding.ASCII.GetBytes(args[2]));
+            RequireStopped();
+            Console.WriteLine("ADC_MANAGED_PERSISTENCE_IMPORTED_NO_SERVICE_START");
+            return 0;
+        }
+        catch
+        {
+            foreach(var path in created.AsEnumerable().Reverse())File.Delete(path);
+            throw;
+        }
+        finally{CryptographicOperations.ZeroMemory(bytes);}
+    }
+
     [DllImport("libc",EntryPoint="chown",SetLastError=true)]
     private static extern int Chown(string path,uint owner,uint group);
 }

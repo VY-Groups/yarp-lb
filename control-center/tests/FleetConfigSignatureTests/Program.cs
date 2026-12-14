@@ -50,6 +50,31 @@ if(args.Length==2&&args[0]=="--adc-import-bootstrap")
     Environment.ExitCode=AdcCommissioningImport.Run(args);
     return;
 }
+if(args.Length==3&&args[0]=="--adc-import-persistence")
+{
+    if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable commissioning fixture only.");
+    Environment.ExitCode=AdcCommissioningImport.ImportPersistence(args);
+    return;
+}
+if(args.Length==3&&args[0]=="--disposable-managed-persistence-read")
+{
+    if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable commissioning fixture only.");
+    var resolved=AdcManagedPersistenceAuthority.Resolve(args[1],null,null);
+    if(args[2]=="absent"&&resolved==(null,null))return;
+    if(resolved.Path is null||resolved.Pin!=args[2])throw new InvalidDataException("Unexpected role authority pin.");
+    var bytes=AdcManagedPersistenceAuthority.Read(resolved.Path,16384);
+    try
+    {
+        if(Convert.ToHexString(SHA256.HashData(bytes))!=resolved.Pin)
+            throw new InvalidDataException("Role authority readback differs.");
+    }
+    finally{CryptographicOperations.ZeroMemory(bytes);}
+    return;
+}
 AdcListenerPlanTests.Run();
 AdcDeploymentJournalTests.Run();
 AdcDeploymentCoordinatorTests.Run();

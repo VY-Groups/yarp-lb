@@ -95,9 +95,13 @@ var plan = AdcListenerPlan.ReadFromEnvironment();
 if (plan is not null)
     plan.RequireExact(config.Tcp.Select(x => new AdcListenerPlan.Entry(x.Name,x.ListenHost,x.ListenPort,"TCP"))
         .Concat(config.Udp.Select(x => new AdcListenerPlan.Entry(x.Name,x.ListenHost,x.ListenPort,"UDP"))), true);
+var managedLinuxPersistence = false;
+#if GATEWAYCORE_COMMERCIAL
+managedLinuxPersistence = OperatingSystem.IsLinux() && managedScope is not null;
+#endif
 using var sharedPersistence = L4SharedPersistence.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_L4_PERSISTENCE_FILE"),
-    Environment.GetEnvironmentVariable("GATEWAY_L4_PERSISTENCE_SHA256"), configurationBytes, config);
+    Environment.GetEnvironmentVariable("GATEWAY_L4_PERSISTENCE_SHA256"), configurationBytes, config, managedLinuxPersistence);
 // Bind every socket before starting any forwarding loop. A failed bind disposes
 // all earlier reservations and never publishes partial engine readiness.
 using var reserved = new L4SocketReservations();

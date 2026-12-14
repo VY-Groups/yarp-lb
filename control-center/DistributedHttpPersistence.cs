@@ -53,16 +53,22 @@ internal sealed class DistributedHttpPersistence : IDisposable
         value.Length >= 1 && value.Length <= max &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-');
 
-    internal static DistributedHttpPersistence? FromFile(string? path, string? pin)
+    internal static DistributedHttpPersistence? FromFile(string? path, string? pin, bool managedLinux = false)
     {
+        if (managedLinux) (path,pin) = AdcManagedPersistenceAuthority.Resolve("gateway",path,pin);
         if (path is null && pin is null) return null;
         if (path is null || !Digest(pin)) throw new InvalidOperationException("Persistence requires a private file and independent digest.");
         byte[]? bytes = null, key = null;
         ConnectionMultiplexer? redis = null;
         try
         {
-            bytes = EnterpriseOidcPolicy.ReadPrivate(path, 16384);
-            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin) throw new InvalidDataException();
+            bytes = managedLinux ? AdcManagedPersistenceAuthority.Read(path,16384)
+                : OperatingSystem.IsLinux()
+                    ? GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"HTTP persistence settings",16384,requireSingleLink:true)
+                    : EnterpriseOidcPolicy.ReadPrivate(path, 16384);
+            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin ||
+                !GatewayCore.Gslb.Contracts.StrictJsonPropertyNames.HasNoDuplicates(bytes))
+                throw new InvalidDataException();
             var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web)
             {
                 UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
