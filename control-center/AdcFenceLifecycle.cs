@@ -148,8 +148,7 @@ internal sealed class AdcFenceLifecycle
             throw new InvalidOperationException("Exact release-bound terminal upgrade evidence required.");
         // Reuse the durable CAS release protocol. No ordinary deployment
         // journal is fabricated or rewritten by the binary upgrade.
-        Complete(new(3,a.Transaction,a.Sequence,committed?Phase.Committed:Phase.RolledBack,
-            a.Before,a.After,new(evidence.Configuration,true,true)));
+        Complete(AdcDeploymentJournal.UpgradeBaseline(terminal));
     }
     // Recover only the immutable completion of this already verified
     // transaction. A lost response is not permission to acquire a fence,

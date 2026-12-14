@@ -225,10 +225,9 @@ internal sealed class AdcDeploymentJournal
             i.PreviousSource==i.TargetSource||
             new[]{i.PreviousSource,i.TargetSource}.Any(s=>s is not {Length:40}||s.Any(c=>c is not (>= 'a' and <= 'f' or >= '0' and <= '9'))))
             throw new InvalidDataException("Exact release-bound terminal upgrade evidence required.");
-        if(i.Before.GatewayAuthoritySha256 is not null||i.Before.L4AuthoritySha256 is not null||
-           i.After.GatewayAuthoritySha256 is not null||i.After.L4AuthoritySha256 is not null)
-            throw new InvalidDataException("Authority-bound release upgrade requires separate integrated acceptance.");
-        var schema=i.Before.GatewayListenerSettingsSha256 is not null&&i.After.GatewayListenerSettingsSha256 is not null?3:2;
+        AdcUpgradeCoordinator.RequireStablePersistence(i.Before,i.After);
+        var schema=SchemaFor(i.Before);
+        if(schema!=SchemaFor(i.After))throw new InvalidDataException("Upgrade snapshot schemas differ.");
         var state=new State(schema,i.Transaction,i.Sequence,committed?Phase.Committed:Phase.RolledBack,
             i.Before,i.After,new(observed.Configuration,true,true));
         Validate(state);
