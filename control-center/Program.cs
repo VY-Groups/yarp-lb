@@ -146,6 +146,44 @@ if(args.Length>0&&args[0]=="--adc-import-persistence")
     return;
 }
 
+// Read the same typed YARP cluster configuration before first activation.
+// This command is observation-only: an independently approved authority
+// inventory and signed activation are still required. Live readiness must
+// prove the exact loaded cluster digest; a mismatch fails closed.
+if(args.Length>0&&args[0]=="--adc-offline-persistence-fingerprint")
+{
+    byte[]? snapshot=null;
+    try
+    {
+        if(args.Length!=3)throw new InvalidDataException("Expected cluster ID and independently approved Gateway digest.");
+        snapshot=AdcCommissioningImport.ReadOfflinePersistenceFingerprintInput(args[2]);
+        using var input=new MemoryStream(snapshot,writable:false);
+        var configuration=new ConfigurationBuilder().AddJsonStream(input).Build();
+        var services=new ServiceCollection();
+        services.AddLogging();
+        services.AddReverseProxy().LoadFromConfig(configuration.GetSection("ReverseProxy"));
+        using var provider=services.BuildServiceProvider();
+        var config=provider.GetRequiredService<Yarp.ReverseProxy.Configuration.IProxyConfigProvider>().GetConfig();
+        var cluster=config.Clusters.Single(c=>c.ClusterId==args[1]);
+        // Mirror the current shipping cluster filters in their registration
+        // order. VirtualServiceRouteFilter changes routes only.
+        foreach(var filter in new Yarp.ReverseProxy.Configuration.IProxyConfigFilter[]{
+            new DestinationAdmissionConfigFilter(),new ActiveCompoundConfigFilter(),
+            new SecureAffinityContract(),new ApplicationAccessFilter()})
+            cluster=await filter.ConfigureClusterAsync(cluster,CancellationToken.None);
+        if(!DistributedHttpPersistence.Reviewed(cluster))
+            throw new InvalidDataException("Reviewed shared persistence profile required.");
+        Console.WriteLine("ADC_OFFLINE_PERSISTENCE_FINGERPRINT "+DistributedHttpPersistence.ClusterDigest(cluster));
+    }
+    catch(Exception ex)
+    {
+        Console.Error.WriteLine("ADC offline persistence fingerprint refused: "+ex.GetType().Name);
+        Environment.ExitCode=78;
+    }
+    finally{if(snapshot is not null)CryptographicOperations.ZeroMemory(snapshot);}
+    return;
+}
+
 // Initial TLS cannot depend on a web dashboard that has not started yet.
 // This local command validates existing host-provisioned credentials and
 // writes only a new configuration file; no listeners or runtime state start.

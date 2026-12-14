@@ -192,6 +192,37 @@ internal static class AdcCommissioningImport
     }
 
 
+    // Read-only offline observation of the independently pinned fixed
+    // Gateway configuration. No arbitrary input path or provisioning write.
+    internal static byte[] ReadOfflinePersistenceFingerprintInput(string digest)
+    {
+        if(!FleetRolloutJournal.IsDigest(digest))
+            throw new InvalidDataException("Independent Gateway configuration digest required.");
+        if(Windows)
+        {
+            using var identity=WindowsIdentity.GetCurrent();
+            if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new InvalidDataException("Elevated persistence controller required.");
+        }
+        else if(!OperatingSystem.IsLinux()||AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!="0")
+            throw new InvalidDataException("Root persistence controller required.");
+        RequirePersistenceStopped();
+        var gateway=Path.Combine(Root,Gw,"config","appsettings.json");
+        var storage=new AdcProvisionedActiveStorage(Path.Combine(Root,"shared","manifest.json"),
+            gateway,Path.Combine(Root,L4,"config","l4.json"),Path.Combine(Root,Gw,"config","listeners.json"),
+            Windows?Sid("GatewayCoreYarp"):Id("-u",Gw),Windows?Sid("GatewayCoreL4"):Id("-u",L4));
+        var bytes=storage.Read(gateway,262144);
+        try
+        {
+            if(!StrictJsonPropertyNames.HasNoDuplicates(bytes)||!CryptographicOperations.FixedTimeEquals(
+                SHA256.HashData(bytes),Convert.FromHexString(digest)))
+                throw new InvalidDataException("Unapproved Gateway configuration snapshot.");
+            RequirePersistenceStopped();
+            return bytes;
+        }
+        catch {CryptographicOperations.ZeroMemory(bytes);throw;}
+    }
+
     // The controller-only fixed receipt contains pins, never credential bytes.
     // A prepared receipt is durable before any role destination is published.
     private sealed record PairReceipt(int Schema,string ManifestPin,string GatewayPin,string L4Pin,
