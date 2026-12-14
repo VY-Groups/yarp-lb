@@ -66,13 +66,26 @@ if(args.Length==3&&args[0]=="--disposable-managed-persistence-read")
     var resolved=AdcManagedPersistenceAuthority.Resolve(args[1],null,null);
     if(args[2]=="absent"&&resolved==(null,null))return;
     if(resolved.Path is null||resolved.Pin!=args[2])throw new InvalidDataException("Unexpected role authority pin.");
-    var bytes=AdcManagedPersistenceAuthority.Read(resolved.Path,16384);
+    var bytes=AdcManagedPersistenceAuthority.Read(args[1],resolved.Path,16384);
     try
     {
         if(Convert.ToHexString(SHA256.HashData(bytes))!=resolved.Pin)
             throw new InvalidDataException("Role authority readback differs.");
     }
     finally{CryptographicOperations.ZeroMemory(bytes);}
+    return;
+}
+if(args.Length==4&&args[0]=="--disposable-windows-persistence-readback")
+{
+    if(!OperatingSystem.IsWindows()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable Windows commissioning fixture only.");
+    using var identity=System.Security.Principal.WindowsIdentity.GetCurrent();
+    if(!new System.Security.Principal.WindowsPrincipal(identity).IsInRole(System.Security.Principal.WindowsBuiltInRole.Administrator))
+        throw new InvalidOperationException("Elevated fixture required.");
+    using var stream=AdcManagedPersistenceAuthority.OpenWindowsCommissioned(args[1],args[2]);
+    if(stream.Length is <1 or >16384||Convert.ToHexString(SHA256.HashData(stream))!=args[3])
+        throw new InvalidDataException("Windows authority readback differs.");
     return;
 }
 AdcListenerPlanTests.Run();

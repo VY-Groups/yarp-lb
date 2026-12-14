@@ -138,7 +138,7 @@ if(args.Length>0&&args[0]=="--adc-import-bootstrap")
     return;
 }
 
-// Separate protected Linux persistence authority import; never a routing write.
+// Separate protected native persistence authority import; never a routing write.
 if(args.Length>0&&args[0]=="--adc-import-persistence")
 {
     try{Environment.ExitCode=AdcCommissioningImport.ImportPersistence(args);}
@@ -346,7 +346,7 @@ using var sharedOidcRevocation = SharedOidcRevocation.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_OIDC_REVOCATION_REDIS_FILE"), oidcPolicy);
 using var distributedHttpPersistence = DistributedHttpPersistence.FromFile(
     Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_FILE"),
-    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_SHA256"), adcManaged && OperatingSystem.IsLinux());
+    Environment.GetEnvironmentVariable("GATEWAY_ADC_PERSISTENCE_SHA256"), adcManaged);
 using var externalAuditIntent = ExternalAuditIntent.FromEnvironment(
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_INTENT_URL"),
     Environment.GetEnvironmentVariable("GATEWAY_AUDIT_NODE_ID"),

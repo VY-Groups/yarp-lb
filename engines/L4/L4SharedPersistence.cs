@@ -74,9 +74,9 @@ internal sealed class L4SharedPersistence : IDisposable
         }
     }
 
-    internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config, bool managedLinux = false)
+    internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config, bool managedNative = false)
     {
-        if (managedLinux) (path,pin) = AdcManagedPersistenceAuthority.Resolve("l4",path,pin);
+        if (managedNative) (path,pin) = AdcManagedPersistenceAuthority.Resolve("l4",path,pin);
         var required = config.Tcp.Concat(config.Udp).Where(l => l.RequireSharedPersistence)
             .Select(l => l.Name).ToHashSet(StringComparer.Ordinal);
         if (path is null && pin is null && required.Count == 0) return null;
@@ -85,8 +85,8 @@ internal sealed class L4SharedPersistence : IDisposable
         ConnectionMultiplexer? redis = null;
         try
         {
-            if (OperatingSystem.IsWindows()) CheckWindows(path);
-            bytes = managedLinux ? AdcManagedPersistenceAuthority.Read(path,16384)
+            if (OperatingSystem.IsWindows() && !managedNative) CheckWindows(path);
+            bytes = managedNative ? AdcManagedPersistenceAuthority.Read("l4",path,16384)
                 : PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
             if (Convert.ToHexString(SHA256.HashData(bytes)) != pin ||
                 !StrictJsonPropertyNames.HasNoDuplicates(bytes)) throw new InvalidDataException();
