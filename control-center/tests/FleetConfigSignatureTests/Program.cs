@@ -52,9 +52,10 @@ if(args.Length==2&&args[0]=="--adc-import-bootstrap")
 }
 if(args.Length==3&&args[0]=="--disposable-interrupt-paired-import")
 {
-    if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+    if((!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows())||
+       Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
        Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||args[1]!="pair")
-        throw new InvalidOperationException("Disposable hosted Linux interruption fixture only.");
+        throw new InvalidOperationException("Disposable hosted interruption fixture only.");
     Environment.ExitCode=AdcCommissioningImport.ImportPersistence(["--adc-import-persistence",args[1],args[2]],()=>
     {
         Console.WriteLine("ADC_PAIR_PUBLICATION_INTERRUPT_READY");Console.Out.Flush();

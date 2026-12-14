@@ -435,11 +435,12 @@ internal static class AdcCommissioningImport
                     {
                         // A crash may occur either before or after final
                         // chmod/chown. Accept only these two protected states.
-                        using(var pending=!Windows&&File.GetUnixFileMode(path)==
-                            (UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead)
-                            ?PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group)
-                            :PrivateKeyFileSecurity.OpenPrivateFileRead(path,
-                                "ADC interrupted persistence temporary file",requireSingleLink:true)){}
+                        using(var pending=Windows
+                            ?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path,pending:true)
+                            :File.GetUnixFileMode(path)==(UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead)
+                                ?PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group)
+                                :PrivateKeyFileSecurity.OpenPrivateFileRead(path,
+                                    "ADC interrupted persistence temporary file",requireSingleLink:true)){}
                         File.Delete(path);
                     }
                     CheckDestinationParent(entry,path);

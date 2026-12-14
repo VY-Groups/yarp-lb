@@ -420,8 +420,40 @@ try{
             Must ($LASTEXITCODE -eq 78 -and @($pairOutputs|Where-Object {Test-Path -LiteralPath $_}).Count -eq 0) 'Invalid second role published authority'
             [IO.File]::WriteAllText($pairManifest,($pairPins|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
             $pairPin=(Get-FileHash -LiteralPath $pairManifest -Algorithm SHA256).Hash
+            $pairReceipt=Join-Path $root 'controller\persistence-pair-install.json'
+            $pairGate=Join-Path $root 'controller\persistence-pair-install.lock'
+            if($env:RUNNER_ENVIRONMENT -ceq 'github-hosted'){
+                # Pause the actual importer in a disposable test-only process;
+                # recover via the independently verified signed shipping Setup.
+                Invoke-Dotnet @('build','control-center/tests/FleetConfigSignatureTests/FleetConfigSignatureTests.csproj','-c','Release')
+                $testDll=(Resolve-Path -LiteralPath 'control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll').Path
+                $start=[Diagnostics.ProcessStartInfo]::new()
+                $start.FileName=(Get-Command dotnet -CommandType Application).Source
+                $start.Arguments='"'+$testDll+'" --disposable-interrupt-paired-import pair '+$pairPin
+                $start.UseShellExecute=$false
+                $start.RedirectStandardOutput=$true
+                $start.RedirectStandardError=$true
+                $child=[Diagnostics.Process]::Start($start)
+                try{
+                    $line=$child.StandardOutput.ReadLineAsync()
+                    Must ($line.Wait(60000) -and $line.Result -ceq 'ADC_PAIR_PUBLICATION_INTERRUPT_READY') 'Paired importer did not reach durable interruption point'
+                    $prepared=Get-Content -LiteralPath $pairReceipt -Raw | ConvertFrom-Json
+                    Must ($prepared.state -ceq 'prepared' -and $prepared.manifestPin -ceq $pairPin) 'Prepared pair receipt differs'
+                    Must ((Get-FileHash -LiteralPath $pairOutputs[0] -Algorithm SHA256).Hash -ceq $pairPins['gateway.json']) 'First durable role publication differs'
+                    Must (@($pairOutputs[1..3]|Where-Object {Test-Path -LiteralPath $_}).Count -eq 0) 'Unexpected second publication before interruption'
+                }finally{
+                    if(-not $child.HasExited){$child.Kill()}
+                    Must ($child.WaitForExit(15000)) 'Disposable importer failed to terminate'
+                    $child.Dispose()
+                }
+                $null=& $setup authority persistence-import pair ('0'*64)
+                Must ($LASTEXITCODE -eq 78 -and (Get-FileHash -LiteralPath $pairOutputs[0] -Algorithm SHA256).Hash -ceq $pairPins['gateway.json']) 'Wrong recovery pin changed prepared publication'
+            }
             $out=@(& $setup authority persistence-import pair $pairPin)
             Must ($LASTEXITCODE -eq 0 -and $out -ccontains 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE persistence-import pair') 'Signed paired import refused'
+            $ready=Get-Content -LiteralPath $pairReceipt -Raw | ConvertFrom-Json
+            Must ($ready.state -ceq 'ready' -and $ready.manifestPin -ceq $pairPin -and $ready.gatewayPin -ceq $pairPins['gateway.json'] -and $ready.l4Pin -ceq $pairPins['l4.json']) 'Durable paired receipt differs'
+            if($env:RUNNER_ENVIRONMENT -ceq 'github-hosted'){Write-Output 'ADC_WINDOWS_ACTUAL_IMPORT_PROCESS_KILL_SIGNED_RECOVERY_PASS'}
             $null=& $setup authority persistence-import pair $pairPin
             Must ($LASTEXITCODE -eq 78) 'Duplicate paired import accepted'
             foreach($role in @('gateway','l4')){
@@ -431,7 +463,11 @@ try{
                 Must ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -ceq $pairPins[$role+'.json'] -and [IO.File]::ReadAllText($pinFile) -ceq $pairPins[$role+'.json']) 'Paired authority bytes differ'
                 Remove-Item -LiteralPath $settings,$pinFile,(Join-Path $persistenceStage ($role+'.json')) -Force
             }
-            Remove-Item -LiteralPath $pairManifest -Force
+            # Dispose only this isolated fixture transaction after proving
+            # its exact completed receipt and removing its four publications.
+            # Never remove a production transaction receipt in shipping code.
+            Must (@($pairOutputs|Where-Object {Test-Path -LiteralPath $_}).Count -eq 0) 'Disposable pair outputs remain'
+            Remove-Item -LiteralPath $pairManifest,$pairReceipt,$pairGate -Force
             Write-Output 'ADC_WINDOWS_SIGNED_PERSISTENCE_PAIR_IMPORT_PASS'
             Write-Output 'ADC_WINDOWS_SIGNED_PERSISTENCE_IMPORT_PASS'
         }finally{Remove-Item -LiteralPath $persistenceStage -Force}
