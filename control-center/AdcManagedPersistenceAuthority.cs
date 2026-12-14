@@ -77,10 +77,10 @@ internal static class AdcManagedPersistenceAuthority
     // The importer may read back the exact file as administrator; the
     // traffic-engine Resolve entry point separately verifies the current SID.
     [SupportedOSPlatform("windows")]
-    internal static FileStream OpenWindowsCommissioned(string role,string path)
+    internal static FileStream OpenWindowsCommissioned(string role,string path,bool pending=false)
     {
         var directory = DirectoryFor(role);
-        if (!new[]{SettingsName,PinName}.Any(n=>string.Equals(Path.Combine(directory,n),path,StringComparison.OrdinalIgnoreCase)))
+        if (!new[]{SettingsName,PinName}.Any(n=>string.Equals(Path.Combine(directory,n+(pending?".pair-pending":"")),path,StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("Unexpected fixed persistence file.");
         CheckWindowsDirectories(role);
         var stream = PrivateKeyFileSecurity.OpenPrivateFileRead(path,"ADC role persistence authority",requireSingleLink:true);

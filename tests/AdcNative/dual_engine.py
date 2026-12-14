@@ -42,6 +42,8 @@ commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
 upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
 rotation=os.environ.get("GC_ADC_PERSISTENCE_ROTATION")=="true"
+paired_refusal=os.environ.get("GC_ADC_PAIRED_REFUSAL")=="true"
+if paired_refusal and not rotation:raise RuntimeError("Paired refusal requires dedicated licensed persistence fixture")
 if rotation and (windows or not commercial or not separate or upgrade_target):
     raise RuntimeError("Dedicated hosted licensed Linux persistence rotation fixture required")
 if upgrade_target and (not commercial or not separate or (windows and os.environ.get("GC_ADC_WINDOWS_TWO_VERSION")!="true")):raise RuntimeError("Explicit licensed two-source fixture required")
@@ -710,9 +712,6 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     raise RuntimeError("Managed Gateway did not reject a shared-group role configuration")
             finally:
                 os.chown(config_path,original.st_uid,original.st_gid)
-        if rotation:
-            l4_digest=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper()
-            import_authority("l4",persistence_authority("l4","old",l4_digest))
         licensed_initial=bool(commercial and separate)
         approved_input=None
         if licensed_initial:
@@ -776,14 +775,66 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                         print(line,flush=True)
                 if r.returncode or "ADC_NATIVE_"+op.upper().replace("-","_")+"_PASS" not in r.stdout:
                     raise RuntimeError("Signed activation acceptance failed: "+r.stderr[-4000:])
-            if scenario!="positive":
+            if rotation:
+                # Dedicated pristine paired-authority scenario: no previous
+                # activation or administrator bootstrap. The ordinary licensed
+                # native fixture still exercises legacy OTP/SSO refusals.
+                if (engine_state/"admin-users.json").exists() or not all(stopped(name) for name in names):
+                    raise RuntimeError("Pristine paired activation requires absent administrator inventory and stopped engines")
+                l4_digest=hashlib.sha256(active["l4.json"].read_bytes()).hexdigest().upper()
+                gateway_digest=hashlib.sha256(active["appsettings.json"].read_bytes()).hexdigest().upper()
+                fingerprint_command=[dotnet,gateway/"GatewayCoreYarp.dll","--adc-offline-persistence-fingerprint","shared"]
+                rejected=run([*fingerprint_command,"0"*64],False,timeout=30)
+                if rejected.returncode!=78:raise RuntimeError("Unapproved offline fingerprint accepted")
+                result=run([*fingerprint_command,gateway_digest],timeout=30)
+                match=re.fullmatch(r"ADC_OFFLINE_PERSISTENCE_FINGERPRINT ([0-9A-F]{64})",result.stdout.strip())
+                if not match:raise RuntimeError("Offline typed fingerprint absent")
+                fingerprint=match.group(1)
+                pair_raw={"gateway":persistence_authority("gateway","old",fingerprint),
+                          "l4":persistence_authority("l4","old",l4_digest)}
+                pair_stage=commissioned/"controller/persistence-import"
+                pair_stage.mkdir(mode=0o700,exist_ok=True)
+                for role,raw in pair_raw.items():private_create(pair_stage/(role+".json"),raw)
+                pair_manifest=json.dumps({role+".json":hashlib.sha256(raw).hexdigest().upper() for role,raw in pair_raw.items()}).encode()
+                private_create(pair_stage/"pair.json",pair_manifest)
+                pair_pin=hashlib.sha256(pair_manifest).hexdigest().upper()
+                base=["/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],finalizer_env["GC_ADC_FINALIZER_SOURCE"],
+                      finalizer_env["GC_ADC_FINALIZER_VERIFIER"],finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],
+                      finalizer_env["GC_ADC_FINALIZER_TRUST"],finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],pair_stage/"pair.json"]
+                try:
+                    result=run([*base,pair_pin,"persistence-import-pair"],timeout=180)
+                    if result.stdout.strip()!="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" pair":
+                        raise RuntimeError("Signed paired import evidence absent")
+                finally:
+                    for name in ("gateway.json","l4.json","pair.json"):(pair_stage/name).unlink()
+                for name,path in active.items():(candidate/name).write_bytes(path.read_bytes())
+                changed=json.loads((candidate/"appsettings.json").read_bytes())
+                changed["FixtureMarker"]="paired-signed-activation"
+                write(candidate/"appsettings.json",changed)
+                for role,raw in pair_raw.items():private_create(candidate/(role+"-authority.json"),raw)
+                if (engine_state/"admin-users.json").exists() or not all(stopped(name) for name in names):
+                    raise RuntimeError("Offline authority provisioning changed runtime state")
+                if paired_refusal:
+                    activate("paired-activation-rollback",105,dict(approved_input,privacyVersion=wrong_version))
+                    if not all(stopped(name) for name in names) or (engine_state/"admin-users.json").exists():
+                        raise RuntimeError("Pristine paired refusal did not restore stopped uninitialized baseline")
+                    if any((commissioned/account/"config"/name).exists()
+                           for account in ("gateway-gateway","gateway-l4")
+                           for name in ("persistence.json","persistence.sha256")):
+                        raise RuntimeError("Combined rollback left provisioned authority files")
+                    if binding_snapshot():raise RuntimeError("Refused activation unexpectedly created Redis bindings")
+                    print("ADC_LICENSED_PRISTINE_PAIRED_ACTIVATION_ROLLBACK_PASS",flush=True)
+                    raise SystemExit(0)
+                activate("paired-activation-commit",105,approved_input)
+                print("ADC_LICENSED_PRISTINE_PAIRED_ACTIVATION_PASS",flush=True)
+            elif scenario!="positive":
                 activate("activation-rollback",101,dict(approved_input,privacyVersion=wrong_version))
                 if not all(stopped(name) for name in names):
                     raise RuntimeError("Signed refusal did not restore stopped services")
             if scenario=="rollback":
                 print("ADC_WINDOWS_ISOLATED_SIGNED_ROLLBACK_PASS",flush=True)
                 raise SystemExit(0) # finally still restores/disables disposable services
-            activate("activation-commit",102,approved_input)
+            if not rotation:activate("activation-commit",102,approved_input)
             if baseline_only:
                 print("ADC_WINDOWS_PINNED_PREVIOUS_BASELINE_PASS",flush=True)
                 raise SystemExit(0)
@@ -914,7 +965,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
         if len(accounts)!=1 or accounts[0]["username"]!="native_ci_admin" or accounts[0]["role"]!="Administrator":
             raise RuntimeError("Initial bootstrap/login changed administrator inventory")
         print("ADC_NATIVE_CSRF_PRIVACY_SINGLE_ADMIN_PASS",flush=True)
-        if licensed_initial:
+        if licensed_initial and not rotation:
             # Enable a verified real mail relay through the authenticated
             # product API, not by replacing private state or faking a challenge.
             mail={"enabled":False,"host":"127.0.0.1","port":mailport,
@@ -1055,25 +1106,18 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if r.returncode or marker not in r.stdout:
                 raise RuntimeError("native transaction failed: "+r.stderr[-10000:])
         if rotation:
-            # Initial activation uses the normal signed stopped-baseline
-            # path; the shared HTTPS cluster fails closed until separately
-            # commissioned. No legacy deployment history is deleted.
+            # The first licensed activation already provisioned both roles.
+            # Confirm the live authenticated model matches the offline typed
+            # fingerprint, not merely the expected staged bytes.
+            observed_fingerprint=admin_call("GET","/admin/api/virtual-servers/persistence-fingerprint/shared")["clusterSha256"]
+            if observed_fingerprint!=fingerprint:raise RuntimeError("Live typed fingerprint differs from independently pinned offline observation")
+            print("ADC_OFFLINE_LIVE_PERSISTENCE_FINGERPRINT_MATCH_PASS",flush=True)
             def shared_http(expected):
                 try:
                     with opener.open(f"https://127.0.0.1:{https_port}/persist",timeout=5) as response:
                         return expected==200 and response.status==200 and response.read()==b"native-adc-ok"
                 except urllib.error.HTTPError as exc:
                     status=exc.code;exc.close();return expected==status
-            if not shared_http(503):raise RuntimeError("Uncommissioned shared HTTPS cluster did not refuse")
-            fingerprint=admin_call("GET","/admin/api/virtual-servers/persistence-fingerprint/shared")["clusterSha256"]
-            for name in names:
-                if native("stop",name).returncode:raise RuntimeError("Offline commissioning stop refused")
-            for name in names:wait(lambda n=name:stopped(n),"offline commissioning "+name)
-            for name in names:run(["systemctl","disable",name])
-            import_authority("gateway",persistence_authority("gateway","old",fingerprint),release_verified=True)
-            for name in reversed(names):
-                if native("start",name).returncode:raise RuntimeError("Commissioned native start refused")
-            wait(readiness,"authenticated ready commissioned baseline")
             def all_traffic():
                 if not shared_http(200):return False
                 payload=b"native-adc-echo"
@@ -1102,7 +1146,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     target.unlink(missing_ok=True)
                     private_create(target,persistence_authority(role,side,digest))
             prepare_rotation("new","new")
-            invoke("persistence-commit",105)
+            invoke("persistence-commit",106)
             wait(all_traffic,"signed rotated shared HTTPS TCP UDP")
             committed=exact_authorities()
             for role in role_dirs:
@@ -1114,7 +1158,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             # L4 candidate is valid but Gateway authentication is invalid:
             # actual partial startup must restore both role settings and pins.
             prepare_rotation("invalid","old")
-            invoke("persistence-rollback",106)
+            invoke("persistence-rollback",107)
             wait(all_traffic,"restored shared HTTPS TCP UDP")
             if exact_authorities()!=committed or binding_snapshot()!=baseline:
                 raise RuntimeError("Signed rollback changed prior authority or Redis bindings")

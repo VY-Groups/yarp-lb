@@ -81,6 +81,16 @@ internal static class AdcNativeDualEngineAcceptance
                 throw new InvalidOperationException("Dedicated licensed Linux rotation fixture required.");
             operation=operation["persistence-".Length..];
         }
+        var pairedActivation=operation is "paired-activation-commit" or "paired-activation-rollback";
+        if(pairedActivation)
+        {
+            if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
+                Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT") is null||
+                Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true")
+                throw new InvalidOperationException("Dedicated licensed Linux paired activation fixture required.");
+            operation=operation["paired-".Length..];
+        }
+        var authorityBound=rotation||pairedActivation;
         var activation=operation is "activation-rollback" or "activation-commit";
         var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
         if(!activation&&!upgrade&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
@@ -101,14 +111,14 @@ internal static class AdcNativeDualEngineAcceptance
             Path.Combine(adcRoot,adcL4,"config","l4.json"),
             Path.Combine(adcRoot,adcGateway,"config","listeners.json")}:
             new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}.Select(name=>Path.Combine(config,name)).ToArray();
-        AdcDeploymentBundle Read(string directory)
+        AdcDeploymentBundle Read(string directory,bool includeAuthority=true)
         {
             var paths=directory==config?activePaths:new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}
                 .Select(name=>Path.Combine(directory,name)).ToArray();
             byte[]? gw=null,l4Bytes=null;
             try
             {
-                if(rotation)
+                if(authorityBound&&includeAuthority)
                 {
                     if(directory==config)(gw,l4Bytes)=AdcPersistenceDeploymentFiles.Commissioned().Read();
                     else
@@ -236,7 +246,7 @@ internal static class AdcNativeDualEngineAcceptance
                 JsonSerializer.Serialize(stream,value,json);stream.Flush(true);
             }
             var approvalPath=Path.Combine(secrets,"approval-"+sequence+".json");
-            Write(approvalPath,new AdcHostApproval.Document(rotation?4:3,node,tx,sequence,0,revision,before.Identity,after.Identity,["vip-http"]));
+            Write(approvalPath,new AdcHostApproval.Document(authorityBound?4:3,node,tx,sequence,0,revision,before.Identity,after.Identity,["vip-http"]));
             var grantPath=Path.Combine(secrets,"grant-"+sequence+".json");
             Write(grantPath,grant);
             object PinFile(string path)=>new {path,sha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))};
@@ -296,14 +306,14 @@ internal static class AdcNativeDualEngineAcceptance
                     l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled};
             }
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
-            var policyDocument=JsonSerializer.SerializeToNode(new {schema=rotation?3:separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
+            var policyDocument=JsonSerializer.SerializeToNode(new {schema=authorityBound?3:separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
                 gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
-                    purpose=rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy},json)!.AsObject();
-            if(rotation)policyDocument["persistence"]=JsonSerializer.SerializeToNode(new {
+                    purpose=pairedActivation?"persistence-initial-activation":rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy},json)!.AsObject();
+            if(authorityBound)policyDocument["persistence"]=JsonSerializer.SerializeToNode(new {
                 gateway=Path.Combine(candidate,"gateway-authority.json"),l4=Path.Combine(candidate,"l4-authority.json")},json);
             Write(policyPath,policyDocument);
             string? healthJson=null;
@@ -442,7 +452,26 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(row.GetProperty("transaction").GetString()==tx&&row.GetProperty("epoch").GetInt64()>0&&
                     row.GetProperty("released").GetBoolean()&&row.GetProperty("outcome").GetString()==(refused?"rolled-back":"activated"),
                     "durable signed activation receipt and real fence release");
-                Must(Read(config).Identity==before.Identity,"initial activation preserves all active bytes");
+                var pairedRefusal=pairedActivation&&refused;
+                void VerifyPairCompensation()
+                {
+                    var pairPath=Path.Combine(adcRoot,"controller","persistence-pair-install.json");
+                    using var pairProof=JsonDocument.Parse(File.ReadAllBytes(pairPath));
+                    var pair=pairProof.RootElement;
+                    Must(pair.GetProperty("state").GetString()=="rolled-back"&&
+                        pair.GetProperty("transaction").GetString()==tx&&
+                        pair.GetProperty("gatewayPin").GetString()==before.Identity.GatewayAuthoritySha256&&
+                        pair.GetProperty("l4Pin").GetString()==before.Identity.L4AuthoritySha256&&
+                        pair.GetProperty("policyPin").GetString()==Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath))),
+                        "combined rollback receipt matches original signed authority and policy");
+                    Must(AdcPersistenceDeploymentFiles.Commissioned().Paths.All(path=>!Path.Exists(path)),
+                        "combined rollback removed every newly provisioned authority file");
+                    Must(Read(config,includeAuthority:false).Identity==(before.Identity with
+                        {GatewayAuthoritySha256=null,L4AuthoritySha256=null}),
+                        "combined rollback preserved exact non-authority configuration");
+                }
+                if(pairedRefusal)VerifyPairCompensation();
+                else Must(Read(config).Identity==before.Identity,"initial activation preserves all active bytes");
                 if(refused)
                 {
                     Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"both native services restored to stopped baseline");
@@ -455,7 +484,10 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(Operator("recover-activation")==expectedStatus&&File.ReadAllBytes(receiptFile).SequenceEqual(terminalBytes),
                     "terminal activation recovery is idempotent");
                 if(refused)
+                {
                     Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"recovery leaves native services stopped");
+                    if(pairedRefusal)VerifyPairCompensation();
+                }
                 else
                     Must(Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,"recovery leaves running processes unchanged");
                 var bootReceipt=Path.Combine(journalDir,"adc-boot-"+tx+".json");
@@ -513,6 +545,19 @@ internal static class AdcNativeDualEngineAcceptance
                     Must(Operator("verify-reboot")==78&&File.ReadAllBytes(bootReceipt).SequenceEqual(bootBytes)&&
                          Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,
                          "same-boot readiness cannot masquerade as OS reboot acceptance");
+                    if(pairedActivation)
+                    {
+                        var pairReceipt=Path.Combine(adcRoot,"controller","persistence-pair-install.json");
+                        using var pairProof=JsonDocument.Parse(File.ReadAllBytes(pairReceipt));
+                        var pair=pairProof.RootElement;
+                        Must(pair.GetProperty("state").GetString()=="committed"&&
+                            pair.GetProperty("transaction").GetString()==tx&&
+                            pair.GetProperty("gatewayPin").GetString()==before.Identity.GatewayAuthoritySha256&&
+                            pair.GetProperty("l4Pin").GetString()==before.Identity.L4AuthoritySha256&&
+                            pair.GetProperty("policyPin").GetString()==rebootPin,
+                            "paired authority receipt bound to licensed committed activation and boot");
+                        Console.WriteLine("ADC_NATIVE_PAIRED_ACTIVATION_COMMIT_PASS");
+                    }
                     Console.WriteLine("ADC_LICENSED_COMPLETE_INITIAL_INSTALL_PASS");
                     // Reset only the disposable fixture's startup policy
                     // for the later independent boot-interruption scenario.
@@ -521,7 +566,51 @@ internal static class AdcNativeDualEngineAcceptance
                     AdcNativeServiceControl.SetBoot(Engine.L4,l4Pin,false,timeout);
                     Must(!BootEnabled(Engine.Gateway,gatewayPin)&&!BootEnabled(Engine.L4,l4Pin),
                         "disposable test teardown restored manual startup");
+                    if(pairedActivation)
+                    {
+                        // Real licensed Linux engines and real Raft quorum;
+                        // inject failure only AFTER native systemd readback
+                        // proves the first startup mode actually changed.
+                        // This checks boot compensation independently of the
+                        // signed installer; do not recycle its receipts.
+                        var faultTx="rollout_"+Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+                        using var faultQuorum=FleetQuorum.Open(Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!,true)
+                            ??throw new InvalidOperationException("Native boot failure fixture needs real quorum.");
+                        using var localGate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+                        var fence=new AdcRaftFence(faultQuorum);
+                        var bootFaultEpoch=fence.Acquire(faultTx,0);
+                        void RequireFaultFence()=>fence.Assert(faultTx,bootFaultEpoch);
+                        var faultBoot=new AdcBootConfiguration(journalDir,faultTx,rebootPin,gatewayPin,l4Pin,
+                            ()=>{RequireFaultFence();Must(Read(config).Identity==before.Identity,"boot failure exact authority baseline");},
+                            RequireFaultFence);
+                        var injected=false;var refusedBoot=false;
+                        try
+                        {
+                            faultBoot.EnableWithinActivation(()=>
+                            {
+                                RequireFaultFence();
+                                Must(BootEnabled(Engine.L4,l4Pin)&&!BootEnabled(Engine.Gateway,gatewayPin),
+                                    "actual first native startup mode changed before injected fault");
+                                injected=true;throw new IOException("Disposable failure after native L4 boot enablement.");
+                            });
+                        }
+                        catch(InvalidOperationException e) when(e.Message=="Integrated automatic startup refused.")
+                        {refusedBoot=true;}
+                        Must(injected&&refusedBoot,"native boot fault must reach compensation");
+                        faultBoot.RestoreWithinActivation();
+                        var faultReceipt=Path.Combine(journalDir,"adc-boot-"+faultTx+".json");
+                        using var faultProof=JsonDocument.Parse(File.ReadAllBytes(faultReceipt));
+                        RequireFaultFence();
+                        Must(faultProof.RootElement.GetProperty("state").GetString()=="restored"&&
+                             !BootEnabled(Engine.Gateway,gatewayPin)&&!BootEnabled(Engine.L4,l4Pin)&&
+                             Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4&&
+                             Read(config).Identity==before.Identity,
+                            "real boot failure restored startup modes without altering existing authority or process identity");
+                        fence.Release(faultTx,bootFaultEpoch,"rolled-back");
+                        Console.WriteLine("ADC_NATIVE_FENCED_BOOT_FAILURE_COMPENSATION_PASS");
+                    }
                 }
+                if(pairedRefusal)Console.WriteLine("ADC_NATIVE_PAIRED_ACTIVATION_ROLLBACK_PASS");
                 Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
                 return;
             }

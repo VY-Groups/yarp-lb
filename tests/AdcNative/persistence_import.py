@@ -116,7 +116,26 @@ with registered_services():
     good=stage_pair(pins)
     invoke(["--adc-import-persistence","pair","0"*64],False)
     assert absent()
+    # Kill the actual importer process after its first durable publication;
+    # the test-only callback pauses without exposing a shipping fault switch.
+    import select
+    with subprocess.Popen(cmd+["--disposable-interrupt-paired-import","pair",good],
+                          stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True) as child:
+        try:
+            readable,_,_=select.select([child.stdout],[],[],30)
+            assert readable and child.stdout.readline().strip()=="ADC_PAIR_PUBLICATION_INTERRUPT_READY"
+            receipt=root/"controller/persistence-pair-install.json"
+            prepared=json.loads(receipt.read_bytes())
+            assert prepared["state"]=="prepared" and prepared["manifestPin"]==good
+            assert (role_paths["gateway"]/"persistence.json").read_bytes()==role_data["gateway"]
+            assert not (role_paths["gateway"]/"persistence.sha256").exists()
+            assert not (role_paths["l4"]/"persistence.json").exists()
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+        assert child.returncode==-9
     invoke(["--adc-import-persistence","pair",good],True)
+    print("ADC_MANAGED_PERSISTENCE_ACTUAL_IMPORT_PROCESS_KILL_RECOVERED")
     receipt=root/"controller/persistence-pair-install.json"
     ready=json.loads(receipt.read_bytes())
     assert ready["state"]=="ready" and ready["manifestPin"]==good

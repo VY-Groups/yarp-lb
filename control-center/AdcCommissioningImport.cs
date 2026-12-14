@@ -192,6 +192,37 @@ internal static class AdcCommissioningImport
     }
 
 
+    // Read-only offline observation of the independently pinned fixed
+    // Gateway configuration. No arbitrary input path or provisioning write.
+    internal static byte[] ReadOfflinePersistenceFingerprintInput(string digest)
+    {
+        if(!FleetRolloutJournal.IsDigest(digest))
+            throw new InvalidDataException("Independent Gateway configuration digest required.");
+        if(Windows)
+        {
+            using var identity=WindowsIdentity.GetCurrent();
+            if(!new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
+                throw new InvalidDataException("Elevated persistence controller required.");
+        }
+        else if(!OperatingSystem.IsLinux()||AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!="0")
+            throw new InvalidDataException("Root persistence controller required.");
+        RequirePersistenceStopped();
+        var gateway=Path.Combine(Root,Gw,"config","appsettings.json");
+        var storage=new AdcProvisionedActiveStorage(Path.Combine(Root,"shared","manifest.json"),
+            gateway,Path.Combine(Root,L4,"config","l4.json"),Path.Combine(Root,Gw,"config","listeners.json"),
+            Windows?Sid("GatewayCoreYarp"):Id("-u",Gw),Windows?Sid("GatewayCoreL4"):Id("-u",L4));
+        var bytes=storage.Read(gateway,262144);
+        try
+        {
+            if(!StrictJsonPropertyNames.HasNoDuplicates(bytes)||!CryptographicOperations.FixedTimeEquals(
+                SHA256.HashData(bytes),Convert.FromHexString(digest)))
+                throw new InvalidDataException("Unapproved Gateway configuration snapshot.");
+            RequirePersistenceStopped();
+            return bytes;
+        }
+        catch {CryptographicOperations.ZeroMemory(bytes);throw;}
+    }
+
     // The controller-only fixed receipt contains pins, never credential bytes.
     // A prepared receipt is durable before any role destination is published.
     private sealed record PairReceipt(int Schema,string ManifestPin,string GatewayPin,string L4Pin,
@@ -332,7 +363,7 @@ internal static class AdcCommissioningImport
     // Separate one-shot commissioning operation. Existing bootstrap inventory
     // and its exact signature contract stay unchanged. No service starts,
     // overwrite, rotation or live configuration mutation is performed here.
-    internal static int ImportPersistence(string[] args)
+    internal static int ImportPersistence(string[] args,Action? afterFirstPublication=null)
     {
         if (args.Length!=3 || args[1] is not ("gateway" or "l4" or "pair") ||
             !FleetRolloutJournal.IsDigest(args[2]))
@@ -435,11 +466,12 @@ internal static class AdcCommissioningImport
                     {
                         // A crash may occur either before or after final
                         // chmod/chown. Accept only these two protected states.
-                        using(var pending=!Windows&&File.GetUnixFileMode(path)==
-                            (UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead)
-                            ?PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group)
-                            :PrivateKeyFileSecurity.OpenPrivateFileRead(path,
-                                "ADC interrupted persistence temporary file",requireSingleLink:true)){}
+                        using(var pending=Windows
+                            ?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path,pending:true)
+                            :File.GetUnixFileMode(path)==(UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead)
+                                ?PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group)
+                                :PrivateKeyFileSecurity.OpenPrivateFileRead(path,
+                                    "ADC interrupted persistence temporary file",requireSingleLink:true)){}
                         File.Delete(path);
                     }
                     CheckDestinationParent(entry,path);
@@ -483,9 +515,15 @@ internal static class AdcCommissioningImport
                 finally{CryptographicOperations.ZeroMemory(actual);}
             }
             RequirePersistenceStopped();
+            bool firstPublication=true;
             foreach(var row in staged)
             {
                 Create(row.Entry,row.Group,row.Settings,row.Bytes);
+                if(paired&&firstPublication)
+                {
+                    firstPublication=false;
+                    afterFirstPublication?.Invoke();
+                }
                 Create(row.Entry,row.Group,row.Pin,System.Text.Encoding.ASCII.GetBytes(row.Digest));
             }
             RequirePersistenceStopped();
