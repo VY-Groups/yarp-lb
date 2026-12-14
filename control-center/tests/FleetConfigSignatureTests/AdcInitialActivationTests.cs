@@ -207,6 +207,7 @@ internal static class AdcInitialActivationTests
             "failed QUIC isolation cannot establish readiness");
         Must(AdcNativeHostLifecycle.ProbeApplications(()=>true,Data,Isolation)==(true,true)&&
             dataCalls==2&&isolationCalls==1,"positive readiness requires management, data and isolation");
+        foreach(var authorityBound in new[]{false,true})
         foreach(var scenario in new[]{"success","startup","readiness","management-refusal","forward-budget","stop-refusal","partition","lost-acquire","lost-release"})
         {
             var root=Path.Combine(Path.GetTempPath(),"adc-initial-test-"+Guid.NewGuid().ToString("N"));
@@ -223,19 +224,28 @@ internal static class AdcInitialActivationTests
                     JsonSerializer.SerializeToUtf8Bytes(new AdcListenerPlan.Document(1,[..rows,new("tcp","127.0.0.1",port,"TCP")]),new JsonSerializerOptions(JsonSerializerDefaults.Web)),
                     Encoding.UTF8.GetBytes("{}"),
                     Encoding.UTF8.GetBytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":"+port+"}],\"Udp\":[]}"),
-                    revision,Encoding.UTF8.GetBytes("{}"));
+                    revision,Encoding.UTF8.GetBytes("{}"),
+                    authorityBound?Encoding.UTF8.GetBytes("{\"fixture\":\"gateway\"}"):null,
+                    authorityBound?Encoding.UTF8.GetBytes("{\"fixture\":\"l4\"}"):null);
                 var before=Make(19000);var after=Make(19001);
                 var tx="rollout_0123456789ABCDEF01234567";
-                var approval=new AdcHostApproval.Document(3,"node",tx,1,12,revision,before.Identity,after.Identity,[]);
+                var approval=new AdcHostApproval.Document(authorityBound?4:3,"node",tx,1,12,revision,before.Identity,after.Identity,[]);
+                if(authorityBound)
+                {
+                    AdcInitialActivation.RequireStableAuthority(approval);
+                    Reject(()=>AdcInitialActivation.RequireStableAuthority(approval with
+                        {After=approval.After with {L4AuthoritySha256=new string('F',64)}}));
+                }
                 var bytes=JsonSerializer.SerializeToUtf8Bytes(approval,new JsonSerializerOptions(JsonSerializerDefaults.Web));
                 var path=Path.Combine(dir,"approval.json");File.WriteAllBytes(path,bytes);
                 var lockPath=Path.Combine(dir,"adc-host.lock");File.WriteAllBytes(lockPath,[0]);
                 if(OperatingSystem.IsLinux())foreach(var file in new[]{path,lockPath})File.SetUnixFileMode(file,UnixFileMode.UserRead|UnixFileMode.UserWrite);
                 var pin=Convert.ToHexString(SHA256.HashData(bytes));
-                var a=new AdcHostApproval(path,pin);
+                var a=new AdcHostApproval(path,pin,allowPersistence:authorityBound);
                 var f=new Fence{LoseAcquire=scenario=="lost-acquire",LoseRelease=scenario=="lost-release"};
                 var h=new Host{Fence=f,FailStart=scenario=="startup",FailProbe=scenario is "readiness" or "stop-refusal",ManagementRefusal=scenario=="management-refusal",LoseDuringStart=scenario=="partition",FailStopGateway=scenario=="stop-refusal"};
-                AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>before,()=>{},()=>!h.Gateway&&!h.L4,
+                var active=before;
+                AdcInitialActivation Open()=>new(dir,pin,new string('C',64),a,f,require=>{h.Require=require;return h;},()=>active,()=>{},()=>!h.Gateway&&!h.L4,
                     ()=>scenario!="forward-budget"||!h.L4);
                 Reject(()=>Open().Run(true));
                 Must(f.Acquires==0,"activation recovery cannot acquire an absent transaction");
@@ -275,6 +285,15 @@ internal static class AdcInitialActivationTests
                     if(committed)Must(h.Calls.Count==calls,"lost completion reply retries release only");
                 }
                 Reject(()=>Open().Run(false));
+                if(authorityBound)
+                {
+                    active=new AdcDeploymentBundle(before.PlanBytes(),before.GatewayBytes(),before.L4Bytes(),revision,
+                        Encoding.UTF8.GetBytes("{}"),Encoding.UTF8.GetBytes("{\"fixture\":\"substituted\"}"),
+                        Encoding.UTF8.GetBytes("{\"fixture\":\"l4\"}"));
+                    var mutations=h.Calls.Count;
+                    Reject(()=>Open().Run(true));
+                    Must(h.Calls.Count==mutations,"terminal authority substitution cannot repeat service mutations");
+                }
             }
             finally{Directory.Delete(root,true);}
         }
