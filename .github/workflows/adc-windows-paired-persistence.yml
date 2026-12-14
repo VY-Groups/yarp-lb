@@ -1,0 +1,56 @@
+name: ADC Windows licensed paired persistence acceptance
+on:
+  workflow_dispatch:
+    inputs:
+      redis_artifact_run_id:
+        description: 'Independently reviewed same-repository TLS Redis artifact run ID'
+        required: true
+        type: string
+      redis_manifest_sha256:
+        description: 'Independent uppercase SHA256 of sha256.json'
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  paired-persistence:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [paired-commit-and-rotation, paired-refusal]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check explicit independent package inputs
+        shell: powershell
+        env:
+          REDIS_RUN: ${{ inputs.redis_artifact_run_id }}
+          REDIS_MANIFEST: ${{ inputs.redis_manifest_sha256 }}
+        run: |
+          if($env:REDIS_RUN -cnotmatch '^[0-9]+$' -or $env:REDIS_MANIFEST -cnotmatch '^[0-9A-F]{64}$'){throw 'Independent Redis package inputs required'}
+      - uses: actions/download-artifact@v4
+        with:
+          name: adc-windows-redis-tls
+          run-id: ${{ inputs.redis_artifact_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/adc-windows-redis-tls
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Validate installer syntax
+        shell: powershell
+        run: .\tests\AdcNative\Assert-WindowsScriptSyntax.ps1
+      - name: Install pinned disposable SMTP fixture
+        run: python -m pip install aiosmtpd==1.4.6
+      - name: Independently signed Windows SCM paired activation and real TLS Redis
+        shell: powershell
+        env:
+          GC_ADC_PERSISTENCE_ROTATION: 'true'
+          GC_ADC_PAIRED_REFUSAL: ${{ matrix.scenario == 'paired-refusal' && 'true' || 'false' }}
+          GC_ADC_WINDOWS_REDIS_MANIFEST_SHA256: ${{ inputs.redis_manifest_sha256 }}
+        run: .\tests\AdcNative\windows_role_license.ps1

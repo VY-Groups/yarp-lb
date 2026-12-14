@@ -75,19 +75,27 @@ internal static class AdcNativeDualEngineAcceptance
         var rotation=operation is "persistence-commit" or "persistence-rollback";
         if(rotation)
         {
-            if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
+            if((!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows())||
+                Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
                 Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT") is null||
-                Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true")
-                throw new InvalidOperationException("Dedicated licensed Linux rotation fixture required.");
+                Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true"||
+                (OperatingSystem.IsWindows()&&(Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_SIGNED_ACTIVATION")!="true"||
+                    Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME")!="workflow_dispatch"||
+                    Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_REDIS_MANIFEST_SHA256") is not {Length:64})))
+                throw new InvalidOperationException("Dedicated licensed native rotation fixture required.");
             operation=operation["persistence-".Length..];
         }
         var pairedActivation=operation is "paired-activation-commit" or "paired-activation-rollback";
         if(pairedActivation)
         {
-            if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
+            if((!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows())||
+                Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
                 Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT") is null||
-                Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true")
-                throw new InvalidOperationException("Dedicated licensed Linux paired activation fixture required.");
+                Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true"||
+                (OperatingSystem.IsWindows()&&(Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_SIGNED_ACTIVATION")!="true"||
+                    Environment.GetEnvironmentVariable("GITHUB_EVENT_NAME")!="workflow_dispatch"||
+                    Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_REDIS_MANIFEST_SHA256") is not {Length:64})))
+                throw new InvalidOperationException("Dedicated licensed native paired activation fixture required.");
             operation=operation["paired-".Length..];
         }
         var authorityBound=rotation||pairedActivation;
@@ -568,8 +576,8 @@ internal static class AdcNativeDualEngineAcceptance
                         "disposable test teardown restored manual startup");
                     if(pairedActivation)
                     {
-                        // Real licensed Linux engines and real Raft quorum;
-                        // inject failure only AFTER native systemd readback
+                        // Real licensed native engines and real Raft quorum;
+                        // inject failure only AFTER native startup-mode readback
                         // proves the first startup mode actually changed.
                         // This checks boot compensation independently of the
                         // signed installer; do not recycle its receipts.
