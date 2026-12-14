@@ -1,5 +1,6 @@
 """Disposable hosted Linux role-specific authority provisioning contract."""
 import hashlib
+import json
 import os
 import pathlib
 import stat
@@ -92,6 +93,40 @@ with registered_services():
         invoke(["--disposable-managed-persistence-read",role,"absent"],False,account)
         authority.unlink()
         source.unlink()
+    # Independently pinned exact pair: a bad second digest must not publish
+    # the first role, and a duplicate must preserve the committed bytes.
+    role_data={role:json.dumps({"fixtureRole":role}).encode() for role in ("gateway","l4")}
+    role_paths={role:root/account/"config" for role,account in (("gateway","gateway-gateway"),("l4","gateway-l4"))}
+    for role,data in role_data.items():
+        fd=os.open(staging/(role+".json"),os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        with os.fdopen(fd,"wb") as stream:stream.write(data)
+    pins={role+".json":hashlib.sha256(data).hexdigest().upper() for role,data in role_data.items()}
+    manifest=staging/"pair.json"
+    def stage_pair(values):
+        if manifest.exists():manifest.unlink()
+        fd=os.open(manifest,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        raw=json.dumps(values).encode()
+        with os.fdopen(fd,"wb") as stream:stream.write(raw)
+        return hashlib.sha256(raw).hexdigest().upper()
+    def absent():
+        return all(not (path/name).exists() for path in role_paths.values() for name in ("persistence.json","persistence.sha256"))
+    bad=stage_pair({**pins,"l4.json":"0"*64})
+    invoke(["--adc-import-persistence","pair",bad],False)
+    assert absent()
+    good=stage_pair(pins)
+    invoke(["--adc-import-persistence","pair","0"*64],False)
+    assert absent()
+    invoke(["--adc-import-persistence","pair",good],True)
+    invoke(["--adc-import-persistence","pair",good],False)
+    for role,path in role_paths.items():
+        assert (path/"persistence.json").read_bytes()==role_data[role]
+        assert (path/"persistence.sha256").read_text()==pins[role+".json"]
+        account="gateway-gateway" if role=="gateway" else "gateway-l4"
+        invoke(["--disposable-managed-persistence-read",role,pins[role+".json"]],True,account)
+        for name in ("persistence.json","persistence.sha256"):(path/name).unlink()
+        (staging/(role+".json")).unlink()
+    manifest.unlink()
+    print("ADC_MANAGED_PERSISTENCE_PAIR_IMPORT_PASS")
 staging.rmdir()
 fixture.cleanup()
 print("ADC_MANAGED_PERSISTENCE_ROLE_IMPORT_ISOLATION_PASS")
