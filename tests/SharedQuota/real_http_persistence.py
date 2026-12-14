@@ -86,6 +86,12 @@ def admission_metrics(node):
     return {name[len(prefix):]:int(value) for name,value in
             (line.split() for line in raw.decode().splitlines() if line.startswith(prefix))}
 
+class PersistenceOrigin(ThreadingHTTPServer):
+    # Redis release wakes up the entire admitted batch simultaneously.
+    # A five-entry origin accept queue can independently drop SYNs and
+    # consume the client deadline; it is not the admission limit under test.
+    request_queue_size=128
+
 def live_admission(node,redis,selected,peer):
     # Establish trusted TLS sessions before the short authority stall. No
     # production timeout, test hook or admission configuration is changed.
@@ -126,10 +132,18 @@ def live_admission(node,redis,selected,peer):
         check(time.monotonic()<deadline,"Authority stall exceeded test budget")
         redis.send_signal(signal.SIGCONT)
         paused=False
-        for conn in clients[1:64]:
-            response=conn.getresponse()
-            check(response.status==200 and response.read()==selected,
-                "Admitted client failed or changed origin after authority release")
+        # All admitted responses must complete, not just the first
+        # sequential reader. Collect per-client results without retries.
+        def receive(item):
+            index,conn=item
+            try:
+                response=conn.getresponse()
+                check(response.status==200 and response.read()==selected,
+                    "Admitted client failed or changed origin after authority release")
+            except (OSError,http.client.HTTPException) as exc:
+                raise RuntimeError(f"Admitted client {index} failed after Redis resume ({type(exc).__name__})") from exc
+        with ThreadPoolExecutor(max_workers=63) as readers:
+            list(readers.map(receive,enumerate(clients[1:64],1)))
         deadline=time.monotonic()+5
         while True:
             final=admission_metrics(node)
@@ -179,7 +193,7 @@ def main():
         redis=None
         try:
             for label in ("a","b"):
-                origin=ThreadingHTTPServer(("127.0.0.1",0),Origin)
+                origin=PersistenceOrigin(("127.0.0.1",0),Origin)
                 origin.label=label
                 threading.Thread(target=origin.serve_forever,daemon=True).start()
                 origins.append(origin)
