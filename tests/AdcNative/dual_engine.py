@@ -848,9 +848,30 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     expected_pair="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" pair"
                 try:
                     role_accounts=("gateway","l4") if windows else ("gateway-gateway","gateway-l4")
-                    if pair_import("0"*64).returncode!=78 or any((commissioned/account/"config"/name).exists()
-                        for account in role_accounts for name in ("persistence.json","persistence.sha256")):
+                    def authority_absent():
+                        return not (commissioned/"controller/persistence-pair-install.json").exists() and not any(
+                            (commissioned/account/"config"/name).exists()
+                            for account in role_accounts for name in
+                            ("persistence.json","persistence.sha256","persistence.json.pair-pending","persistence.sha256.pair-pending"))
+                    if pair_import("0"*64).returncode!=78 or not authority_absent():
                         raise RuntimeError("Wrong signed paired pin changed authority")
+                    # A different, valid Redis credential alone must invalidate
+                    # the original exact-byte manifest, even though it would
+                    # authenticate to the same disposable Redis instance.
+                    staged_l4=pair_stage/"l4.json"
+                    changed_l4=persistence_authority("l4","new",l4_digest)
+                    if changed_l4==pair_raw["l4"]:
+                        raise RuntimeError("Disposable credential substitution fixture not distinct")
+                    staged_l4.unlink()
+                    try:
+                        private_create(staged_l4,changed_l4)
+                        refused=pair_import(pair_pin)
+                        if refused.returncode!=78 or not authority_absent():
+                            raise RuntimeError("Signed pair accepted credential-only substitution or changed authority")
+                    finally:
+                        staged_l4.unlink(missing_ok=True)
+                        private_create(staged_l4,pair_raw["l4"])
+                    print("ADC_SIGNED_PAIR_CREDENTIAL_SUBSTITUTION_REFUSED",flush=True)
                     result=pair_import(pair_pin)
                     if result.returncode or expected_pair not in result.stdout.splitlines():
                         raise RuntimeError("Signed paired import evidence absent")

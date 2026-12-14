@@ -195,3 +195,7 @@ This hosted workflow tears down its disposable resources; it does not
 perform a real OS reboot. Actual native runs, reviewed source selection,
 Windows artifact availability and disposable VM reboot/power-loss acceptance
 remain outstanding.
+
+### Exact-byte integrity pin security acceptance
+
+The paired manifest uses SHA-256 as an integrity digest of complete protected role files, not as a password verifier. The signed installer validates the independently pinned manifest and both exact role files before creating the durable pair receipt or any authority output. The licensed disposable Redis fixture uses independently generated 192-bit random old/new authentication tokens and 256-bit random HMAC keys; no digest is an authentication mechanism. The new signed-pair negative scenario changes only the L4 credential to the other valid fixture credential while retaining the original manifest pin. It requires refusal, absent receipt, and no published or pending authority files; it then restores the exact original protected input and requires normal signed import. This regression is not an alert dismissal, production password policy, or proof of managed split-credential rotation. Independent security disposition and actual Windows/Linux signed fixture execution remain required. Do not log raw role bytes, credential values, or include fixture configuration in public artifacts.
