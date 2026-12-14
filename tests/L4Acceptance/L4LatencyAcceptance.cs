@@ -60,9 +60,26 @@ internal static class L4LatencyAcceptance
         Console.WriteLine("ADC_L4_LATENCY_SCORE_CONTRACT_PASS");
     }
 
+    // Winsock may deliver ICMP port-unreachable for a reply sent to a
+    // retired ephemeral UDP probe/relay as WSAECONNRESET on the next receive.
+    // Only this fixture receive error is recoverable; do not mask send errors
+    // or other socket failures, and bound consecutive resets.
+    private static bool RetiredUdpPeerReset(bool windows,SocketError error,int consecutive) =>
+        windows&&error==SocketError.ConnectionReset&&consecutive<8;
+
+    private static void UdpResetContracts()
+    {
+        Must(RetiredUdpPeerReset(true,SocketError.ConnectionReset,0),"Windows retired UDP peer reset can resume receive");
+        Must(!RetiredUdpPeerReset(false,SocketError.ConnectionReset,0),"non-Windows reset remains a failure");
+        Must(!RetiredUdpPeerReset(true,SocketError.ConnectionRefused,0),"unrelated receive error remains a failure");
+        Must(!RetiredUdpPeerReset(true,SocketError.AddressNotAvailable,0),"invalid local socket remains a failure");
+        Must(!RetiredUdpPeerReset(true,SocketError.ConnectionReset,8),"repeated reset budget is bounded");
+    }
+
     internal static async Task RunAsync(string dll,string scratch,CancellationToken outer)
     {
         ScoreContracts();
+        UdpResetContracts();
         const int tcpFast=19042,tcpAdaptive=19043,udpFast=19044,udpAdaptive=19045;
         const int tcpBase=19161,udpBase=19171;
         using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(outer);
@@ -124,11 +141,25 @@ internal static class L4LatencyAcceptance
         }
         async Task ServeUdp(UdpClient backend,int i)
         {
+            int consecutiveResets=0;
             try
             {
                 while(!token.IsCancellationRequested)
                 {
-                    var packet=await backend.ReceiveAsync(token);
+                    UdpReceiveResult packet;
+                    try
+                    {
+                        packet=await backend.ReceiveAsync(token);
+                        consecutiveResets=0;
+                    }
+                    catch(SocketException ex) when(RetiredUdpPeerReset(OperatingSystem.IsWindows(),
+                        ex.SocketErrorCode,consecutiveResets))
+                    {
+                        if(token.IsCancellationRequested)break;
+                        consecutiveResets++;
+                        Console.WriteLine("ADC_L4_LATENCY_RETIRED_UDP_PEER_RESET "+i);
+                        continue;
+                    }
                     var message=Encoding.UTF8.GetString(packet.Buffer);
                     if(message=="latency-check")
                     {
@@ -142,7 +173,9 @@ internal static class L4LatencyAcceptance
                 }
             }
             catch(Exception ex) when(token.IsCancellationRequested &&
-                ex is OperationCanceledException or SocketException or ObjectDisposedException){}
+                (ex is OperationCanceledException or ObjectDisposedException ||
+                 ex is SocketException socket &&
+                    socket.SocketErrorCode is SocketError.OperationAborted or SocketError.Interrupted)){}
         }
         object Listener(string name,int port,int backendBase,string policy) =>new
         {
