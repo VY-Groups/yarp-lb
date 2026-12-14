@@ -37,17 +37,22 @@ internal sealed class AdcInitialActivation
     private readonly Func<bool> stoppedPreflight;
     private readonly Func<bool> mayProceed;
     private readonly Action<string,Action>? finishProvisioning;
+    private readonly Action<Action>? enableBoot,restoreBoot;
     private long epoch;
     private bool held;
     internal AdcInitialActivation(string directory,string policyPin,string scope,AdcHostApproval approval,
         IAdcFenceTransport transport,Func<Action,IAdcHostLifecycle> createHost,
-        Func<AdcDeploymentBundle> readActive,Action verifyRunning,Func<bool> stoppedPreflight,Func<bool>? mayProceed=null,Action<string,Action>? finishProvisioning=null)
+        Func<AdcDeploymentBundle> readActive,Action verifyRunning,Func<bool> stoppedPreflight,Func<bool>? mayProceed=null,Action<string,Action>? finishProvisioning=null,
+        Action<Action>? enableBoot=null,Action<Action>? restoreBoot=null)
     {
         this.directory=directory;this.policyPin=policyPin;this.scope=scope;this.approval=approval;
         this.transport=transport;this.createHost=createHost;this.readActive=readActive;this.verifyRunning=verifyRunning;
         this.stoppedPreflight=stoppedPreflight;
         this.mayProceed=mayProceed??(()=>true);
         this.finishProvisioning=finishProvisioning;
+        this.enableBoot=enableBoot;this.restoreBoot=restoreBoot;
+        if((enableBoot is null)!=(restoreBoot is null))
+            throw new ArgumentException("Paired boot activation and compensation required.");
         if(!FleetRolloutJournal.IsDigest(policyPin)||!FleetRolloutJournal.IsDigest(scope))
             throw new InvalidDataException("Pinned activation policy and license scope required.");
         AdcHostApproval.PrivateDirectory(directory);
@@ -199,6 +204,14 @@ internal sealed class AdcInitialActivation
                     AdcInitialTiming.Mark("verify-running");
                     RequireForwardBudget();verifyRunning();Require();
                     RequireForwardBudget();
+                    if(enableBoot is not null)
+                    {
+                        AdcInitialTiming.Mark("fenced-boot-enable");
+                        enableBoot(Require);
+                        Require();
+                        if(readActive().Identity!=a.Before)
+                            throw new InvalidOperationException("Activation snapshot changed during boot enablement.");
+                    }
                     outcome="activated";
                 }
                 catch(TimeoutException)
@@ -219,6 +232,8 @@ internal sealed class AdcInitialActivation
             {
                 // No mutation is allowed on a lost majority. Preserve the
                 // unresolved receipt and recover the original owner later.
+                Require();
+                restoreBoot?.Invoke(Require);
                 Require();
                 Exception? stopError=null;
                 AdcInitialTiming.Mark("rollback-gateway");
