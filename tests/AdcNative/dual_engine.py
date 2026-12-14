@@ -289,7 +289,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             redis_port=unique()
             passwords={role:{side:secrets.token_hex(24) for side in ("old","new")} for role in ("gateway","l4")}
             observer_secret=secrets.token_hex(24)
-            keys={role:base64.b64encode(secrets.token_bytes(32)).decode() for role in passwords}
+            persistence_hmac_keys={role:base64.b64encode(secrets.token_bytes(32)).decode() for role in passwords}
             redis_work=root/"redis"
             redis_work.mkdir(mode=0o700)
             redis_config=redis_work/"redis.conf"
@@ -323,7 +323,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             def authority(role,side,digest):
                 password=secrets.token_hex(24) if side=="invalid" else passwords[role][side]
                 value={"fleetScope":"licensed-rotation-ci","redis":f"localhost:{redis_port},ssl=true,sslHost=localhost,user={role},password={password}",
-                    "hmacKeyBase64":keys[role],"capacity":32}
+                    "hmacKeyBase64":persistence_hmac_keys[role],"capacity":32}
                 if role=="gateway":
                     value.update(clusterId="shared",clusterSha256=digest,lifetimeMinutes=60)
                 else:
@@ -561,7 +561,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             commercial_root=pathlib.Path(commercial)
             agent=commercial_root/"agent/GatewayCoreGatewayAgent.dll"
             fixture=commercial_root/"fixture/OfflineLicensing.dll"
-            keys=commercial_root/"keys"
+            license_fixture_keys=commercial_root/"keys"
             # Existing offline license implementation, real installation
             # identity and signed site-bound allocation. No gate bypass.
             def license_engine(binary,store,name,kind,feature):
@@ -569,7 +569,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 request=sec/(name+".gcr");envelope=sec/(name+".lic")
                 run([dotnet,binary,"--license-init"],env=env)
                 run([dotnet,binary,"--license-request",request],env=env)
-                run([dotnet,fixture,kind,keys,request,envelope,feature])
+                run([dotnet,fixture,kind,license_fixture_keys,request,envelope,feature])
                 run([dotnet,binary,"--license-import",envelope],env=env)
             if separate:
                 # The integrated shipping runtime requires both role services
