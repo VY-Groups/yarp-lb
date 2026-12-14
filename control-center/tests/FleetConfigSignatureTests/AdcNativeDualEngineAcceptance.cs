@@ -586,8 +586,8 @@ internal static class AdcNativeDualEngineAcceptance
                             ??throw new InvalidOperationException("Native boot failure fixture needs real quorum.");
                         using var localGate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
                         var fence=new AdcRaftFence(faultQuorum);
-                        var epoch=fence.Acquire(faultTx,0);
-                        void RequireFaultFence()=>fence.Assert(faultTx,epoch);
+                        var bootFaultEpoch=fence.Acquire(faultTx,0);
+                        void RequireFaultFence()=>fence.Assert(faultTx,bootFaultEpoch);
                         var faultBoot=new AdcBootConfiguration(journalDir,faultTx,rebootPin,gatewayPin,l4Pin,
                             ()=>{RequireFaultFence();Must(Read(config).Identity==before.Identity,"boot failure exact authority baseline");},
                             RequireFaultFence);
@@ -614,7 +614,7 @@ internal static class AdcNativeDualEngineAcceptance
                              Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4&&
                              Read(config).Identity==before.Identity,
                             "real boot failure restored startup modes without altering existing authority or process identity");
-                        fence.Release(faultTx,epoch,"rolled-back");
+                        fence.Release(faultTx,bootFaultEpoch,"rolled-back");
                         Console.WriteLine("ADC_NATIVE_FENCED_BOOT_FAILURE_COMPENSATION_PASS");
                     }
                 }
