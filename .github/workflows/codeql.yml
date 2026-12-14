@@ -15,7 +15,7 @@ on:
   push:
     branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
+    branches: [ "main", "codex/adc-phase3-main-reconciliation-candidate" ]
   schedule:
     - cron: '15 20 * * 6'
 

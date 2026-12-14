@@ -222,6 +222,23 @@ var dns=JsonNode.Parse("""
 """)!.AsObject();
 Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is valid");
 {
+    var shared = l4.DeepClone().AsObject();
+    var listener = shared["Tcp"]![0]!.AsObject();
+    listener["RequireSharedPersistence"] = true;
+    Must(!EngineConfigContract.Validate("l4",shared,false),"required native shared persistence cannot use default balancing");
+    listener["BalancingPolicy"]="SourceIpHash";
+    Must(EngineConfigContract.Validate("l4",shared,false),"required native TCP shared profile accepted");
+    listener["RequireSharedPersistence"]="true";
+    Must(!EngineConfigContract.Validate("l4",shared,false),"required native marker must be boolean");
+    listener["RequireSharedPersistence"]=true;
+    shared["Udp"]=new JsonArray(listener.DeepClone());
+    shared["Tcp"]=new JsonArray();
+    Must(!EngineConfigContract.Validate("l4",shared,false),"required native UDP profile requires application probes");
+    shared["Udp"]![0]!["UdpProbePayload"]="probe";
+    shared["Udp"]![0]!["UdpProbeExpectedResponse"]="ok";
+    Must(EngineConfigContract.Validate("l4",shared,false),"required native UDP profile with probes accepted");
+}
+{
     var weightedConfig = l4.DeepClone().AsObject();
     var weightedListener = weightedConfig["Tcp"]![0]!.AsObject();
     weightedListener["BalancingPolicy"] = "WeightedLeastConnections";
@@ -287,6 +304,44 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     priorityUdp["UdpProbeExpectedResponse"] = "healthy";
     priorityUdp["UdpProbeIntervalSeconds"] = 0;
     Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "invalid UDP priority probe interval refused");
+    priorityUdp["UdpProbeIntervalSeconds"] = 1;
+    priorityUdp["Backends"]![0]!["Priority"] = 0;
+    foreach(var latencyPolicy in new[]{"FastestResponse","Adaptive"})
+    {
+        priorityUdp["BalancingPolicy"] = latencyPolicy;
+        priorityUdp["SlowStartSeconds"] = 600;
+        Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP latency policy and slow start accepted");
+        priorityUdp["SlowStartSeconds"] = 601;
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "oversized slow start refused");
+        priorityUdp["SlowStartSeconds"] = -1;
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "negative slow start refused");
+        priorityUdp["SlowStartSeconds"] = 10;
+        priorityUdp.Remove("UdpProbePayload");
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "UDP latency policy requires a real probe");
+        priorityUdp["UdpProbePayload"] = "health-check";
+        var tcpLatencyConfig = weightedConfig.DeepClone().AsObject();
+        tcpLatencyConfig["Tcp"] = new JsonArray(priorityUdp.DeepClone());
+        tcpLatencyConfig["Udp"] = new JsonArray();
+        Must(EngineConfigContract.Validate("l4",tcpLatencyConfig,false), "signed TCP latency policy accepted");
+    }
+    priorityUdp["BalancingPolicy"] = "RoundRobin";
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "slow start cannot be silently ignored");
+    priorityUdp["SlowStartSeconds"]=0;
+    priorityUdp["Backends"]![0]!["MaxActiveFlows"]=1;
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false),"signed UDP backend cap accepted");
+    foreach(var badCap in new[]{-1,4097})
+    {
+        priorityUdp["Backends"]![0]!["MaxActiveFlows"]=badCap;
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false),"invalid signed backend cap refused");
+    }
+    priorityUdp["Backends"]![0]!["MaxActiveFlows"]=4096;
+    var cappedBackends=priorityUdp["Backends"]!.AsArray();
+    cappedBackends.Add(cappedBackends[0]!.DeepClone());
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false),"duplicate capped endpoint refused");
+    cappedBackends.RemoveAt(cappedBackends.Count-1);
+    weightedConfig["Tcp"]=new JsonArray(priorityUdp.DeepClone());
+    weightedConfig["Udp"]=new JsonArray();
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false),"signed TCP backend cap accepted");
 }
 
 Must(EngineConfigContract.Validate("gslb",dns,false), "loopback GSLB candidate is valid");
