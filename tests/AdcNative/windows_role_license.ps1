@@ -403,6 +403,36 @@ try{
                 # activation tests, which intentionally use no authority.
                 Remove-Item -LiteralPath $settings,$pinFile,$source -Force
             }
+            $pairPins=@{}
+            $pairOutputs=@()
+            foreach($role in @('gateway','l4')){
+                $source=Join-Path $persistenceStage ($role+'.json')
+                [IO.File]::WriteAllText($source,('{"fixtureRole":"'+$role+'"}'),[Text.UTF8Encoding]::new($false))
+                $pairPins[$role+'.json']=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+                $directory=Join-Path $root ($role+'\config')
+                $pairOutputs+=@((Join-Path $directory 'persistence.json'),(Join-Path $directory 'persistence.sha256'))
+            }
+            $pairManifest=Join-Path $persistenceStage 'pair.json'
+            $badPins=@{'gateway.json'=$pairPins['gateway.json'];'l4.json'=('0'*64)}
+            [IO.File]::WriteAllText($pairManifest,($badPins|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+            $badPin=(Get-FileHash -LiteralPath $pairManifest -Algorithm SHA256).Hash
+            $null=& $setup authority persistence-import pair $badPin
+            Must ($LASTEXITCODE -eq 78 -and @($pairOutputs|Where-Object {Test-Path -LiteralPath $_}).Count -eq 0) 'Invalid second role published authority'
+            [IO.File]::WriteAllText($pairManifest,($pairPins|ConvertTo-Json -Compress),[Text.UTF8Encoding]::new($false))
+            $pairPin=(Get-FileHash -LiteralPath $pairManifest -Algorithm SHA256).Hash
+            $out=@(& $setup authority persistence-import pair $pairPin)
+            Must ($LASTEXITCODE -eq 0 -and $out -ccontains 'ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE persistence-import pair') 'Signed paired import refused'
+            $null=& $setup authority persistence-import pair $pairPin
+            Must ($LASTEXITCODE -eq 78) 'Duplicate paired import accepted'
+            foreach($role in @('gateway','l4')){
+                $directory=Join-Path $root ($role+'\config')
+                $settings=Join-Path $directory 'persistence.json'
+                $pinFile=Join-Path $directory 'persistence.sha256'
+                Must ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -ceq $pairPins[$role+'.json'] -and [IO.File]::ReadAllText($pinFile) -ceq $pairPins[$role+'.json']) 'Paired authority bytes differ'
+                Remove-Item -LiteralPath $settings,$pinFile,(Join-Path $persistenceStage ($role+'.json')) -Force
+            }
+            Remove-Item -LiteralPath $pairManifest -Force
+            Write-Output 'ADC_WINDOWS_SIGNED_PERSISTENCE_PAIR_IMPORT_PASS'
             Write-Output 'ADC_WINDOWS_SIGNED_PERSISTENCE_IMPORT_PASS'
         }finally{Remove-Item -LiteralPath $persistenceStage -Force}
     }
