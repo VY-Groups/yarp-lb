@@ -81,6 +81,16 @@ internal static class AdcNativeDualEngineAcceptance
                 throw new InvalidOperationException("Dedicated licensed Linux rotation fixture required.");
             operation=operation["persistence-".Length..];
         }
+        var pairedActivation=operation=="paired-activation-commit";
+        if(pairedActivation)
+        {
+            if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
+                Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT") is null||
+                Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true")
+                throw new InvalidOperationException("Dedicated licensed Linux paired activation fixture required.");
+            operation="activation-commit";
+        }
+        var authorityBound=rotation||pairedActivation;
         var activation=operation is "activation-rollback" or "activation-commit";
         var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
         if(!activation&&!upgrade&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
@@ -108,7 +118,7 @@ internal static class AdcNativeDualEngineAcceptance
             byte[]? gw=null,l4Bytes=null;
             try
             {
-                if(rotation)
+                if(authorityBound)
                 {
                     if(directory==config)(gw,l4Bytes)=AdcPersistenceDeploymentFiles.Commissioned().Read();
                     else
@@ -236,7 +246,7 @@ internal static class AdcNativeDualEngineAcceptance
                 JsonSerializer.Serialize(stream,value,json);stream.Flush(true);
             }
             var approvalPath=Path.Combine(secrets,"approval-"+sequence+".json");
-            Write(approvalPath,new AdcHostApproval.Document(rotation?4:3,node,tx,sequence,0,revision,before.Identity,after.Identity,["vip-http"]));
+            Write(approvalPath,new AdcHostApproval.Document(authorityBound?4:3,node,tx,sequence,0,revision,before.Identity,after.Identity,["vip-http"]));
             var grantPath=Path.Combine(secrets,"grant-"+sequence+".json");
             Write(grantPath,grant);
             object PinFile(string path)=>new {path,sha256=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path)))};
@@ -296,14 +306,14 @@ internal static class AdcNativeDualEngineAcceptance
                     l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled};
             }
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
-            var policyDocument=JsonSerializer.SerializeToNode(new {schema=rotation?3:separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
+            var policyDocument=JsonSerializer.SerializeToNode(new {schema=authorityBound?3:separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
                 journalDirectory=journalDir,backupDirectory=journalDir,active=new {manifest=activePaths[0],gateway=activePaths[1],l4=activePaths[2],listenerSettings=activePaths[3]},candidate=Files(candidate),grantFile=grantPath,
                 gatewayService=gatewayPin,l4Service=l4Pin,signingKeys=keys,
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
-                    purpose=rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy},json)!.AsObject();
-            if(rotation)policyDocument["persistence"]=JsonSerializer.SerializeToNode(new {
+                    purpose=pairedActivation?"persistence-initial-activation":rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?"two-version-upgrade":null,upgrade=upgradePolicy},json)!.AsObject();
+            if(authorityBound)policyDocument["persistence"]=JsonSerializer.SerializeToNode(new {
                 gateway=Path.Combine(candidate,"gateway-authority.json"),l4=Path.Combine(candidate,"l4-authority.json")},json);
             Write(policyPath,policyDocument);
             string? healthJson=null;
@@ -513,6 +523,19 @@ internal static class AdcNativeDualEngineAcceptance
                     Must(Operator("verify-reboot")==78&&File.ReadAllBytes(bootReceipt).SequenceEqual(bootBytes)&&
                          Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,
                          "same-boot readiness cannot masquerade as OS reboot acceptance");
+                    if(pairedActivation)
+                    {
+                        var pairReceipt=Path.Combine(adcRoot,"controller","persistence-pair-install.json");
+                        using var pairProof=JsonDocument.Parse(File.ReadAllBytes(pairReceipt));
+                        var pair=pairProof.RootElement;
+                        Must(pair.GetProperty("state").GetString()=="committed"&&
+                            pair.GetProperty("transaction").GetString()==tx&&
+                            pair.GetProperty("gatewayPin").GetString()==before.Identity.GatewayAuthoritySha256&&
+                            pair.GetProperty("l4Pin").GetString()==before.Identity.L4AuthoritySha256&&
+                            pair.GetProperty("policyPin").GetString()==rebootPin,
+                            "paired authority receipt bound to licensed committed activation and boot");
+                        Console.WriteLine("ADC_NATIVE_PAIRED_ACTIVATION_COMMIT_PASS");
+                    }
                     Console.WriteLine("ADC_LICENSED_COMPLETE_INITIAL_INSTALL_PASS");
                     // Reset only the disposable fixture's startup policy
                     // for the later independent boot-interruption scenario.
