@@ -299,8 +299,17 @@ jobs:
         run: |
           set -euo pipefail
           if ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
-            timeout 180s sudo apt-get install --yes redis-server redis-tools -o Acquire::Retries=1 -o Acquire::http::Timeout=20
+            # Hosted image package lists can reference superseded Redis
+            # package versions (404). Refresh signed Ubuntu indexes before
+            # installation; no unsigned packages or skipped acceptance.
+            timeout 180s sudo apt-get update \
+              -o APT::Update::Error-Mode=any -o Acquire::Retries=2 \
+              -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
+            timeout 180s sudo env DEBIAN_FRONTEND=noninteractive apt-get install --yes redis-server redis-tools \
+              -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20
           fi
+          redis-server --version
+          redis-cli --version
       - name: Install pinned disposable authenticated STARTTLS fixture
         run: python -m pip install aiosmtpd==1.4.6
       - name: Build licensed shipping engines with disposable authority
