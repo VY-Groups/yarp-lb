@@ -261,6 +261,32 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     weightedConfig["Tcp"] = new JsonArray(hashListener.DeepClone());
     weightedConfig["Udp"] = new JsonArray();
     Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed TCP source hash accepted");
+    var priorityListener = weightedConfig["Tcp"]![0]!.AsObject();
+    priorityListener["BalancingPolicy"] = "PrimaryBackup";
+    priorityListener["Backends"]![0]!["Priority"] = 15;
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed TCP priority 15 accepted");
+    foreach (var invalidPriority in new[] {-1,16})
+    {
+        priorityListener["Backends"]![0]!["Priority"] = invalidPriority;
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "signed out-of-range priority rejected");
+    }
+    priorityListener["Backends"]![0]!["Priority"] = 1;
+    priorityListener["BalancingPolicy"] = "RoundRobin";
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "non-default priority cannot be ignored by another policy");
+    priorityListener["BalancingPolicy"] = "PrimaryBackup";
+    weightedConfig["Udp"] = new JsonArray(priorityListener.DeepClone());
+    weightedConfig["Tcp"] = new JsonArray();
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP primary backup requires application probes");
+    var priorityUdp = weightedConfig["Udp"]![0]!.AsObject();
+    priorityUdp["UdpProbePayload"] = "health-check";
+    priorityUdp["UdpProbeExpectedResponse"] = "healthy";
+    priorityUdp["UdpProbeIntervalSeconds"] = 1;
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP priority with application probes accepted");
+    priorityUdp["UdpProbeExpectedResponse"] = new string('x',513);
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "oversized UDP priority probe refused");
+    priorityUdp["UdpProbeExpectedResponse"] = "healthy";
+    priorityUdp["UdpProbeIntervalSeconds"] = 0;
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "invalid UDP priority probe interval refused");
 }
 
 Must(EngineConfigContract.Validate("gslb",dns,false), "loopback GSLB candidate is valid");

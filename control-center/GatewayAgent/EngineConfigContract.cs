@@ -208,7 +208,7 @@ public static class EngineConfigContract
                 !Num(listener["ListenPort"],1025,65535) ||
                 (!IPAddress.IsLoopback(address) && (!allowPublicBind || !publicOptIn)) ||
                 (listener.TryGetPropertyValue("BalancingPolicy", out var balancing) &&
-                 (!Str(balancing, out var policy) || policy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections") ||
+                 (!Str(balancing, out var policy) || policy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections" or "PrimaryBackup") ||
                   (ReferenceEquals(section, udp) && policy == "WeightedLeastConnections"))) ||
                 (listener.TryGetPropertyValue("TcpMaxConnections", out var tcpLimit) &&
                  !Num(tcpLimit,1,4096)) ||
@@ -225,7 +225,16 @@ public static class EngineConfigContract
                 listener["Backends"] is not JsonArray backends || backends.Count is < 1 or > 16)
                 return false;
             var hashEndpoints = new HashSet<IPEndPoint>();
-            var sourceHash = Str(listener["BalancingPolicy"], out var selectedPolicy) && selectedPolicy == "SourceIpHash";
+            Str(listener["BalancingPolicy"], out var selectedPolicy);
+            var primaryBackup = selectedPolicy == "PrimaryBackup";
+            var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup";
+            if (primaryBackup && ReferenceEquals(section, udp) &&
+                (!Str(listener["UdpProbePayload"], out var request) ||
+                 !Str(listener["UdpProbeExpectedResponse"], out var response) ||
+                 System.Text.Encoding.UTF8.GetByteCount(request) > 512 ||
+                 System.Text.Encoding.UTF8.GetByteCount(response) > 512 ||
+                 (listener.TryGetPropertyValue("UdpProbeIntervalSeconds", out var interval) &&
+                  !Num(interval,1,60)))) return false;
             foreach(var b in backends)
             {
                 if (b is not JsonObject backend || !Ip(backend["Host"],out var backendIp) ||
@@ -233,7 +242,9 @@ public static class EngineConfigContract
                     (backend.TryGetPropertyValue("Weight", out var weight) && !Num(weight,1,100)) ||
                     (backend["DrainNewConnections"] is not null &&
                      !Bool(backend["DrainNewConnections"]))) return false;
-                if (sourceHash && !hashEndpoints.Add(new IPEndPoint(backendIp, backend["Port"]!.GetValue<int>())))
+                if (backend.TryGetPropertyValue("Priority", out var priority) &&
+                    !Num(priority,0,primaryBackup ? 15 : 0)) return false;
+                if (distinctEndpoints && !hashEndpoints.Add(new IPEndPoint(backendIp, backend["Port"]!.GetValue<int>())))
                     return false;
             }
         }
