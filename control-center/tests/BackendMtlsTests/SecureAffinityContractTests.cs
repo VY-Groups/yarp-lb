@@ -26,5 +26,43 @@ internal static class SecureAffinityContractTests
         Check(SecureAffinityContract.Validate(clusters) is not null,"reserved namespace cannot bypass validation");
         clusters["app"]!["SessionAffinity"]!["AffinityKeyName"]="legacy";
         Check(SecureAffinityContract.Validate(clusters) is null,"legacy configuration unchanged");
+        foreach(var mode in new[]{SecureAffinityDraft.SecureHeader,SecureAffinityDraft.SourceIp,SecureAffinityDraft.HeaderKey,SecureAffinityDraft.QueryKey})
+        {
+            var advanced=new JsonObject{["Metadata"]=new JsonObject{[SecureAffinityDraft.Marker]=mode},
+                ["SessionAffinity"]=new JsonObject{["Enabled"]=true,
+                    ["Policy"]=mode==SecureAffinityDraft.SecureHeader?SecureAffinityDraft.HeaderPolicy:SecureAffinityDraft.KeyPolicy,
+                    ["AffinityKeyName"]=SecureAffinityDraft.AdvancedKey("app",mode),["FailurePolicy"]="Return503Error"}};
+            var profile=new JsonObject{["app"]=advanced};
+            if(mode==SecureAffinityDraft.SecureHeader)advanced["Metadata"]![SecureAffinityDraft.LifetimeKey]="30";
+            Check(SecureAffinityContract.Validate(profile) is null,"valid advanced "+mode);
+            var settings=advanced["SessionAffinity"]!.AsObject();
+            settings["AffinityKeyName"]="Authorization";
+            Check(SecureAffinityContract.Validate(profile) is not null,"arbitrary credential header refused");
+            settings["AffinityKeyName"]=SecureAffinityDraft.AdvancedKey("app",mode);
+            settings["Enabled"]=false;
+            Check(SecureAffinityContract.Validate(profile) is not null,"disabled advanced profile refused");
+            settings["Enabled"]=true;
+            settings["Cookie"]=new JsonObject();
+            Check(SecureAffinityContract.Validate(profile) is not null,"cookie settings cannot be ignored");
+            settings.Remove("Cookie");
+            advanced["Metadata"]![SecureAffinityDraft.LifetimeKey]="1441";
+            Check(SecureAffinityContract.Validate(profile) is not null,"invalid or inapplicable lifetime refused");
+        }
+        var context=new Microsoft.AspNetCore.Http.DefaultHttpContext();
+        context.Request.Scheme="https";
+        context.Connection.RemoteIpAddress=System.Net.IPAddress.Loopback;
+        context.Request.Headers["X-Forwarded-For"]="192.0.2.99";
+        Check(StatelessKeyAffinityPolicy.Extract(context,SecureAffinityDraft.SourceIp)=="::ffff:127.0.0.1","effective peer IP, not raw forwarded header");
+        context.Request.Headers[SecureAffinityDraft.RoutingHeader]="route-123";
+        Check(StatelessKeyAffinityPolicy.Extract(context,SecureAffinityDraft.HeaderKey)=="route-123","bounded header routing key");
+        context.Request.Headers[SecureAffinityDraft.RoutingHeader]=new Microsoft.Extensions.Primitives.StringValues(new[]{"a","b"});
+        Check(StatelessKeyAffinityPolicy.Extract(context,SecureAffinityDraft.HeaderKey) is null,"duplicate header rejected");
+        context.Request.QueryString=new Microsoft.AspNetCore.Http.QueryString("?gc_route_key=alpha");
+        Check(StatelessKeyAffinityPolicy.Extract(context,SecureAffinityDraft.QueryKey)=="alpha","bounded URL parameter routing key");
+        context.Request.QueryString=new Microsoft.AspNetCore.Http.QueryString("?gc_route_key=a&gc_route_key=b");
+        Check(StatelessKeyAffinityPolicy.Extract(context,SecureAffinityDraft.QueryKey) is null,"duplicate URL parameter rejected");
+        Check(!SecureAffinityDraft.ValidRoutingKey(new string('a',129))&&!SecureAffinityDraft.ValidRoutingKey("a b"),"routing key size and alphabet enforced");
+        context.Request.Scheme="http";
+        Check(StatelessKeyAffinityPolicy.Extract(context,SecureAffinityDraft.SourceIp) is null,"plaintext profile refused");
     }
 }

@@ -43,7 +43,7 @@ internal static class GatewayChangeValidation
             if (string.Equals(c["SessionAffinity"]?["Enabled"]?.ToString(), "true", StringComparison.OrdinalIgnoreCase))
             {
                 var affinityPolicy = c["SessionAffinity"]?["Policy"]?.ToString() ?? "HashCookie";
-                if (affinityPolicy is not ("HashCookie" or "Cookie" or "ArrCookie" or "CustomHeader" or ExpiringCookieAffinityPolicy.PolicyName))
+                if (affinityPolicy is not ("HashCookie" or "Cookie" or "ArrCookie" or "CustomHeader" or ExpiringCookieAffinityPolicy.PolicyName or SecureAffinityDraft.HeaderPolicy or SecureAffinityDraft.KeyPolicy))
                     return "Unsupported session-affinity policy";
             }
             if (c["HttpRequest"]?["Version"] is JsonNode version && version.ToString() is not ("1.0" or "1.1" or "2" or "3"))

@@ -17,7 +17,18 @@ public sealed class SecureAffinityContract : IProxyConfigFilter
     {
         var affinity = cluster.SessionAffinity;
         var key = affinity?.AffinityKeyName;
-        var marked = cluster.Metadata?.TryGetValue(Marker, out var mode) == true && mode == SecureCookie;
+        string? mode=null,lifetime=null;
+        cluster.Metadata?.TryGetValue(Marker,out mode);
+        cluster.Metadata?.TryGetValue(SecureAffinityDraft.LifetimeKey,out lifetime);
+        if(SecureAffinityDraft.Advanced(mode)||SecureAffinityDraft.AdvancedPolicy(affinity?.Policy)||
+            SecureAffinityDraft.ReservedHeader(key)||lifetime is not null)
+        {
+            if(!SecureAffinityDraft.ValidAdvanced(cluster.ClusterId,mode,affinity?.Policy,affinity?.Enabled==true,
+                key,affinity?.FailurePolicy,affinity?.Cookie is not null,lifetime))
+                throw new InvalidOperationException("Invalid advanced persistence profile.");
+            return ValueTask.FromResult(cluster);
+        }
+        var marked=mode==SecureCookie;
         if (marked || affinity?.Policy == ExpiringCookieAffinityPolicy.PolicyName ||
             (key?.StartsWith("__Host-GatewayCore-", StringComparison.Ordinal) ?? false))
         {
