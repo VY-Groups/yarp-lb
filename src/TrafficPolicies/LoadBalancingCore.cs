@@ -49,6 +49,18 @@ public static class LoadBalancingCore
             .CompareTo(((long)otherOutstanding + 1) * weight);
     }
 
+    // Local capacity-normalized projected request work. A measured latency
+    // reduces effective capacity without mutating the signed configured weight.
+    // All samples are bounded before scoring; unknown samples use a neutral 50ms.
+    public static double AdaptiveScore(int outstanding,int effectiveWeight,double? milliseconds)
+    {
+        if(outstanding<0)throw new ArgumentOutOfRangeException(nameof(outstanding));
+        if(effectiveWeight is < MinWeight or > MaxWeight)throw new ArgumentOutOfRangeException(nameof(effectiveWeight));
+        if(milliseconds is double value&&(!double.IsFinite(value)||value<0))
+            throw new ArgumentOutOfRangeException(nameof(milliseconds));
+        return ((double)outstanding+1)*Math.Clamp(milliseconds??50.0,1.0,60000.0)/effectiveWeight;
+    }
+
     public static int PickWeightedIndex(IReadOnlyList<int> weights, int ticket)
     {
         if (weights.Count == 0) return -1;
