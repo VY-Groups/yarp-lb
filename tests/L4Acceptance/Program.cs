@@ -356,12 +356,27 @@ async Task<SocketError?> ProbeAdmission(int port, CancellationToken token)
     // entire outer deadline. Bound individual attempts, not the required
     // refusal deadline. Timeout is NOT evidence of closed admission.
     using var attempt=CancellationTokenSource.CreateLinkedTokenSource(token);
-    attempt.CancelAfter(TimeSpan.FromMilliseconds(250));
+    // Winsock can wait for the initial SYN retransmission before reporting
+    // refusal. A 250 ms cancellation repeatedly aborted that observation.
+    // Keep the original outer three-second budget; allow a single Windows
+    // attempt enough time to return the actual kernel socket error.
+    attempt.CancelAfter(TimeSpan.FromMilliseconds(OperatingSystem.IsWindows()?2400:250));
     try { await candidate.ConnectAsync(IPAddress.Loopback, port, attempt.Token); return null; }
     catch (SocketException ex) when (ex.SocketErrorCode is SocketError.ConnectionRefused or SocketError.ConnectionReset)
     { return ex.SocketErrorCode; }
     catch(OperationCanceledException) when(!token.IsCancellationRequested&&attempt.IsCancellationRequested)
-    { return SocketError.TimedOut; }
+    {
+        if(OperatingSystem.IsWindows())
+        {
+            var listening=System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties()
+                .GetActiveTcpListeners().Any(endpoint=>endpoint.Port==port&&
+                    (endpoint.Address.Equals(IPAddress.Loopback)||endpoint.Address.Equals(IPAddress.Any)));
+            // Diagnostic only: neither a missing LISTEN row nor a timeout
+            // replaces the required ConnectionRefused in the assertion.
+            Console.WriteLine($"L4 Windows admission attempt expired; kernel listener present={listening}");
+        }
+        return SocketError.TimedOut;
+    }
 }
 
 async Task<bool> WaitForAdmissionRefusal(Stopwatch elapsed, TimeSpan budget,
