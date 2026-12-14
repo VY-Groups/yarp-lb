@@ -375,6 +375,37 @@ try{
     Write-Output 'ADC_WINDOWS_FRESH_PROVISION_FAILURE_RETRY_PASS'
     Write-Output 'ADC_WINDOWS_SIGNED_FRESH_PUBLICATION_PASS'
     Write-Output 'ADC_WINDOWS_SIGNED_COMMISSIONING_PASS'
+    # Exercise the new signed Setup entry on the current source only. The
+    # previous-release baseline is immutable and has no persistence importer.
+    if(-not $twoVersion){
+        $persistenceStage=Join-Path $root 'controller\persistence-import'
+        New-PrivateFixtureDirectory $persistenceStage
+        try{
+            foreach($role in @('gateway','l4')){
+                $source=Join-Path $persistenceStage ($role+'.json')
+                $config=Join-Path $root ($role+'\config')
+                $settings=Join-Path $config 'persistence.json'
+                $pinFile=Join-Path $config 'persistence.sha256'
+                [IO.File]::WriteAllText($source,('{"fixtureRole":"'+$role+'"}'),[Text.UTF8Encoding]::new($false))
+                $pin=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+                $null=& $setup authority persistence-import $role ('0'*64)
+                Must ($LASTEXITCODE -eq 78 -and -not (Test-Path $settings) -and -not (Test-Path $pinFile)) 'Wrong persistence pin mutated role files'
+                $out=@(& $setup authority persistence-import $role $pin)
+                Must ($LASTEXITCODE -eq 0 -and $out -ccontains ('ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE persistence-import '+$role)) 'Signed Setup persistence import refused'
+                Must ((Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -ceq $pin -and [IO.File]::ReadAllText($pinFile) -ceq $pin) 'Imported authority bytes differ'
+                $null=& $setup authority persistence-import $role $pin
+                Must ($LASTEXITCODE -eq 78 -and (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -ceq $pin) 'Duplicate persistence import changed role file'
+                foreach($name in $names){
+                    $service=Get-CimInstance Win32_Service -Filter "Name='$name'"
+                    Must ($service.State -eq 'Stopped' -and $service.StartMode -eq 'Disabled' -and $service.ProcessId -eq 0) 'Persistence import activated a service'
+                }
+                # Remove only the exact disposable inputs before existing
+                # activation tests, which intentionally use no authority.
+                Remove-Item -LiteralPath $settings,$pinFile,$source -Force
+            }
+            Write-Output 'ADC_WINDOWS_SIGNED_PERSISTENCE_IMPORT_PASS'
+        }finally{Remove-Item -LiteralPath $persistenceStage -Force}
+    }
     $backupParent=Join-Path $fixture 'rollback-releases'
     [IO.Directory]::CreateDirectory($backupParent,$acl)|Out-Null
     $candidate=Join-Path $backupParent ('candidate-'+$env:GITHUB_SHA)
