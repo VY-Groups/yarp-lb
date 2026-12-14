@@ -1041,7 +1041,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     oidc.unlink(missing_ok=True);client_secret.unlink(missing_ok=True)
             print("ADC_WINDOWS_SIGNED_NATIVE_RAFT_ACTIVATION_PASS",flush=True)
             raise SystemExit(0)
-        del approved_input
+        if not rotation:del approved_input
         cookies={c.name:c.value for c in jar}
         write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
         def readiness():
@@ -1070,10 +1070,44 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if native("stop",name).returncode:raise RuntimeError("Offline commissioning stop refused")
             for name in names:wait(lambda n=name:stopped(n),"offline commissioning "+name)
             for name in names:run(["systemctl","disable",name])
-            import_authority("gateway",persistence_authority("gateway","old",fingerprint),release_verified=True)
-            for name in reversed(names):
-                if native("start",name).returncode:raise RuntimeError("Commissioned native start refused")
-            wait(readiness,"authenticated ready commissioned baseline")
+            # The legacy commissioning fixture obtained the typed Gateway
+            # fingerprint using its real management API. Now exercise the
+            # new signed paired activation from an exact stopped baseline.
+            # This is not a pristine first-ever administrator installation.
+            l4_dir=commissioned/"gateway-l4/config"
+            l4_raw=(l4_dir/"persistence.json").read_bytes()
+            if l4_raw!=persistence_authority("l4","old",l4_digest) or (l4_dir/"persistence.sha256").read_text()!=hashlib.sha256(l4_raw).hexdigest().upper():
+                raise RuntimeError("Unexpected disposable L4 authority baseline")
+            for filename in ("persistence.sha256","persistence.json"):(l4_dir/filename).unlink()
+            pair_stage=commissioned/"controller/persistence-import"
+            pair_stage.mkdir(mode=0o700,exist_ok=True)
+            pair_raw={"gateway":persistence_authority("gateway","old",fingerprint),"l4":l4_raw}
+            for role,raw in pair_raw.items():private_create(pair_stage/(role+".json"),raw)
+            pair_manifest=json.dumps({role+".json":hashlib.sha256(raw).hexdigest().upper() for role,raw in pair_raw.items()}).encode()
+            private_create(pair_stage/"pair.json",pair_manifest)
+            pair_pin=hashlib.sha256(pair_manifest).hexdigest().upper()
+            base=[ "/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],finalizer_env["GC_ADC_FINALIZER_SOURCE"],
+                   finalizer_env["GC_ADC_FINALIZER_VERIFIER"],finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],
+                   finalizer_env["GC_ADC_FINALIZER_TRUST"],finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],
+                   pair_stage/"pair.json"]
+            try:
+                result=run([*base,pair_pin,"persistence-import-pair"],timeout=180)
+                if result.stdout.strip()!="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" pair":
+                    raise RuntimeError("Signed paired import evidence absent")
+            finally:
+                for name in ("gateway.json","l4.json","pair.json"):(pair_stage/name).unlink()
+            for name,path in active.items():(candidate/name).write_bytes(path.read_bytes())
+            changed=json.loads((candidate/"appsettings.json").read_bytes())
+            changed["FixtureMarker"]="paired-signed-activation"
+            write(candidate/"appsettings.json",changed)
+            for role,raw in pair_raw.items():private_create(candidate/(role+"-authority.json"),raw)
+            activate("paired-activation-commit",105,approved_input)
+            del approved_input
+            # The signed activation changes process identity; reacquire a
+            # real administrator session using the previously retained
+            # approved session only if still valid. Existing readiness
+            # requires the authenticated endpoint to succeed.
+            wait(readiness,"authenticated ready paired commissioned baseline")
             def all_traffic():
                 if not shared_http(200):return False
                 payload=b"native-adc-echo"
