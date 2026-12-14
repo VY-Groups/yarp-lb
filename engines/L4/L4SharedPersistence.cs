@@ -18,6 +18,10 @@ internal sealed class L4SharedPersistence : IDisposable
         public string? FleetScope { get; set; }
         public string? ConfigurationSha256 { get; set; }
         public string? Redis { get; set; }
+        // Optional split credential mode. The pinned settings contain a
+        // salted, expensive verifier, never the Redis authentication secret.
+        public string? RedisCredentialSaltBase64 { get; set; }
+        public string? RedisCredentialVerifierBase64 { get; set; }
         public string? HmacKeyBase64 { get; set; }
         public string[]? ListenerNames { get; set; }
         public int Capacity { get; set; }
@@ -74,6 +78,49 @@ internal sealed class L4SharedPersistence : IDisposable
         }
     }
 
+    private const int RedisCredentialIterations = 600_000;
+
+    private static void BindRedisCredential(Options options, ConfigurationOptions settings, string path)
+    {
+        if (options.RedisCredentialSaltBase64 is null && options.RedisCredentialVerifierBase64 is null)
+        {
+            // Preserve the existing independently pinned legacy format.
+            if (string.IsNullOrEmpty(settings.Password)) throw new InvalidDataException();
+            return;
+        }
+        if (options.RedisCredentialSaltBase64 is null || options.RedisCredentialVerifierBase64 is null ||
+            !string.IsNullOrEmpty(settings.Password)) throw new InvalidDataException();
+        var salt = Convert.FromBase64String(options.RedisCredentialSaltBase64);
+        var expected = Convert.FromBase64String(options.RedisCredentialVerifierBase64);
+        if (salt.Length != 16 || expected.Length != 32) throw new InvalidDataException();
+        // No caller-selected secondary path. Apply the same private-file
+        // and single-link checks as the settings. A changed secret cannot
+        // authenticate to Redis without matching the independently pinned verifier.
+        var credentialPath = path + ".redis-credential";
+        if (OperatingSystem.IsWindows()) CheckWindows(credentialPath);
+        byte[]? credential = null, derived = null;
+        try
+        {
+            credential = PrivateKeyFileSecurity.ReadPrivateFileBytes(credentialPath,
+                "native Redis credential", 64, requireSingleLink: true);
+            // Require a 32-byte random-token representation; no whitespace
+            // normalization, truncation or alternate encoding is accepted.
+            if (credential.Length != 64 || credential.Any(c =>
+                !(c >= (byte)'0' && c <= (byte)'9' || c >= (byte)'a' && c <= (byte)'f')))
+                throw new InvalidDataException();
+            derived = Rfc2898DeriveBytes.Pbkdf2(credential, salt, RedisCredentialIterations,
+                HashAlgorithmName.SHA256, 32);
+            if (!CryptographicOperations.FixedTimeEquals(derived, expected))
+                throw new InvalidDataException();
+            settings.Password = Encoding.ASCII.GetString(credential);
+        }
+        finally
+        {
+            if (credential is not null) CryptographicOperations.ZeroMemory(credential);
+            if (derived is not null) CryptographicOperations.ZeroMemory(derived);
+        }
+    }
+
     internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config)
     {
         var required = config.Tcp.Concat(config.Udp).Where(l => l.RequireSharedPersistence)
@@ -112,8 +159,9 @@ internal sealed class L4SharedPersistence : IDisposable
                 selected.Add(name, Scope(options, listener, udp ? "UDP" : "TCP"));
             }
             var settings = ConfigurationOptions.Parse(options.Redis);
-            if (!settings.Ssl || settings.EndPoints.Count != 1 || !string.IsNullOrEmpty(settings.ServiceName) ||
-                string.IsNullOrEmpty(settings.Password)) throw new InvalidDataException();
+            if (!settings.Ssl || settings.EndPoints.Count != 1 || !string.IsNullOrEmpty(settings.ServiceName))
+                throw new InvalidDataException();
+            BindRedisCredential(options, settings, path);
             settings.AbortOnConnectFail = true;
             settings.ConnectTimeout = 3000;
             settings.AsyncTimeout = settings.SyncTimeout = 1000;
