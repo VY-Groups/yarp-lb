@@ -309,6 +309,22 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     }
     priorityUdp["BalancingPolicy"] = "RoundRobin";
     Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "slow start cannot be silently ignored");
+    priorityUdp["SlowStartSeconds"]=0;
+    priorityUdp["Backends"]![0]!["MaxActiveFlows"]=1;
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false),"signed UDP backend cap accepted");
+    foreach(var badCap in new[]{-1,4097})
+    {
+        priorityUdp["Backends"]![0]!["MaxActiveFlows"]=badCap;
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false),"invalid signed backend cap refused");
+    }
+    priorityUdp["Backends"]![0]!["MaxActiveFlows"]=4096;
+    var cappedBackends=priorityUdp["Backends"]!.AsArray();
+    cappedBackends.Add(cappedBackends[0]!.DeepClone());
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false),"duplicate capped endpoint refused");
+    cappedBackends.RemoveAt(cappedBackends.Count-1);
+    weightedConfig["Tcp"]=new JsonArray(priorityUdp.DeepClone());
+    weightedConfig["Udp"]=new JsonArray();
+    Must(EngineConfigContract.Validate("l4",weightedConfig,false),"signed TCP backend cap accepted");
 }
 
 Must(EngineConfigContract.Validate("gslb",dns,false), "loopback GSLB candidate is valid");
