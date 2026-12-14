@@ -508,7 +508,7 @@ internal static class AdcShippingOperator
             var allowBootMode=boot||((health||runtimeProof)&&cfg.Purpose=="initial-activation")||args[1]=="recover-activation";
             var gatewayPin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30)).Current:cfg.GatewayService;
             var l4Pin=allowBootMode?AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30)).Current:cfg.L4Service;
-            committedOnlyRecovery=args[1]=="recover-activation"&&(gatewayPin!=cfg.GatewayService||l4Pin!=cfg.L4Service);
+            committedOnlyRecovery=!authorityInitial&&args[1]=="recover-activation"&&(gatewayPin!=cfg.GatewayService||l4Pin!=cfg.L4Service);
             if(activation)AdcInitialTiming.Mark("inspect-service-pins");
             var identities=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,TimeSpan.FromSeconds(30),
                 requireProvisioned?quorum.Scope:null);
@@ -662,13 +662,22 @@ internal static class AdcShippingOperator
                 }
                 if(authorityInitial)AdcCommissioningImport.BindPairActivation(approved,args[3],args[1]=="activate",boot);
                 if(boot)AdcInitialTiming.Mark("boot-receipt-context");
+                AdcBootConfiguration FencedBoot(Action require)=>new(cfg.LockDirectory,approved.Transaction,args[3],
+                    cfg.GatewayService,cfg.L4Service,()=>
+                    {
+                        require();
+                        if(Active().Identity!=approved.Before)
+                            throw new InvalidOperationException("Fenced boot snapshot differs.");
+                    },require);
                 var initial=new AdcInitialActivation(cfg.LockDirectory,args[3],quorum.Scope,approval,new AdcRaftFence(quorum),
                     require=>new AdcNativeHostLifecycle(new AdcActivationHostPolicy(approval,require,beforeProbes,management,
                         GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,authorityInitial?VerifyLoadedL4:null),cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
                     Active,()=>AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
                     ()=>AdcNativeServiceControl.InspectStoppedBaseline(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
                     activationMayProceed,authorityInitial?(outcome,require)=>
-                        AdcCommissioningImport.FinishPairActivation(approved,args[3],outcome,require):null);
+                        AdcCommissioningImport.FinishPairActivation(approved,args[3],outcome,require):null,
+                    authorityInitial?require=>FencedBoot(require).EnableWithinActivation():null,
+                    authorityInitial?require=>FencedBoot(require).RestoreWithinActivation():null);
                 if(boot)
                 {
                     AdcInitialTiming.Mark("boot-transaction");
