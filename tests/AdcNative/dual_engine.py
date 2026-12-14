@@ -1102,7 +1102,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     target.unlink(missing_ok=True)
                     private_create(target,persistence_authority(role,side,digest))
             prepare_rotation("new","new")
-            invoke("persistence-commit",103)
+            invoke("persistence-commit",105)
             wait(all_traffic,"signed rotated shared HTTPS TCP UDP")
             committed=exact_authorities()
             for role in role_dirs:
@@ -1114,7 +1114,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             # L4 candidate is valid but Gateway authentication is invalid:
             # actual partial startup must restore both role settings and pins.
             prepare_rotation("invalid","old")
-            invoke("persistence-rollback",104)
+            invoke("persistence-rollback",106)
             wait(all_traffic,"restored shared HTTPS TCP UDP")
             if exact_authorities()!=committed or binding_snapshot()!=baseline:
                 raise RuntimeError("Signed rollback changed prior authority or Redis bindings")
