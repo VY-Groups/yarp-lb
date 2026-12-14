@@ -50,6 +50,15 @@ internal sealed class AdcInitialActivation
             throw new InvalidDataException("Pinned activation policy and license scope required.");
         AdcHostApproval.PrivateDirectory(directory);
     }
+    // Initial activation starts the already provisioned baseline. It must
+    // not masquerade as authority rotation or enrollment.
+    internal static void RequireStableAuthority(AdcHostApproval.Document a)
+    {
+        if(a.Schema!=4||!a.Before.HasPersistence||!a.After.HasPersistence||
+            a.Before.GatewayAuthoritySha256!=a.After.GatewayAuthoritySha256||
+            a.Before.L4AuthoritySha256!=a.After.L4AuthoritySha256)
+            throw new InvalidDataException("Initial activation requires unchanged independently approved paired authority.");
+    }
     private string PathFor(AdcHostApproval.Document a)=>Path.Combine(directory,"adc-initial-activation-"+a.Transaction+".json");
     private Receipt? Read(AdcHostApproval.Document a)
     {
@@ -116,6 +125,7 @@ internal sealed class AdcInitialActivation
     internal int Run(bool recovery,bool committedOnly=false)
     {
         var a=approval.Read();
+        if(a.Schema==4)RequireStableAuthority(a);
         var lockPath=Path.Combine(directory,"adc-host.lock");
         using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true)){}
         using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
@@ -132,6 +142,8 @@ internal sealed class AdcInitialActivation
             if(r?.Outcome is not null)
             {
                 if(!recovery)throw new InvalidOperationException("Activation already terminal.");
+                if(a.Schema==4&&readActive().Identity!=a.Before)
+                    throw new InvalidOperationException("Authority-bound terminal activation baseline changed.");
                 return Finish(a,r);
             }
             var host=createHost(Require);
@@ -223,7 +235,7 @@ internal sealed class AdcInitialActivation
 
 internal sealed class AdcActivationHostPolicy(AdcHostApproval approval,Action require,
     AdcProtocolReadiness probes,AdcManagementReadiness management,Action<AdcDeploymentBundle> validate,
-    bool allowPublicL4):IAdcDeploymentHostPolicy
+    bool allowPublicL4,Func<AdcDeploymentBundle,AdcNativeServiceControl.ProcessIdentity,bool>? persistenceProof=null):IAdcDeploymentHostPolicy
 {
     public IDisposable AcquireAuthority()=>throw new InvalidOperationException("Activation coordinator owns authority.");
     public void RequireAuthority()=>require();
@@ -245,5 +257,11 @@ internal sealed class AdcActivationHostPolicy(AdcHostApproval approval,Action re
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(6));
         var result=management.VerifyAsync(bundle,timeout.Token,propagateInitialRefusal:true).GetAwaiter().GetResult();
         require();return result;
+    }
+    public bool VerifyPersistence(AdcDeploymentBundle bundle,AdcNativeServiceControl.ProcessIdentity l4)
+    {
+        require();approval.RequireBundle(bundle);
+        var ready=!bundle.Identity.HasPersistence||persistenceProof?.Invoke(bundle,l4)==true;
+        require();return ready;
     }
 }

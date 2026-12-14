@@ -414,11 +414,15 @@ internal static class AdcShippingOperator
             throw new InvalidDataException("Expected --adc-deploy deploy|recover|verify-identities protected-policy-path SHA256.");
         if(args[1]=="activate")AdcInitialTiming.Mark("read-policy");
         var cfg=Parse<HostDocument>(ReadPinned(new(args[2],args[3]),262144));
-        bool rotation=cfg.Schema==3;
+        bool authorityInitial=cfg.Schema==3&&cfg.Purpose=="persistence-initial-activation";
+        bool rotation=cfg.Schema==3&&!authorityInitial;
         bool enrollment=rotation&&cfg.Purpose=="persistence-enrollment";
-        if(rotation?(!requireProvisioned||cfg.Purpose is not ("persistence-rotation" or "persistence-enrollment")||cfg.Persistence is null||
+        bool boundAuthority=rotation||authorityInitial;
+        if(authorityInitial?(!requireProvisioned||cfg.Persistence is null||
+            args[1] is not ("activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot")):
+            rotation?(!requireProvisioned||cfg.Purpose is not ("persistence-rotation" or "persistence-enrollment")||cfg.Persistence is null||
             args[1] is not ("deploy" or "recover")):cfg.Persistence is not null)
-            throw new InvalidDataException("Dedicated licensed authority rotation policy required.");
+            throw new InvalidDataException("Dedicated licensed authority operation policy required.");
         var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot";
         if(upgrade?(!requireProvisioned||requireLicense is null||cfg.Upgrade is null||cfg.Purpose!="two-version-upgrade"):cfg.Upgrade is not null)
             throw new InvalidDataException("Dedicated licensed two-version upgrade policy required.");
@@ -431,7 +435,7 @@ internal static class AdcShippingOperator
         var rebootProof=args[1]=="verify-reboot";
         var boot=rebootProof||args[1] is "enable-boot" or "recover-boot";
         var activation=boot||args[1] is "activate" or "recover-activation";
-        if(rotation ? false : upgrade ? cfg.Schema!=2 : migration ? (cfg.Schema!=2||cfg.Purpose!="customer-state-migration") :
+        if(boundAuthority ? false : upgrade ? cfg.Schema!=2 : migration ? (cfg.Schema!=2||cfg.Purpose!="customer-state-migration") :
             health||runtimeProof ? (cfg.Schema!=2||cfg.Purpose is not (null or "initial-activation" or "customer-state-migration")) :
             activation?(!requireProvisioned||cfg.Schema!=2||cfg.Purpose!="initial-activation"):cfg.Purpose is not null)
             throw new InvalidDataException("Dedicated initial-activation policy required; cannot reuse deployment approval.");
@@ -465,20 +469,21 @@ internal static class AdcShippingOperator
         }
         if(activation)AdcInitialTiming.Mark("validate-host-layout");
         if(boot)AdcInitialTiming.Mark("boot-policy-layout");
-        var persistence=rotation?AdcPersistenceDeploymentFiles.Commissioned():null;
+        var persistence=boundAuthority?AdcPersistenceDeploymentFiles.Commissioned():null;
         var activePaths=Paths(cfg.Active);
         var candidatePaths=Paths(cfg.Candidate);
-        if(rotation)
+        if(boundAuthority)
         {
             activePaths=activePaths.Concat(persistence!.Paths).ToArray();
             candidatePaths=candidatePaths.Concat(new[]{cfg.Persistence!.Gateway,cfg.Persistence.L4}).ToArray();
         }
         AdcHostPathLayout.Validate(activePaths,candidatePaths,inputs,
-            [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory],rotation);
-        var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256,allowPersistence:rotation,allowEnrollment:enrollment);
+            [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory],boundAuthority);
+        var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256,allowPersistence:boundAuthority,allowEnrollment:enrollment);
         var approved=approval.Read();
-        if(approved.Schema!=(enrollment?5:rotation?4:3)||approved.Node!=cfg.Node)
+        if(approved.Schema!=(enrollment?5:boundAuthority?4:3)||approved.Node!=cfg.Node)
             throw new InvalidDataException("Node-bound matching deployment approval required.");
+        if(authorityInitial)AdcInitialActivation.RequireStableAuthority(approved);
         // No forward legacy operation may ignore already commissioned
         // authority files. Keep recovery of previously journaled work
         // available, but require the new explicit contract for rotation.
@@ -600,65 +605,6 @@ internal static class AdcShippingOperator
                 else Console.WriteLine("ADC_LICENSED_RUNTIME_VERIFIED "+(beforeProof?"before":"after"));
                 return 0;
             }
-            if(activation)
-            {
-                AdcInitialTiming.Mark("verify-activation-grant");
-                if(boot)AdcInitialTiming.Mark("boot-history");
-                // Fresh activation consumes its own exact signed transaction;
-                // no prior live deployment journal may exist.
-                if(new AdcDeploymentJournal(cfg.JournalDirectory).Read() is not null)
-                    throw new InvalidOperationException("Existing deployment requires upgrade lifecycle, not fresh activation.");
-                AdcDeploymentBundle Active()=>Bundle(cfg.Active,approved.ApprovedRevision,provisioned);
-                if(args[1]=="activate")
-                {
-                    var before=Active();var after=Bundle(cfg.Candidate,approved.ApprovedRevision);
-                    if(before.Identity!=approved.Before||after.Identity!=approved.After)
-                        throw new InvalidDataException("Initial activation approval snapshot differs.");
-                    var grant=Parse<FleetConfigSignature.SignedV2>(Read(cfg.GrantFile,16384));
-                    if(grant.Sequence!=approved.Sequence||
-                        !AdcDeploymentAuthorization.Verify(cfg.SigningKeys,approved.Transaction,cfg.Node,before,after,grant,
-                            DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
-                        throw new InvalidDataException("Initial activation grant refused.");
-                    beforeProbes.RequireCoverage(before.Plan);
-                }
-                if(boot)AdcInitialTiming.Mark("boot-receipt-context");
-                var initial=new AdcInitialActivation(cfg.LockDirectory,args[3],quorum.Scope,approval,new AdcRaftFence(quorum),
-                    require=>new AdcNativeHostLifecycle(new AdcActivationHostPolicy(approval,require,beforeProbes,management,
-                        GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4),cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
-                    Active,()=>AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
-                    ()=>AdcNativeServiceControl.InspectStoppedBaseline(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
-                    activationMayProceed);
-                if(boot)
-                {
-                    AdcInitialTiming.Mark("boot-transaction");
-                    void Majority()
-                    {
-                        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                        quorum.VerifyAvailability(deadline.Token).GetAwaiter().GetResult();
-                    }
-                    var startup=new AdcBootConfiguration(cfg.LockDirectory,approved.Transaction,args[3],
-                        cfg.GatewayService,cfg.L4Service,initial.RequireCommitted,Majority);
-                    if(rebootProof)
-                        return startup.VerifyAfterReboot(()=>
-                        {
-                            // Read-only readiness: no fence acquisition,
-                            // service mutation or first-administrator bootstrap.
-                            var g=AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30));
-                            var l=AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30));
-                            if(!g.Enabled||!l.Enabled)throw new InvalidOperationException("Both automatic startup definitions required.");
-                            var observed=Active();
-                            var runtimePolicy=new AdcActivationHostPolicy(approval,Majority,beforeProbes,management,
-                                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4);
-                            var verifier=new AdcNativeHostLifecycle(runtimePolicy,g.Current,l.Current,TimeSpan.FromSeconds(30));
-                            verifier.ValidateShippingConfigurations(observed);
-                            var result=verifier.Probe(observed);
-                            if(!result.GatewayReady||!result.L4Ready||Active().Identity!=observed.Identity)
-                                throw new InvalidOperationException("Post-reboot authenticated protocol readiness not confirmed.");
-                        });
-                    return startup.Run(args[1]=="recover-boot");
-                }
-                return initial.Run(args[1]=="recover-activation",committedOnlyRecovery);
-            }
             AdcDeploymentBundle RotationBundle(bool current)
             {
                 var source=current?cfg.Active:cfg.Candidate;
@@ -691,6 +637,65 @@ internal static class AdcShippingOperator
                          "/opt/gatewaycore/adc/l4/L4Proxy","--adc-role-health",quorum.Scope],TimeSpan.FromSeconds(10)));
                 return AdcManagementReadiness.MatchesL4Authority(bytes,observed.Identity,identity.Pid,
                     identity.StartUtcTicks,DateTimeOffset.UtcNow);
+            }
+            if(activation)
+            {
+                AdcInitialTiming.Mark("verify-activation-grant");
+                if(boot)AdcInitialTiming.Mark("boot-history");
+                // Fresh activation consumes its own exact signed transaction;
+                // no prior live deployment journal may exist.
+                if(new AdcDeploymentJournal(cfg.JournalDirectory).Read() is not null)
+                    throw new InvalidOperationException("Existing deployment requires upgrade lifecycle, not fresh activation.");
+                AdcDeploymentBundle Active()=>RotationBundle(true);
+                if(args[1]=="activate")
+                {
+                    var before=Active();var after=RotationBundle(false);
+                    if(before.Identity!=approved.Before||after.Identity!=approved.After)
+                        throw new InvalidDataException("Initial activation approval snapshot differs.");
+                    var grant=Parse<FleetConfigSignature.SignedV2>(Read(cfg.GrantFile,16384));
+                    if(grant.Sequence!=approved.Sequence||
+                        !AdcDeploymentAuthorization.Verify(cfg.SigningKeys,approved.Transaction,cfg.Node,before,after,grant,
+                            DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                        throw new InvalidDataException("Initial activation grant refused.");
+                    beforeProbes.RequireCoverage(before.Plan);
+                }
+                if(boot)AdcInitialTiming.Mark("boot-receipt-context");
+                var initial=new AdcInitialActivation(cfg.LockDirectory,args[3],quorum.Scope,approval,new AdcRaftFence(quorum),
+                    require=>new AdcNativeHostLifecycle(new AdcActivationHostPolicy(approval,require,beforeProbes,management,
+                        GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,authorityInitial?VerifyLoadedL4:null),cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
+                    Active,()=>AdcNativeServiceControl.VerifyIndependentRunning(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
+                    ()=>AdcNativeServiceControl.InspectStoppedBaseline(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30)),
+                    activationMayProceed);
+                if(boot)
+                {
+                    AdcInitialTiming.Mark("boot-transaction");
+                    void Majority()
+                    {
+                        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                        quorum.VerifyAvailability(deadline.Token).GetAwaiter().GetResult();
+                    }
+                    var startup=new AdcBootConfiguration(cfg.LockDirectory,approved.Transaction,args[3],
+                        cfg.GatewayService,cfg.L4Service,initial.RequireCommitted,Majority);
+                    if(rebootProof)
+                        return startup.VerifyAfterReboot(()=>
+                        {
+                            // Read-only readiness: no fence acquisition,
+                            // service mutation or first-administrator bootstrap.
+                            var g=AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.Gateway,cfg.GatewayService,TimeSpan.FromSeconds(30));
+                            var l=AdcNativeServiceControl.BootState(AdcNativeServiceControl.Engine.L4,cfg.L4Service,TimeSpan.FromSeconds(30));
+                            if(!g.Enabled||!l.Enabled)throw new InvalidOperationException("Both automatic startup definitions required.");
+                            var observed=Active();
+                            var runtimePolicy=new AdcActivationHostPolicy(approval,Majority,beforeProbes,management,
+                                GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,authorityInitial?VerifyLoadedL4:null);
+                            var verifier=new AdcNativeHostLifecycle(runtimePolicy,g.Current,l.Current,TimeSpan.FromSeconds(30));
+                            verifier.ValidateShippingConfigurations(observed);
+                            var result=verifier.Probe(observed);
+                            if(!result.GatewayReady||!result.L4Ready||Active().Identity!=observed.Identity)
+                                throw new InvalidOperationException("Post-reboot authenticated protocol readiness not confirmed.");
+                        });
+                    return startup.Run(args[1]=="recover-boot");
+                }
+                return initial.Run(args[1]=="recover-activation",committedOnlyRecovery);
             }
             var policy=new AdcProtectedHostPolicy(approval,quorum,cfg.LockDirectory,Select,management,
                 GatewayChangeValidation.ValidateDeployment,cfg.AllowPublicL4,recoveryOnly:args[1] is "recover" or "recover-migration",
