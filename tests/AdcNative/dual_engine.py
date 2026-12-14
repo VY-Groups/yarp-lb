@@ -329,7 +329,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 else:
                     value.update(configurationSha256=digest,listenerNames=["tcp","udp"],lifetimeSeconds=3600)
                 return json.dumps(value,separators=(",",":")).encode()
-            def import_authority(role,raw):
+            def import_authority(role,raw,release_verified=False):
                 stage=commissioned/"controller/persistence-import"
                 stage.mkdir(mode=0o700,exist_ok=True)
                 source=stage/(role+".json")
@@ -337,7 +337,25 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 # Test the installed release's real offline import entry.
                 pin=hashlib.sha256(raw).hexdigest().upper()
                 try:
-                    run([dotnet,gateway/"GatewayCoreYarp.dll","--adc-import-persistence",role,pin])
+                    if release_verified:
+                        base=["/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],
+                              finalizer_env["GC_ADC_FINALIZER_SOURCE"],finalizer_env["GC_ADC_FINALIZER_VERIFIER"],
+                              finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],finalizer_env["GC_ADC_FINALIZER_TRUST"],
+                              finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],source]
+                        command="persistence-import-"+role
+                        destination=commissioned/("gateway-gateway" if role=="gateway" else "gateway-l4")/"config"
+                        rejected=run([*base,"0"*64,command],False,timeout=180)
+                        if rejected.returncode!=78 or any((destination/n).exists() for n in ("persistence.json","persistence.sha256")):
+                            raise RuntimeError("Signed import wrong pin mutated role authority")
+                        observed=run([*base,pin,command],timeout=180)
+                        expected="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" "+role
+                        if observed.stdout.strip()!=expected:raise RuntimeError("Signed persistence import evidence absent")
+                        repeated=run([*base,pin,command],False,timeout=180)
+                        if repeated.returncode!=78 or (destination/"persistence.json").read_bytes()!=raw:
+                            raise RuntimeError("Signed repeat import changed role authority")
+                        print("ADC_LINUX_SIGNED_PERSISTENCE_IMPORT_PASS",flush=True)
+                    else:
+                        run([dotnet,gateway/"GatewayCoreYarp.dll","--adc-import-persistence",role,pin])
                 finally:source.unlink()
             def binding_snapshot():
                 names=redis_cli("KEYS","gatewaycore:persistence:v1:*:bindings").splitlines()
@@ -1051,7 +1069,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             for name in names:
                 if native("stop",name).returncode:raise RuntimeError("Offline commissioning stop refused")
             for name in names:wait(lambda n=name:stopped(n),"offline commissioning "+name)
-            import_authority("gateway",authority("gateway","old",fingerprint))
+            for name in names:run(["systemctl","disable",name])
+            import_authority("gateway",authority("gateway","old",fingerprint),release_verified=True)
             for name in reversed(names):
                 if native("start",name).returncode:raise RuntimeError("Commissioned native start refused")
             wait(readiness,"authenticated ready commissioned baseline")

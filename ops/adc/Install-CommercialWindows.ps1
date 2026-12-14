@@ -17,7 +17,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Authority')][string]$RoleLicenseScript,
     [Parameter(Mandatory,ParameterSetName='BindScope')]
     [Parameter(Mandatory,ParameterSetName='Authority')][ValidatePattern('^[A-Fa-f0-9]{64}$')][string]$RoleLicenseSha256,
-    [Parameter(Mandatory,ParameterSetName='Authority')][ValidateSet('prepare','license-init','license-request','license-import','license-scope','quorum-import','verify','bootstrap-import','role-init','role-request','role-import','role-verify','stage')][string]$AuthorityAction,
+    [Parameter(Mandatory,ParameterSetName='Authority')][ValidateSet('prepare','license-init','license-request','license-import','license-scope','quorum-import','verify','bootstrap-import','persistence-import','role-init','role-request','role-import','role-verify','stage')][string]$AuthorityAction,
     [Parameter(ParameterSetName='Authority')][string]$StageInput,
     [Parameter(ParameterSetName='Authority')][string]$StageItem,
     [Parameter(ParameterSetName='Authority')][ValidatePattern('^[A-F0-9]{64}$')][string]$AuthorityPin,
@@ -134,9 +134,10 @@ if($finalizing){
     $inputs+=@($RoleLicenseScript)
 }elseif($authority){
     $roleAction=$AuthorityAction.StartsWith('role-',[StringComparison]::Ordinal)
-    $needsPin=$AuthorityAction -in @('license-import','quorum-import','bootstrap-import','role-import','stage')
+    $needsRole=$roleAction -or $AuthorityAction -eq 'persistence-import'
+    $needsPin=$AuthorityAction -in @('license-import','quorum-import','bootstrap-import','persistence-import','role-import','stage')
     $needsScope=$AuthorityAction -in @('role-import','role-verify')
-    if($roleAction -ne [bool]$AuthorityRole -or $needsPin -ne [bool]$AuthorityPin -or $needsScope -ne [bool]$AuthorityScope){throw 'Unexpected commissioning authority arguments'}
+    if($needsRole -ne [bool]$AuthorityRole -or $needsPin -ne [bool]$AuthorityPin -or $needsScope -ne [bool]$AuthorityScope){throw 'Unexpected commissioning authority arguments'}
     $RoleLicenseScript=Resolve-Local $RoleLicenseScript $false
     $inputs+=@($RoleLicenseScript)
     if($AuthorityAction -eq 'stage'){
@@ -566,9 +567,11 @@ try{
             if($observed -cnotcontains ('ADC_WINDOWS_ROLE_JOB_COMPLETE '+$AuthorityRole+' '+$command)){throw 'Role licensing evidence absent'}
         }else{
             $command=if($AuthorityAction -eq 'bootstrap-import'){'--adc-import-bootstrap '+$AuthorityPin}
+                elseif($AuthorityAction -eq 'persistence-import'){'--adc-import-persistence '+$AuthorityRole+' '+$AuthorityPin}
                 else{'--adc-controller '+$AuthorityAction+$(if($AuthorityPin){' '+$AuthorityPin}else{''})}
             $observed=Invoke-Controller $command
             $expected=switch($AuthorityAction){
+                'persistence-import' {'ADC_MANAGED_PERSISTENCE_IMPORTED_NO_SERVICE_START'}
                 'prepare' {'ADC_CONTROLLER_AUTHORITY_STAGING_READY'}
                 'license-init' {'ADC_CONTROLLER_LICENSE_IDENTITY_READY'}
                 'license-request' {'ADC_CONTROLLER_LICENSE_REQUEST_READY'}

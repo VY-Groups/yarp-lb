@@ -93,6 +93,8 @@ internal static class Setup
                     ["-AuthorityAction",action],
                 ["authority",var action,var digest] when (action is "license-import" or "quorum-import" or "bootstrap-import")&&Hex(digest,64)&&digest==digest.ToUpperInvariant()=>
                     ["-AuthorityAction",action,"-AuthorityPin",digest],
+                ["authority","persistence-import",var roleName,var digest] when (roleName is "gateway" or "l4")&&Hex(digest,64)&&digest==digest.ToUpperInvariant()=>
+                    ["-AuthorityAction","persistence-import","-AuthorityRole",roleName,"-AuthorityPin",digest],
                 ["role",var roleName,var action] when (roleName is "gateway" or "l4")&&(action is "init" or "request")=>
                     ["-AuthorityAction","role-"+action,"-AuthorityRole",roleName],
                 ["role",var roleName,"verify",var scope] when (roleName is "gateway" or "l4")&&Hex(scope,64)&&scope==scope.ToUpperInvariant()=>
@@ -299,7 +301,8 @@ internal static class Setup
                 "upgrade"=>(args[1]=="prepare-upgrade"?"ADC_TWO_VERSION_UPGRADE_PREPARED ":"ADC_TWO_VERSION_UPGRADE_COMMITTED ")+commit,
                 "commission"=>"ADC_WINDOWS_SIGNED_COMMISSIONING_READY "+commit,
                 "bind-scope"=>"ADC_WINDOWS_LICENSE_SCOPE_BOUND "+args[1],
-                "authority"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[1],
+                "authority"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE "+args[1]+
+                    (args[1]=="persistence-import"?" "+args[2]:""),
                 "stage"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE stage",
                 "role"=>"ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE role-"+args[2]+" "+args[1],
                 "migration"=>"ADC_WINDOWS_SIGNED_MIGRATION "+commit+" "+(args[1]=="prepare-migration"?"ADC_CUSTOMER_MIGRATION_PREPARED":"ADC_CUSTOMER_MIGRATION_COMMITTED"),
