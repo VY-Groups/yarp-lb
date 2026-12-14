@@ -229,6 +229,10 @@ jobs:
   licensed-native-raft-linux-persistence:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [paired-commit-and-rotation, paired-refusal]
     steps:
       - uses: actions/checkout@v4
       - name: Cache NuGet packages
@@ -343,6 +347,7 @@ jobs:
           export GC_ADC_NATIVE_ONLY=true
           export GC_ADC_SEPARATE_IDENTITIES=true
           export GC_ADC_PERSISTENCE_ROTATION=true
+          export GC_ADC_PAIRED_REFUSAL="${{ matrix.scenario == 'paired-refusal' && 'true' || 'false' }}"
           export GC_ADC_COMMERCIAL_ROOT="$RUNNER_TEMP/adc-licensed-native"
           export GC_FLEET_QUORUM_DLL="$GITHUB_WORKSPACE/tests/FleetQuorumAcceptance/bin/Release/net10.0/FleetQuorumAcceptance.dll"
           python3 tests/WafEtcd/commercial_fleet_quorum.py

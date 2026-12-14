@@ -81,14 +81,14 @@ internal static class AdcNativeDualEngineAcceptance
                 throw new InvalidOperationException("Dedicated licensed Linux rotation fixture required.");
             operation=operation["persistence-".Length..];
         }
-        var pairedActivation=operation=="paired-activation-commit";
+        var pairedActivation=operation is "paired-activation-commit" or "paired-activation-rollback";
         if(pairedActivation)
         {
             if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
                 Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT") is null||
                 Environment.GetEnvironmentVariable("GC_ADC_SEPARATE_IDENTITIES")!="true")
                 throw new InvalidOperationException("Dedicated licensed Linux paired activation fixture required.");
-            operation="activation-commit";
+            operation=operation["paired-".Length..];
         }
         var authorityBound=rotation||pairedActivation;
         var activation=operation is "activation-rollback" or "activation-commit";
@@ -111,14 +111,14 @@ internal static class AdcNativeDualEngineAcceptance
             Path.Combine(adcRoot,adcL4,"config","l4.json"),
             Path.Combine(adcRoot,adcGateway,"config","listeners.json")}:
             new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}.Select(name=>Path.Combine(config,name)).ToArray();
-        AdcDeploymentBundle Read(string directory)
+        AdcDeploymentBundle Read(string directory,bool includeAuthority=true)
         {
             var paths=directory==config?activePaths:new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}
                 .Select(name=>Path.Combine(directory,name)).ToArray();
             byte[]? gw=null,l4Bytes=null;
             try
             {
-                if(authorityBound)
+                if(authorityBound&&includeAuthority)
                 {
                     if(directory==config)(gw,l4Bytes)=AdcPersistenceDeploymentFiles.Commissioned().Read();
                     else
@@ -452,7 +452,26 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(row.GetProperty("transaction").GetString()==tx&&row.GetProperty("epoch").GetInt64()>0&&
                     row.GetProperty("released").GetBoolean()&&row.GetProperty("outcome").GetString()==(refused?"rolled-back":"activated"),
                     "durable signed activation receipt and real fence release");
-                Must(Read(config).Identity==before.Identity,"initial activation preserves all active bytes");
+                var pairedRefusal=pairedActivation&&refused;
+                void VerifyPairCompensation()
+                {
+                    var pairPath=Path.Combine(adcRoot,"controller","persistence-pair-install.json");
+                    using var pairProof=JsonDocument.Parse(File.ReadAllBytes(pairPath));
+                    var pair=pairProof.RootElement;
+                    Must(pair.GetProperty("state").GetString()=="rolled-back"&&
+                        pair.GetProperty("transaction").GetString()==tx&&
+                        pair.GetProperty("gatewayPin").GetString()==before.Identity.GatewayAuthoritySha256&&
+                        pair.GetProperty("l4Pin").GetString()==before.Identity.L4AuthoritySha256&&
+                        pair.GetProperty("policyPin").GetString()==Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath))),
+                        "combined rollback receipt matches original signed authority and policy");
+                    Must(AdcPersistenceDeploymentFiles.Commissioned().Paths.All(path=>!Path.Exists(path)),
+                        "combined rollback removed every newly provisioned authority file");
+                    Must(Read(config,includeAuthority:false).Identity==(before.Identity with
+                        {GatewayAuthoritySha256=null,L4AuthoritySha256=null}),
+                        "combined rollback preserved exact non-authority configuration");
+                }
+                if(pairedRefusal)VerifyPairCompensation();
+                else Must(Read(config).Identity==before.Identity,"initial activation preserves all active bytes");
                 if(refused)
                 {
                     Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"both native services restored to stopped baseline");
@@ -465,7 +484,10 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(Operator("recover-activation")==expectedStatus&&File.ReadAllBytes(receiptFile).SequenceEqual(terminalBytes),
                     "terminal activation recovery is idempotent");
                 if(refused)
+                {
                     Must(StoppedPin(Engine.Gateway)==gatewayPin&&StoppedPin(Engine.L4)==l4Pin,"recovery leaves native services stopped");
+                    if(pairedRefusal)VerifyPairCompensation();
+                }
                 else
                     Must(Identity(Engine.Gateway)==activatedGateway&&Identity(Engine.L4)==activatedL4,"recovery leaves running processes unchanged");
                 var bootReceipt=Path.Combine(journalDir,"adc-boot-"+tx+".json");
@@ -588,6 +610,7 @@ internal static class AdcNativeDualEngineAcceptance
                         Console.WriteLine("ADC_NATIVE_FENCED_BOOT_FAILURE_COMPENSATION_PASS");
                     }
                 }
+                if(pairedRefusal)Console.WriteLine("ADC_NATIVE_PAIRED_ACTIVATION_ROLLBACK_PASS");
                 Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
                 return;
             }

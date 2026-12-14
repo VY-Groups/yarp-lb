@@ -42,6 +42,8 @@ commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
 upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
 rotation=os.environ.get("GC_ADC_PERSISTENCE_ROTATION")=="true"
+paired_refusal=os.environ.get("GC_ADC_PAIRED_REFUSAL")=="true"
+if paired_refusal and not rotation:raise RuntimeError("Paired refusal requires dedicated licensed persistence fixture")
 if rotation and (windows or not commercial or not separate or upgrade_target):
     raise RuntimeError("Dedicated hosted licensed Linux persistence rotation fixture required")
 if upgrade_target and (not commercial or not separate or (windows and os.environ.get("GC_ADC_WINDOWS_TWO_VERSION")!="true")):raise RuntimeError("Explicit licensed two-source fixture required")
@@ -812,6 +814,17 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 for role,raw in pair_raw.items():private_create(candidate/(role+"-authority.json"),raw)
                 if (engine_state/"admin-users.json").exists() or not all(stopped(name) for name in names):
                     raise RuntimeError("Offline authority provisioning changed runtime state")
+                if paired_refusal:
+                    activate("paired-activation-rollback",105,dict(approved_input,privacyVersion=wrong_version))
+                    if not all(stopped(name) for name in names) or (engine_state/"admin-users.json").exists():
+                        raise RuntimeError("Pristine paired refusal did not restore stopped uninitialized baseline")
+                    if any((commissioned/account/"config"/name).exists()
+                           for account in ("gateway-gateway","gateway-l4")
+                           for name in ("persistence.json","persistence.sha256")):
+                        raise RuntimeError("Combined rollback left provisioned authority files")
+                    if binding_snapshot():raise RuntimeError("Refused activation unexpectedly created Redis bindings")
+                    print("ADC_LICENSED_PRISTINE_PAIRED_ACTIVATION_ROLLBACK_PASS",flush=True)
+                    raise SystemExit(0)
                 activate("paired-activation-commit",105,approved_input)
                 print("ADC_LICENSED_PRISTINE_PAIRED_ACTIVATION_PASS",flush=True)
             elif scenario!="positive":
