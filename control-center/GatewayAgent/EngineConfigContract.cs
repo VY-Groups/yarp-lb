@@ -208,7 +208,7 @@ public static class EngineConfigContract
                 !Num(listener["ListenPort"],1025,65535) ||
                 (!IPAddress.IsLoopback(address) && (!allowPublicBind || !publicOptIn)) ||
                 (listener.TryGetPropertyValue("BalancingPolicy", out var balancing) &&
-                 (!Str(balancing, out var policy) || policy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections" or "PrimaryBackup") ||
+                 (!Str(balancing, out var policy) || policy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections" or "PrimaryBackup" or "FastestResponse" or "Adaptive") ||
                   (ReferenceEquals(section, udp) && policy == "WeightedLeastConnections"))) ||
                 (listener.TryGetPropertyValue("TcpMaxConnections", out var tcpLimit) &&
                  !Num(tcpLimit,1,4096)) ||
@@ -227,8 +227,11 @@ public static class EngineConfigContract
             var hashEndpoints = new HashSet<IPEndPoint>();
             Str(listener["BalancingPolicy"], out var selectedPolicy);
             var primaryBackup = selectedPolicy == "PrimaryBackup";
-            var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup";
-            if (primaryBackup && ReferenceEquals(section, udp) &&
+            var latencyPolicy = selectedPolicy is "FastestResponse" or "Adaptive";
+            var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup" or "FastestResponse" or "Adaptive";
+            if (listener.TryGetPropertyValue("SlowStartSeconds", out var slowStart) &&
+                !Num(slowStart,0,latencyPolicy ? 600 : 0)) return false;
+            if ((primaryBackup || latencyPolicy) && ReferenceEquals(section, udp) &&
                 (!Str(listener["UdpProbePayload"], out var request) ||
                  !Str(listener["UdpProbeExpectedResponse"], out var response) ||
                  System.Text.Encoding.UTF8.GetByteCount(request) > 512 ||

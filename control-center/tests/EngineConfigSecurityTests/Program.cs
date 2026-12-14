@@ -287,6 +287,28 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     priorityUdp["UdpProbeExpectedResponse"] = "healthy";
     priorityUdp["UdpProbeIntervalSeconds"] = 0;
     Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "invalid UDP priority probe interval refused");
+    priorityUdp["UdpProbeIntervalSeconds"] = 1;
+    priorityUdp["Backends"]![0]!["Priority"] = 0;
+    foreach(var latencyPolicy in new[]{"FastestResponse","Adaptive"})
+    {
+        priorityUdp["BalancingPolicy"] = latencyPolicy;
+        priorityUdp["SlowStartSeconds"] = 600;
+        Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP latency policy and slow start accepted");
+        priorityUdp["SlowStartSeconds"] = 601;
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "oversized slow start refused");
+        priorityUdp["SlowStartSeconds"] = -1;
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "negative slow start refused");
+        priorityUdp["SlowStartSeconds"] = 10;
+        priorityUdp.Remove("UdpProbePayload");
+        Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "UDP latency policy requires a real probe");
+        priorityUdp["UdpProbePayload"] = "health-check";
+        var tcpLatencyConfig = weightedConfig.DeepClone().AsObject();
+        tcpLatencyConfig["Tcp"] = new JsonArray(priorityUdp.DeepClone());
+        tcpLatencyConfig["Udp"] = new JsonArray();
+        Must(EngineConfigContract.Validate("l4",tcpLatencyConfig,false), "signed TCP latency policy accepted");
+    }
+    priorityUdp["BalancingPolicy"] = "RoundRobin";
+    Must(!EngineConfigContract.Validate("l4",weightedConfig,false), "slow start cannot be silently ignored");
 }
 
 Must(EngineConfigContract.Validate("gslb",dns,false), "loopback GSLB candidate is valid");
