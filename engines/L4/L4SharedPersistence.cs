@@ -29,14 +29,16 @@ internal sealed class L4SharedPersistence : IDisposable
     }
 
     private readonly ConnectionMultiplexer connection;
+    internal string AuthoritySha256 { get; }
     private readonly byte[] secret;
     private readonly Dictionary<string, (string Scope, BoundedDistributedPersistence Store)> listeners;
     private readonly SemaphoreSlim admission = new(64, 64);
 
     private L4SharedPersistence(ConnectionMultiplexer connection, byte[] secret,
-        Dictionary<string, (string, BoundedDistributedPersistence)> listeners)
+        Dictionary<string, (string, BoundedDistributedPersistence)> listeners,string authoritySha256)
     {
         this.connection = connection;
+        AuthoritySha256 = authoritySha256;
         this.secret = secret;
         this.listeners = listeners;
     }
@@ -121,8 +123,9 @@ internal sealed class L4SharedPersistence : IDisposable
         }
     }
 
-    internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config)
+    internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config, bool managedNative = false)
     {
+        if (managedNative) (path,pin) = AdcManagedPersistenceAuthority.Resolve("l4",path,pin);
         var required = config.Tcp.Concat(config.Udp).Where(l => l.RequireSharedPersistence)
             .Select(l => l.Name).ToHashSet(StringComparer.Ordinal);
         if (path is null && pin is null && required.Count == 0) return null;
@@ -131,9 +134,11 @@ internal sealed class L4SharedPersistence : IDisposable
         ConnectionMultiplexer? redis = null;
         try
         {
-            if (OperatingSystem.IsWindows()) CheckWindows(path);
-            bytes = PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
-            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin) throw new InvalidDataException();
+            if (OperatingSystem.IsWindows() && !managedNative) CheckWindows(path);
+            bytes = managedNative ? AdcManagedPersistenceAuthority.Read("l4",path,16384)
+                : PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
+            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin ||
+                !StrictJsonPropertyNames.HasNoDuplicates(bytes)) throw new InvalidDataException();
             var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web)
             {
                 UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, PropertyNameCaseInsensitive = false
@@ -161,6 +166,11 @@ internal sealed class L4SharedPersistence : IDisposable
             var settings = ConfigurationOptions.Parse(options.Redis);
             if (!settings.Ssl || settings.EndPoints.Count != 1 || !string.IsNullOrEmpty(settings.ServiceName))
                 throw new InvalidDataException();
+            // A managed transaction inventories only its signed authority files.
+            // Refuse an unjournaled sidecar in that mode until its lifecycle is
+            // explicitly commissioned, rotated and recovered by the controller.
+            if (managedNative && (options.RedisCredentialSaltBase64 is not null ||
+                options.RedisCredentialVerifierBase64 is not null)) throw new InvalidDataException();
             BindRedisCredential(options, settings, path);
             settings.AbortOnConnectFail = true;
             settings.ConnectTimeout = 3000;
@@ -172,7 +182,7 @@ internal sealed class L4SharedPersistence : IDisposable
             var stores = selected.ToDictionary(p => p.Key,
                 p => (p.Value, new BoundedDistributedPersistence(redis.GetDatabase(), p.Value, options.Capacity,
                     TimeSpan.FromSeconds(options.LifetimeSeconds))), StringComparer.Ordinal);
-            var result = new L4SharedPersistence(redis, key, stores);
+            var result = new L4SharedPersistence(redis, key, stores, pin!);
             redis = null;
             key = null;
             return result;
@@ -186,6 +196,20 @@ internal sealed class L4SharedPersistence : IDisposable
             if (bytes is not null) CryptographicOperations.ZeroMemory(bytes);
             if (key is not null) CryptographicOperations.ZeroMemory(key);
         }
+    }
+
+    // Called serially by the existing private evidence publisher. No
+    // mutation, fallback or detached timeout task.
+    internal async Task<bool> ProbeAuthorityAsync(CancellationToken cancellation)
+    {
+        if(cancellation.IsCancellationRequested||!connection.IsConnected)return false;
+        try
+        {
+            await connection.GetDatabase().PingAsync().ConfigureAwait(false);
+            return !cancellation.IsCancellationRequested&&connection.IsConnected;
+        }
+        catch(Exception ex) when(ex is RedisException or TimeoutException or InvalidOperationException)
+        {return false;}
     }
 
     internal bool Applies(L4Listener listener) => listeners.ContainsKey(listener.Name);

@@ -5,9 +5,9 @@ set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset BASH_ENV ENV CDPATH
-[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after|prepare-migration|migrate-state|recover-migration|verify-reboot]' >&2; exit 64; }
+[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after|prepare-migration|migrate-state|recover-migration|verify-reboot|persistence-import-gateway|persistence-import-l4|persistence-import-pair]' >&2; exit 64; }
 proof=${8:-}
-[[ $# == 7 || $proof == before || $proof == after || $proof == prepare-migration || $proof == migrate-state || $proof == recover-migration || $proof == verify-reboot ]] || exit 64
+[[ $# == 7 || $proof == before || $proof == after || $proof == prepare-migration || $proof == migrate-state || $proof == recover-migration || $proof == verify-reboot || $proof == persistence-import-gateway || $proof == persistence-import-l4 || $proof == persistence-import-pair ]] || exit 64
 source=$1
 verifier=$2
 verifier_pin=${3^^}
@@ -70,6 +70,29 @@ verify() {
         { echo 'Unexpected installed package evidence' >&2; return 78; }
 }
 verify
+if [[ $proof == persistence-import-gateway || $proof == persistence-import-l4 || $proof == persistence-import-pair ]]; then
+    role=${proof#persistence-import-}
+    # Fixed protected inventory, no caller-selected authority destination.
+    [[ $policy == "$controller/persistence-import/$role.json" ]] && private_path "$policy" file || exit 78
+    [[ $(digest "$policy") == "$policy_pin" ]] || exit 78
+    for unit in gatewaycore-yarp.service gatewaycore-l4.service; do
+        [[ $(systemctl show "$unit" --property=ActiveState --value) == inactive &&
+           $(systemctl show "$unit" --property=MainPID --value) == 0 &&
+           $(systemctl show "$unit" --property=UnitFileState --value) == disabled ]] || exit 78
+    done
+    cd -- "$installed/gateway"
+    observed=$(env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root TMPDIR="$work" \
+        YARP_CONTROL_PLANE_DIR="$controller" "$installed/gateway/GatewayCoreYarp" --adc-import-persistence "$role" "$policy_pin")
+    [[ $observed == ADC_MANAGED_PERSISTENCE_IMPORTED_NO_SERVICE_START ]] || exit 78
+    verify
+    for unit in gatewaycore-yarp.service gatewaycore-l4.service; do
+        [[ $(systemctl show "$unit" --property=ActiveState --value) == inactive &&
+           $(systemctl show "$unit" --property=MainPID --value) == 0 &&
+           $(systemctl show "$unit" --property=UnitFileState --value) == disabled ]] || exit 78
+    done
+    echo "ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED $source $role"
+    exit 0
+fi
 # The shipping controller, not this script, owns the signed activation,
 # distributed fence, license, rollback, readiness and boot receipts.
 # Do not retry an interrupted controller command automatically.
