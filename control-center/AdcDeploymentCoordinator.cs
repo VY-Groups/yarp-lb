@@ -80,10 +80,13 @@ internal sealed class AdcDeploymentBundle
 internal static class AdcDeploymentAuthorization
 {
     private const string Purpose = "gatewaycore-adc-listener-deployment-v1";
+    private const string EnrollmentPurpose = "gatewaycore-adc-persistence-history-enrollment-v1";
+    private static string PurposeFor(AdcDeploymentBundle before,AdcDeploymentBundle after)=>
+        AdcDeploymentJournal.IsEnrollment(before.Identity,after.Identity)?EnrollmentPurpose:Purpose;
     private static bool ValidNode(string node) => node is not null &&
         Regex.IsMatch(node, @"\A[A-Za-z0-9_-]{1,64}\z");
     private static JsonObject Payload(string node, AdcDeploymentBundle before, AdcDeploymentBundle after) =>
-        new() { ["purpose"] = Purpose, ["node"] = node,
+        new() { ["purpose"] = PurposeFor(before,after), ["node"] = node,
             ["before"] = JsonSerializer.SerializeToNode(before.Identity),
             ["after"] = JsonSerializer.SerializeToNode(after.Identity),
             ["beforeManifestBytesSha256"] = Convert.ToHexString(SHA256.HashData(before.PlanBytes())),
@@ -93,14 +96,14 @@ internal static class AdcDeploymentAuthorization
     {
         if (!FleetRolloutJournal.IsTransaction(transaction) || !ValidNode(node))
             throw new InvalidDataException("Invalid deployment identity.");
-        return FleetConfigSignature.SignV2(privatePem, Purpose + ":" + transaction,
+        return FleetConfigSignature.SignV2(privatePem, PurposeFor(before,after) + ":" + transaction,
             before.Identity.ApprovedRevision, Payload(node,before,after), expires, sequence);
     }
     internal static bool Verify(IReadOnlyDictionary<string,string> trusted, string transaction, string node,
         AdcDeploymentBundle before, AdcDeploymentBundle after, FleetConfigSignature.SignedV2 envelope, long now) =>
         FleetRolloutJournal.IsTransaction(transaction) && ValidNode(node) &&
         before.Identity.ApprovedRevision == after.Identity.ApprovedRevision &&
-        FleetConfigSignature.VerifyV2(trusted, Purpose + ":" + transaction,
+        FleetConfigSignature.VerifyV2(trusted, PurposeFor(before,after) + ":" + transaction,
             before.Identity.ApprovedRevision, Payload(node,before,after), envelope, now);
 }
 
@@ -129,6 +132,33 @@ internal sealed class AdcDeploymentCoordinator(AdcDeploymentJournal journal, Adc
         value is { GatewayReady:true, L4Ready:true } && value.Snapshot == expected;
     private State Move(State state, Phase next, Observation? evidence = null) =>
         journal.Advance(state.Transaction,state.Sequence,state.Phase,next,evidence);
+
+    internal State Enroll(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
+        FleetConfigSignature.SignedV2 envelope)
+    {
+        void Verify()
+        {
+            if(!AdcDeploymentJournal.IsEnrollment(before.Identity,after.Identity)||
+                !AdcDeploymentAuthorization.Verify(pinnedKeys,transaction,localNode,before,after,envelope,
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+                throw new InvalidOperationException("Invalid signed authority history enrollment.");
+        }
+        Verify();
+        using var authority=runtime.AcquireAuthority();
+        Verify();
+        runtime.Validate(after);
+        if(!Ready(runtime.Observe(),after.Identity))
+            throw new InvalidOperationException("Actual enrolled authority baseline is not ready.");
+        // Reobserve under the journal's final pre-publication fence check.
+        return journal.Enroll(transaction,envelope.Sequence,before.Identity,after.Identity,
+            runtime.Observe(),()=>
+            {
+                Verify();
+                runtime.Validate(after);
+                if(!Ready(runtime.Observe(),after.Identity))
+                    throw new InvalidOperationException("Enrollment baseline changed.");
+            });
+    }
 
     internal State Deploy(string transaction, AdcDeploymentBundle before, AdcDeploymentBundle after,
         IEnumerable<string> approvedRouteReferences, FleetConfigSignature.SignedV2 envelope)

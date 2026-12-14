@@ -14,16 +14,17 @@ internal sealed class AdcHostApproval
     internal sealed record Document(int Schema,string Node,string Transaction,long Sequence,long MinimumFenceEpoch,
         string ApprovedRevision,Snapshot Before,Snapshot After,string[] RouteReferences);
     private readonly string path,pin;
-    private readonly bool allowPersistence;
+    private readonly bool allowPersistence,allowEnrollment;
     internal string Digest=>pin.ToUpperInvariant();
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web)
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
 
-    internal AdcHostApproval(string path,string sha256,bool allowPersistence=false)
+    internal AdcHostApproval(string path,string sha256,bool allowPersistence=false,bool allowEnrollment=false)
     {
         if(!Path.IsPathFullyQualified(path)||!FleetRolloutJournal.IsDigest(sha256))
             throw new InvalidDataException("Protected approval path and independent digest required.");
-        this.path=Path.GetFullPath(path);pin=sha256;this.allowPersistence=allowPersistence;
+        this.path=Path.GetFullPath(path);pin=sha256;this.allowPersistence=allowPersistence;this.allowEnrollment=allowEnrollment;
+        if(allowEnrollment&&!allowPersistence)throw new InvalidDataException("Enrollment requires persistence policy.");
         _=Read();
     }
 
@@ -53,14 +54,15 @@ internal sealed class AdcHostApproval
         if(!StrictJsonPropertyNames.HasNoDuplicates(bytes))
             throw new InvalidDataException("Ambiguous host approval.");
         var row=JsonSerializer.Deserialize<Document>(bytes,Json);
-        if(row is null||(allowPersistence?row.Schema!=4:row.Schema is not (2 or 3))||row.Node is null||
+        if(row is null||(allowEnrollment?row.Schema!=5:allowPersistence?row.Schema!=4:row.Schema is not (2 or 3))||row.Node is null||
             !System.Text.RegularExpressions.Regex.IsMatch(row.Node,@"\A[A-Za-z0-9_-]{1,64}\z")||
             !FleetRolloutJournal.IsTransaction(row.Transaction)||row.Sequence<=0||row.MinimumFenceEpoch<0||
             !FleetRolloutJournal.IsDigest(row.ApprovedRevision)||
             !ValidSnapshot(row.Before,row.ApprovedRevision)||!ValidSnapshot(row.After,row.ApprovedRevision)||
-            row.Schema!=AdcDeploymentJournal.SchemaFor(row.Before)||
-            row.Schema!=AdcDeploymentJournal.SchemaFor(row.After)||
-            !AdcDeploymentJournal.IsReversibleChange(row.Before,row.After)||
+            (row.Schema==5?!AdcDeploymentJournal.IsEnrollment(row.Before,row.After):
+                row.Schema!=AdcDeploymentJournal.SchemaFor(row.Before)||
+                row.Schema!=AdcDeploymentJournal.SchemaFor(row.After)||
+                !AdcDeploymentJournal.IsReversibleChange(row.Before,row.After))||
             row.RouteReferences is null||row.RouteReferences.Length>4096||
             row.RouteReferences.Any(x=>x is null||!System.Text.RegularExpressions.Regex.IsMatch(x,@"\A[A-Za-z0-9_-]{1,64}\z"))||
             row.RouteReferences.Distinct(StringComparer.Ordinal).Count()!=row.RouteReferences.Length)
@@ -245,13 +247,13 @@ internal sealed class AdcProtectedDeployment
         string journalDirectory,string backupDirectory,string manifestPath,string gatewayPath,string l4Path,string listenerSettingsPath,
         string node,IReadOnlyDictionary<string,string> keys,AdcNativeServiceControl.Pin gatewayPin,
         AdcNativeServiceControl.Pin l4Pin,TimeSpan timeout,AdcProvisionedActiveStorage? provisioned=null,
-        AdcPersistenceDeploymentFiles? persistence=null)
+        AdcPersistenceDeploymentFiles? persistence=null,bool enrollment=false)
     {
         this.approval=approval;this.node=node;this.policy=policy;
         journal=new AdcDeploymentJournal(journalDirectory);
         this.keys=new Dictionary<string,string>(keys,StringComparer.Ordinal);
         var approved=approval.Read();
-        if(approved.Node!=node || approved.Schema!=(persistence is null?3:4) ||
+        if(approved.Node!=node || approved.Schema!=(enrollment?5:persistence is null?3:4) ||
            (persistence is not null&&provisioned is null))
             throw new InvalidOperationException("Native deployment requires a matching node-bound approved snapshot.");
         runtime=new(journalDirectory,backupDirectory,manifestPath,gatewayPath,l4Path,listenerSettingsPath,node,keys,policy,gatewayPin,l4Pin,timeout,provisioned,persistence);
@@ -272,6 +274,29 @@ internal sealed class AdcProtectedDeployment
         // reached a terminal state. Never release merely because an exception occurred.
         try { return runtime.Deploy(transaction,before,after,a.RouteReferences,grant); }
         finally { CompleteIfExactTerminal(); }
+    }
+    internal AdcDeploymentJournal.State Enroll(string transaction,AdcDeploymentBundle before,AdcDeploymentBundle after,
+        FleetConfigSignature.SignedV2 grant,bool recovery)
+    {
+        approval.RequireOperation(node,transaction,grant.Sequence);
+        var a=approval.Read();
+        if(a.Schema!=5||before.Identity!=a.Before||after.Identity!=a.After||
+            !AdcDeploymentJournal.IsEnrollment(a.Before,a.After))
+            throw new InvalidDataException("Exact locally approved enrollment required.");
+        var previous=journal.Read();
+        if(previous is {Schema:5,Phase:Phase.Committed}&&previous.Transaction==transaction&&
+            previous.Sequence==grant.Sequence&&previous.Before==a.Before&&previous.After==a.After)
+        {
+            if(!recovery)throw new InvalidOperationException("Enrollment already committed; use recovery.");
+            CompleteIfExactTerminal();
+            return previous;
+        }
+        if(!AdcDeploymentAuthorization.Verify(keys,transaction,node,before,after,grant,
+            DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+            throw new InvalidOperationException("Invalid enrollment signature before fence acquisition.");
+        approval.RequireGatewayTransition(before,after);
+        try{return runtime.Enroll(transaction,before,after,grant);}
+        finally{CompleteIfExactTerminal();}
     }
     private void CompleteIfExactTerminal()
     {
