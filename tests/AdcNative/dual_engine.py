@@ -1102,11 +1102,19 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             write(candidate/"appsettings.json",changed)
             for role,raw in pair_raw.items():private_create(candidate/(role+"-authority.json"),raw)
             activate("paired-activation-commit",105,approved_input)
+            # Obtain a fresh authenticated session for the new process;
+            # never assume the previous management cookie survives a restart.
+            jar.clear()
+            wait(http_ready,"Gateway after paired activation")
+            wait(admin_listener_ready,"management after paired activation")
+            signed_login=admin_call("POST","/admin/api/login",{"username":approved_input["username"],
+                "password":approved_input["password"],"provider":"local"})
+            if not signed_login.get("authenticated"):raise RuntimeError("Paired activation login refused")
+            signed_session=admin_call("GET","/admin/api/session")
+            admin_call("POST","/admin/api/privacy/accept",{"version":signed_session["privacyVersion"]},signed_session["csrf"])
+            cookies={c.name:c.value for c in jar}
+            write(sec/"session.json",{"session":cookies["GatewayCoreYarpAdmin"],"privacy":cookies["GatewayCorePrivacy"]})
             del approved_input
-            # The signed activation changes process identity; reacquire a
-            # real administrator session using the previously retained
-            # approved session only if still valid. Existing readiness
-            # requires the authenticated endpoint to succeed.
             wait(readiness,"authenticated ready paired commissioned baseline")
             def all_traffic():
                 if not shared_http(200):return False
@@ -1136,7 +1144,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     target.unlink(missing_ok=True)
                     private_create(target,persistence_authority(role,side,digest))
             prepare_rotation("new","new")
-            invoke("persistence-commit",103)
+            invoke("persistence-commit",106)
             wait(all_traffic,"signed rotated shared HTTPS TCP UDP")
             committed=exact_authorities()
             for role in role_dirs:
@@ -1148,7 +1156,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             # L4 candidate is valid but Gateway authentication is invalid:
             # actual partial startup must restore both role settings and pins.
             prepare_rotation("invalid","old")
-            invoke("persistence-rollback",104)
+            invoke("persistence-rollback",107)
             wait(all_traffic,"restored shared HTTPS TCP UDP")
             if exact_authorities()!=committed or binding_snapshot()!=baseline:
                 raise RuntimeError("Signed rollback changed prior authority or Redis bindings")
