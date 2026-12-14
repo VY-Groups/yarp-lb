@@ -329,9 +329,13 @@ internal static class AdcNativeDualEngineAcceptance
                     Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(verifierPath)))==File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant()&&
                     Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(trustPath)))==trustPin,
                     "two distinct sources and independent verifier/trust pins");
+                var gatewayBoot=AdcNativeServiceControl.BootState(Engine.Gateway,gatewayPin,timeout).Enabled;
+                var l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled;
+                if(pairedUpgrade)
+                    Must(gatewayBoot&&l4Boot&&previousSource==RequireUpgradeEnv("GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE"),
+                        "paired upgrade retains signed automatic startup and independently selected previous source");
                 upgradePolicy=new {previousSource,targetSource,workerPayload=worker,verifier=PinFile(verifierPath),trust=PinFile(trustPath),
-                    gatewayBoot=AdcNativeServiceControl.BootState(Engine.Gateway,gatewayPin,timeout).Enabled,
-                    l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled};
+                    gatewayBoot,l4Boot};
             }
             var policyPath=Path.Combine(secrets,"policy-"+sequence+".json");
             var policyDocument=JsonSerializer.SerializeToNode(new {schema=authorityBound?3:separate?2:1,node,approval=PinFile(approvalPath),lockDirectory=journalDir,
@@ -587,6 +591,14 @@ internal static class AdcNativeDualEngineAcceptance
                         Console.WriteLine("ADC_NATIVE_PAIRED_ACTIVATION_COMMIT_PASS");
                     }
                     Console.WriteLine("ADC_LICENSED_COMPLETE_INITIAL_INSTALL_PASS");
+                    if(pairedActivation&&Environment.GetEnvironmentVariable("GC_ADC_UPGRADE_TARGET_ROOT") is not null)
+                    {
+                        // Dedicated combined fixture carries the signed automatic
+                        // startup baseline into binary exchange. The independent
+                        // rotation job still runs the boot failure scenario below.
+                        Console.WriteLine("ADC_NATIVE_"+operation.ToUpperInvariant().Replace('-','_')+"_PASS");
+                        return;
+                    }
                     // Reset only the disposable fixture's startup policy
                     // for the later independent boot-interruption scenario.
                     // Do not edit or recycle either production receipt.
