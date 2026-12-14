@@ -408,7 +408,12 @@ internal static class AdcCommissioningImport
             // already published outputs before it changes a destination.
             if(prior is not null)
                 foreach(var f in PairFiles(prior))
-                    if(Exists(f.Path))VerifyPairFile(f.Entry,f.Group,f.Path,f.Digest);
+                    if(Exists(f.Path))
+                    {
+                        if(Exists(f.Path+".pair-pending"))
+                            throw new InvalidDataException("Published and pending authority both present.");
+                        VerifyPairFile(f.Entry,f.Group,f.Path,f.Digest);
+                    }
             if(receipt is not null&&prior is null)SavePair(receipt,create:true);
             void Create(Entry entry,uint group,string path,byte[] data)
             {
@@ -428,8 +433,13 @@ internal static class AdcCommissioningImport
                     // intent; engine accounts cannot write its directory.
                     if(Exists(path))
                     {
-                        using(var pending=PrivateKeyFileSecurity.OpenPrivateFileRead(path,
-                            "ADC interrupted persistence temporary file",requireSingleLink:true)){}
+                        // A crash may occur either before or after final
+                        // chmod/chown. Accept only these two protected states.
+                        using(var pending=!Windows&&File.GetUnixFileMode(path)==
+                            (UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead)
+                            ?PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group)
+                            :PrivateKeyFileSecurity.OpenPrivateFileRead(path,
+                                "ADC interrupted persistence temporary file",requireSingleLink:true)){}
                         File.Delete(path);
                     }
                     CheckDestinationParent(entry,path);
