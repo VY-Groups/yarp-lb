@@ -316,6 +316,7 @@ try
     await ValidateAdmission();
     await ValidateTcpFailureBoundaries();
     await ValidateNoReplay();
+    await ValidateWeightedRandom();
     // Verify active health rejects down nodes rather than repeatedly relying on connect exceptions.
     tcpA.Stop();
     await Task.Delay(2600);
@@ -552,6 +553,122 @@ async Task<string> UdpRoundTrip(UdpClient c,string message)
     var result=await c.ReceiveAsync(timeout.Token);
     return Encoding.UTF8.GetString(result.Buffer);
 }
+// A separate actual process keeps the existing 20-listener bound intact.
+async Task ValidateWeightedRandom()
+{
+    const int tcpPort = 19034, udpPort = 19035, tcpDrain = 19036, udpDrain = 19037;
+    object Listener(string name, int port, int backendPort, bool drain) => new
+    {
+        Name = name, ListenHost = "127.0.0.1", ListenPort = port,
+        BalancingPolicy = "WeightedRandom",
+        Backends = new[]
+        {
+            new { Host = "127.0.0.1", Port = backendPort, Weight = drain ? 100 : 3, DrainNewConnections = drain },
+            new { Host = "127.0.0.1", Port = backendPort + 1, Weight = 1, DrainNewConnections = false }
+        }
+    };
+    var configPath = Path.Combine(scratch, "l4-weighted-random.json");
+    File.WriteAllText(configPath, JsonSerializer.Serialize(new
+    {
+        AllowNonLoopbackListeners = false,
+        Tcp = new[] { Listener("random-tcp", tcpPort, 19111, false), Listener("random-tcp-drain", tcpDrain, 19111, true) },
+        Udp = new[] { Listener("random-udp", udpPort, 19121, false), Listener("random-udp-drain", udpDrain, 19121, true) }
+    }));
+    var planPath = Path.Combine(scratch, "l4-weighted-random-plan.json");
+    File.WriteAllText(planPath, JsonSerializer.Serialize(new
+    {
+        Version = 1,
+        Listeners = new[]
+        {
+            new { Id="gateway-http", Ip="127.0.0.1", Port=18080, Protocol="HTTP" },
+            new { Id="gateway-https", Ip="127.0.0.1", Port=18443, Protocol="HTTPS3" },
+            new { Id="gateway-admin", Ip="127.0.0.2", Port=19443, Protocol="ADMIN" },
+            new { Id="gateway-metrics", Ip="127.0.0.2", Port=19444, Protocol="METRICS" },
+            new { Id="random-tcp", Ip="127.0.0.1", Port=tcpPort, Protocol="TCP" },
+            new { Id="random-tcp-drain", Ip="127.0.0.1", Port=tcpDrain, Protocol="TCP" },
+            new { Id="random-udp", Ip="127.0.0.1", Port=udpPort, Protocol="UDP" },
+            new { Id="random-udp-drain", Ip="127.0.0.1", Port=udpDrain, Protocol="UDP" }
+        }
+    }));
+    var start = new ProcessStartInfo("dotnet") { WorkingDirectory=Path.GetDirectoryName(dll)!,
+        UseShellExecute=false, RedirectStandardOutput=true, RedirectStandardError=true };
+    start.ArgumentList.Add(dll); start.ArgumentList.Add(configPath);
+    start.Environment["GATEWAYCORE_ADC_LISTENER_PLAN_FILE"] = planPath;
+    using var child = Process.Start(start) ?? throw new InvalidOperationException("Cannot launch weighted random fixture");
+    var error = child.StandardError.ReadToEndAsync();
+    var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    async Task<string> ReadOutput()
+    {
+        var pending = new HashSet<string>(StringComparer.Ordinal)
+        {
+            "L4_TCP_READY random-tcp 127.0.0.1:19034",
+            "L4_TCP_READY random-tcp-drain 127.0.0.1:19036",
+            "L4_UDP_READY random-udp 127.0.0.1:19035",
+            "L4_UDP_READY random-udp-drain 127.0.0.1:19037"
+        };
+        var output = new StringBuilder();
+        while (await child.StandardOutput.ReadLineAsync() is { } line)
+        {
+            output.AppendLine(line);
+            pending.Remove(line);
+            if (pending.Count == 0) ready.TrySetResult();
+        }
+        if (pending.Count != 0) ready.TrySetException(new InvalidOperationException("Missing weighted random listener readiness"));
+        return output.ToString();
+    }
+    var output = ReadOutput();
+    var clients = new List<UdpClient>();
+    try
+    {
+        await ready.Task.WaitAsync(TimeSpan.FromSeconds(15));
+        const int samples = 256;
+        var tcp = new char[samples]; var udp = new char[samples];
+        for (var i = 0; i < samples; i++)
+        {
+            var message = "random-" + i;
+            var tcpReply = await TcpRoundTrip(message, tcpPort);
+            Assert(tcpReply == "A|" + message || tcpReply == "B|" + message, "weighted random TCP forwards exact payload");
+            tcp[i] = tcpReply[0];
+            var client = new UdpClient(AddressFamily.InterNetwork);
+            clients.Add(client); client.Connect(IPAddress.Loopback, udpPort);
+            var udpReply = await UdpRoundTrip(client, message);
+            Assert(udpReply == "A|" + message || udpReply == "B|" + message, "weighted random UDP forwards exact payload");
+            udp[i] = udpReply[0];
+        }
+        // 3:1 expected. Broad 60–90% interval avoids a fragile exact-ratio
+        // assertion for randomness while detecting uniform or single-target selection.
+        foreach (var sequence in new[] {tcp, udp})
+        {
+            var count = sequence.Count(c => c == 'A');
+            Assert(count >= 154 && count <= 230, "weighted random observed 3:1 distribution");
+            Assert(Enumerable.Range(4, samples - 4).Any(i => sequence[i] != sequence[i % 4]),
+                "weighted random is not a repeated four-ticket rotation");
+        }
+        for (var i = 0; i < 8; i++)
+        {
+            Assert((await UdpRoundTrip(clients[i], "sticky")) == udp[i] + "|sticky",
+                "existing weighted random UDP session retains its chosen backend");
+            Assert((await TcpRoundTrip("drain", tcpDrain)) == "B|drain",
+                "weighted random TCP excludes high-weight drained backend");
+            using var client = new UdpClient(AddressFamily.InterNetwork);
+            client.Connect(IPAddress.Loopback, udpDrain);
+            Assert((await UdpRoundTrip(client, "drain")) == "B|drain",
+                "weighted random UDP excludes high-weight drained backend");
+        }
+        Assert(!child.HasExited, "weighted random native process remains running");
+        Console.WriteLine("ADC_L4_WEIGHTED_RANDOM_REAL_SOCKET_PASS");
+    }
+    finally
+    {
+        foreach (var client in clients) client.Dispose();
+        if (!child.HasExited) child.Kill(entireProcessTree:true);
+        await child.WaitForExitAsync();
+        Console.WriteLine("Weighted random L4 stdout: " + (await output).Trim());
+        var errors = (await error).Trim();
+        if (errors.Length != 0) Console.WriteLine("Weighted random L4 stderr: " + errors);
+    }
+}
+
 async Task ValidateNoReplay()
 {
     using (var client = new TcpClient(AddressFamily.InterNetwork))
