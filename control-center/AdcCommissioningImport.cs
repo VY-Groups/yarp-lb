@@ -332,7 +332,7 @@ internal static class AdcCommissioningImport
     // Separate one-shot commissioning operation. Existing bootstrap inventory
     // and its exact signature contract stay unchanged. No service starts,
     // overwrite, rotation or live configuration mutation is performed here.
-    internal static int ImportPersistence(string[] args)
+    internal static int ImportPersistence(string[] args,Action? afterFirstPublication=null)
     {
         if (args.Length!=3 || args[1] is not ("gateway" or "l4" or "pair") ||
             !FleetRolloutJournal.IsDigest(args[2]))
@@ -483,9 +483,15 @@ internal static class AdcCommissioningImport
                 finally{CryptographicOperations.ZeroMemory(actual);}
             }
             RequirePersistenceStopped();
+            bool firstPublication=true;
             foreach(var row in staged)
             {
                 Create(row.Entry,row.Group,row.Settings,row.Bytes);
+                if(paired&&firstPublication)
+                {
+                    firstPublication=false;
+                    afterFirstPublication?.Invoke();
+                }
                 Create(row.Entry,row.Group,row.Pin,System.Text.Encoding.ASCII.GetBytes(row.Digest));
             }
             RequirePersistenceStopped();
