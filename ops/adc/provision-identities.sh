@@ -3,7 +3,13 @@
 set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
-[[ $# == 0 && $EUID == 0 ]] || { echo 'Run as root without arguments' >&2; exit 64; }
+[[ $EUID == 0 ]] || { echo 'Run as root' >&2; exit 64; }
+commercial_source=
+if (( $# != 0 )); then
+    [[ $# == 2 && $1 == --commercial-source-commit && $2 =~ ^[a-f0-9]{40}$ ]] ||
+        { echo 'Expected --commercial-source-commit and approved lowercase source SHA' >&2; exit 64; }
+    commercial_source=$2
+fi
 root=/var/lib/gatewaycore-adc
 gw=gateway-gateway
 l4=gateway-l4
@@ -19,6 +25,12 @@ if getent group "$shared" >/dev/null; then echo 'Existing shared group' >&2; exi
 [[ -d /var/lib && ! -L /var/lib && $(stat -c %u /var/lib) == 0 ]] || exit 78
 mode=$(stat -c %a /var/lib)
 (( (8#$mode & 022) == 0 )) || exit 78
+# Direct commercial provisioning is deliberately unavailable. The staged engine
+# cannot authenticate its own package before it runs with root privileges.
+if [[ -n "$commercial_source" ]]; then
+    echo 'Commercial provisioning is disabled until a trusted installer verifies the complete package' >&2
+    exit 78
+fi
 trap 'echo "ADC provisioning incomplete; preserve protected state and reconcile accounts before retrying" >&2' ERR
 groupadd --system "$shared"
 for account in "$gw" "$l4"; do

@@ -9,6 +9,7 @@ internal sealed class CommercialLicenseRuntime : BackgroundService
 {
     private readonly OfflineLicenseStore store;
     private readonly OfflineLicenseVerifier verifier;
+    private readonly string? managedScope;
     private readonly object sync = new();
     private VerifiedLicense? current;
     private string state = "unavailable";
@@ -21,8 +22,11 @@ internal sealed class CommercialLicenseRuntime : BackgroundService
     private const long FaultContinuityMs = 15 * 60 * 1000;
     private const int MaxUpload = 24576;
 
-    public CommercialLicenseRuntime(string directory)
+    public CommercialLicenseRuntime(string directory,string? managedScope=null)
     {
+        if(managedScope is not null&&!FleetRolloutJournal.IsDigest(managedScope))
+            throw new InvalidDataException("Invalid managed licensed scope.");
+        this.managedScope=managedScope;
         using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("GatewayCore.CommercialTrust")
             ?? throw new InvalidOperationException("Commercial build lacks pinned issuer trust.");
         if (stream.Length is < 1 or > 16384) throw new InvalidDataException("Invalid trust resource.");
@@ -48,6 +52,7 @@ internal sealed class CommercialLicenseRuntime : BackgroundService
                 if (state != "unavailable" && Volatile.Read(ref trafficGrant) is { } oldGrant)
                     Volatile.Write(ref trafficGrant,oldGrant with
                     {DeadlineTick=Math.Min(oldGrant.DeadlineTick,Environment.TickCount64+FaultContinuityMs)});
+                if(managedScope is not null)Volatile.Write(ref trafficGrant,null);
                 current = null;
                 state = "unavailable";
             }
@@ -59,6 +64,12 @@ internal sealed class CommercialLicenseRuntime : BackgroundService
     // state fault has bounded continuity only on an already admitted process.
     private void ApplyVerified(VerifiedLicense? license)
     {
+        if(managedScope is not null && (license is null||license.SiteId is null||
+            !license.Allows("ha")||!license.Allows("fleet")||
+            FleetQuorum.DeploymentScope(license.LicenseId,license.CustomerId,license.DeploymentId)!=managedScope))
+        {
+            current=null;state="managed-scope-restricted";Volatile.Write(ref trafficGrant,null);return;
+        }
         current = license;
         state = license?.Validity.ToString().ToLowerInvariant() ?? "unactivated";
         if(license is not null)
