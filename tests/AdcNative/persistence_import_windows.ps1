@@ -37,6 +37,16 @@ try {
         $directory=Join-Path $root ($role+'\config')
         $settings=Join-Path $directory 'persistence.json'
         $pin=Join-Path $directory 'persistence.sha256'
+        $sidecar=Join-Path $directory 'persistence.json.redis-credential'
+        # The unsupported sidecar inventory must not be adopted or erased.
+        $untracked=[IO.File]::Open($sidecar,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $untracked.Dispose()
+        try {
+            Invoke-Fixture @('--adc-import-persistence',$role,$digest) $false
+            if (!(Test-Path -LiteralPath $sidecar) -or (Test-Path -LiteralPath $settings) -or (Test-Path -LiteralPath $pin)) {
+                throw 'Unjournaled credential import mutated inventory'
+            }
+        } finally { Remove-Item -LiteralPath $sidecar -Force }
         Invoke-Fixture @('--adc-import-persistence',$role,('0'*64)) $false
         if ((Test-Path $settings) -or (Test-Path $pin)) { throw 'Refused import left files' }
         Invoke-Fixture @('--adc-import-persistence',$role,$digest) $true
@@ -51,6 +61,14 @@ try {
                 throw 'Unexpected or writable role authority ACL'
             }
         }
+        Invoke-Fixture @('--disposable-windows-persistence-readback',$role,$settings,$digest) $true
+        $untracked=[IO.File]::Open($sidecar,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::None)
+        $untracked.Dispose()
+        try {
+            Invoke-Fixture @('--disposable-windows-persistence-readback',$role,$settings,$digest) $false
+            if (!(Test-Path -LiteralPath $sidecar) -or (Get-FileHash -LiteralPath $settings -Algorithm SHA256).Hash -cne $digest -or
+                [IO.File]::ReadAllText($pin) -cne $digest) { throw 'Refused readback changed authority inventory' }
+        } finally { Remove-Item -LiteralPath $sidecar -Force }
         Invoke-Fixture @('--disposable-windows-persistence-readback',$role,$settings,$digest) $true
         $before=Get-Acl -LiteralPath $settings
         $modified=Get-Acl -LiteralPath $settings

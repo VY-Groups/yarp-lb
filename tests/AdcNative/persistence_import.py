@@ -61,12 +61,22 @@ with registered_services():
         directory=root/account/"config"
         authority=directory/"persistence.json"
         pinfile=directory/"persistence.sha256"
+        sidecar=directory/"persistence.json.redis-credential"
         invoke(["--disposable-managed-persistence-read",role,"absent"],True,account)
         data=("{\"fixtureRole\":\""+role+"\"}").encode()
         digest=hashlib.sha256(data).hexdigest().upper()
         source=staging/(role+".json")
         fd=os.open(source,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
         with os.fdopen(fd,"wb") as stream:stream.write(data)
+        # An unjournaled credential must not count as opt-out, including a
+        # dangling link. The importer must leave it and both targets untouched.
+        sidecar.symlink_to(directory/"absent-disposable-credential-target")
+        try:
+            invoke(["--disposable-managed-persistence-read",role,"absent"],False,account)
+            invoke(["--adc-import-persistence",role,digest],False)
+            assert sidecar.is_symlink() and not authority.exists() and not pinfile.exists()
+        finally:
+            sidecar.unlink()
         invoke(["--adc-import-persistence",role,"0"*64],False)
         assert not authority.exists() and not pinfile.exists()
         invoke(["--adc-import-persistence",role,digest],False,account)
@@ -85,6 +95,16 @@ with registered_services():
             assert path.stat().st_uid==0 and stat.S_IMODE(path.stat().st_mode)==0o640
             assert subprocess.run(["runuser","-u",account,"--","test","!","-w",str(path)]).returncode==0
             assert subprocess.run(["runuser","-u",other,"--","test","!","-r",str(path)]).returncode==0
+        invoke(["--disposable-managed-persistence-read",role,digest],True,account)
+        # An empty controller-owned sidecar is deliberately not a credential;
+        # the managed runtime refuses its presence before loading authority.
+        fd=os.open(sidecar,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+        os.close(fd)
+        try:
+            invoke(["--disposable-managed-persistence-read",role,digest],False,account)
+            assert sidecar.is_file() and authority.read_bytes()==data and pinfile.read_text()==digest
+        finally:
+            sidecar.unlink()
         invoke(["--disposable-managed-persistence-read",role,digest],True,account)
         invoke(["--disposable-managed-persistence-read",role,digest],False,other)
         invoke(["--adc-import-persistence",role,digest],False)
@@ -114,6 +134,19 @@ with registered_services():
     invoke(["--adc-import-persistence","pair",bad],False)
     assert absent()
     good=stage_pair(pins)
+    # The second role's unsupported sidecar must block the whole paired
+    # import before even the first role or prepared receipt is published.
+    sidecar=role_paths["l4"]/"persistence.json.redis-credential"
+    fd=os.open(sidecar,os.O_CREAT|os.O_EXCL|os.O_WRONLY|os.O_NOFOLLOW,0o600)
+    os.close(fd)
+    try:
+        invoke(["--adc-import-persistence","pair",good],False)
+        assert sidecar.is_file() and absent()
+        assert not (root/"controller/persistence-pair-install.json").exists()
+        assert not any((path/name).exists() for path in role_paths.values()
+                       for name in ("persistence.json.pair-pending","persistence.sha256.pair-pending"))
+    finally:
+        sidecar.unlink()
     invoke(["--adc-import-persistence","pair","0"*64],False)
     assert absent()
     # Kill the actual importer process after its first durable publication;

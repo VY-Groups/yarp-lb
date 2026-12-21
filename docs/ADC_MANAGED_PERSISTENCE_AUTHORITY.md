@@ -199,3 +199,16 @@ remain outstanding.
 ### Exact-byte integrity pin security acceptance
 
 The paired manifest uses SHA-256 as an integrity digest of complete protected role files, not as a password verifier. The signed installer validates the independently pinned manifest and both exact role files before creating the durable pair receipt or any authority output. The licensed disposable Redis fixture uses independently generated 192-bit random old/new authentication tokens and 256-bit random HMAC keys; no digest is an authentication mechanism. The new signed-pair negative scenario changes only the L4 credential to the other valid fixture credential while retaining the original manifest pin. It requires refusal, absent receipt, and no published or pending authority files; it then restores the exact original protected input and requires normal signed import. This regression is not an alert dismissal, production password policy, or proof of managed split-credential rotation. Independent security disposition and actual Windows/Linux signed fixture execution remain required. Do not log raw role bytes, credential values, or include fixture configuration in public artifacts.
+
+### Managed sidecar inventory refusal before signed lifecycle support
+
+Managed commissioning, role resolution and the deployment adapter refuse the
+fixed `persistence.json.redis-credential` entry (including a dangling link) until
+the signed managed split-credential lifecycle inventories and durably recovers
+it. An orphan sidecar is not opt-out. A refusal never reads, adopts or deletes
+the sidecar, and does not publish new authority files. Hosted Linux and Windows
+import/readback regressions exercise refusal with a sidecar before commissioning
+and beside an existing exact authority pair, and verify that the original
+inventory remains unchanged and acceptance resumes after the disposable test
+removes its own marker. This is a fail-closed inventory prerequisite, not
+implementation or approval of managed split-credential rotation.

@@ -421,6 +421,7 @@ internal static class AdcCommissioningImport
                 var entry=new Entry(source,account+"/config/"+AdcManagedPersistenceAuthority.SettingsName,role,false,16384);
                 CheckDestinationParent(entry,settings,allowExisting:prior is not null);
                 CheckDestinationParent(entry,pin,allowExisting:prior is not null);
+                AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(directory);
                 if(prior is null&&(Exists(settings+".pair-pending")||Exists(pin+".pair-pending")))
                     throw new InvalidDataException("Unowned pending persistence file.");
                 uint group=Windows?0:Gid(account);

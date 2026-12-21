@@ -222,8 +222,13 @@ internal sealed class AdcPersistenceDeploymentFiles
     internal static bool HasCommissionedInputs()
     {
         var comparer=OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal;
-        return CommissionedPaths().GroupBy(path=>Path.GetDirectoryName(path)!,comparer).Any(group=>
-            Directory.EnumerateFileSystemEntries(group.Key).Intersect(group,comparer).Any());
+        var present=false;
+        foreach(var group in CommissionedPaths().GroupBy(path=>Path.GetDirectoryName(path)!,comparer))
+        {
+            AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(group.Key);
+            present |= Directory.EnumerateFileSystemEntries(group.Key).Intersect(group,comparer).Any();
+        }
+        return present;
     }
     internal static AdcPersistenceDeploymentFiles Commissioned()
     {
@@ -233,6 +238,7 @@ internal sealed class AdcPersistenceDeploymentFiles
             var role=i<2?"gateway":"l4";
             if(OperatingSystem.IsWindows())return AdcManagedPersistenceAuthority.OpenWindowsCommissioned(role,paths[i]);
             if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
+            AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(AdcManagedPersistenceAuthority.DirectoryFor(role));
             var account=role=="gateway"?"gateway-gateway":"gateway-l4";
             var group=uint.Parse(AdcNativeServiceControl.Run("/usr/bin/id",["-g","--",account],
                 TimeSpan.FromSeconds(5)).Trim(),System.Globalization.CultureInfo.InvariantCulture);

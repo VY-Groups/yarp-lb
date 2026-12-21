@@ -13,6 +13,18 @@ internal static class AdcManagedPersistenceAuthority
 {
     internal const string SettingsName = "persistence.json";
     internal const string PinName = "persistence.sha256";
+    internal const string RedisCredentialName = SettingsName + ".redis-credential";
+
+    // Managed snapshots currently inventory exactly the settings and pin.
+    // An unjournaled credential (even a dangling link) is not opt-out and
+    // must never be silently ignored or deleted during a signed operation.
+    internal static void RequireNoUnjournaledCredential(string directory)
+    {
+        var comparison=OperatingSystem.IsWindows()?StringComparison.OrdinalIgnoreCase:StringComparison.Ordinal;
+        if(Directory.EnumerateFileSystemEntries(directory).Any(path=>
+            string.Equals(Path.GetFileName(path),RedisCredentialName,comparison)))
+            throw new InvalidDataException("Unjournaled managed Redis credential refused.");
+    }
 
     private static string Root => OperatingSystem.IsWindows()
         ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),"GatewayCoreADC")
@@ -83,6 +95,7 @@ internal static class AdcManagedPersistenceAuthority
         if (!new[]{SettingsName,PinName}.Any(n=>string.Equals(Path.Combine(directory,n+(pending?".pair-pending":"")),path,StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("Unexpected fixed persistence file.");
         CheckWindowsDirectories(role);
+        RequireNoUnjournaledCredential(directory);
         var stream = PrivateKeyFileSecurity.OpenPrivateFileRead(path,"ADC role persistence authority",requireSingleLink:true);
         try
         {
@@ -137,6 +150,8 @@ internal static class AdcManagedPersistenceAuthority
         // interpret an unreadable directory as an unconfigured authority.
         var names = Directory.EnumerateFileSystemEntries(directory)
             .Select(Path.GetFileName).ToHashSet(OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal);
+        if(names.Contains(RedisCredentialName))
+            throw new InvalidDataException("Unjournaled managed Redis credential refused.");
         var hasSettings = names.Contains(SettingsName);
         var hasPin = names.Contains(PinName);
         if (!hasSettings && !hasPin) return (null,null);
@@ -157,6 +172,7 @@ internal static class AdcManagedPersistenceAuthority
     {
         // Resolve already proved the dedicated role identity. Linux uses
         // descriptor-based group checks; Windows uses the fixed role DACL.
+        if(OperatingSystem.IsLinux())RequireNoUnjournaledCredential(DirectoryFor(role));
         using var stream = OperatingSystem.IsWindows() ? OpenWindowsCommissioned(role,path)
             : PrivateKeyFileSecurity.OpenLinuxManagedConfiguration(path,EffectiveGroup());
         if (stream.Length < 1 || stream.Length > max)
