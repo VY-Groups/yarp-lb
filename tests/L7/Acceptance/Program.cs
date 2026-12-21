@@ -383,6 +383,21 @@ try
     await Task.Delay(1600);
     Require(await RoutesOnly("B"), "fastest response excludes drained backend");
     Record("fastest-response", new { fastResponses, measuredRequests = 80 });
+    Configure("Adaptive", 1, 1);
+    await Task.Delay(2500);
+    var adaptiveFastResponses=0;
+    for(var i=0;i<160;i++)
+    {
+        using var reply=await client.GetAsync(proxy+"/api/latency");
+        Require(reply.IsSuccessStatusCode,"adaptive real HTTP request");
+        using var result=JsonDocument.Parse(await reply.Content.ReadAsStringAsync());
+        if(i>=80&&result.RootElement.GetProperty("node").GetString()=="B")adaptiveFastResponses++;
+    }
+    Require(adaptiveFastResponses>=60,"adaptive HTTP favors measured faster backend at equal capacity");
+    Configure("Adaptive", 1, 1, drainA:true);
+    await Task.Delay(1600);
+    Require(await RoutesOnly("B"),"adaptive HTTP excludes drained backend");
+    Record("adaptive-http",new { adaptiveFastResponses, measuredRequests=80 });
     Configure("WeightedLeastRequests", 1, 1);
     await Task.Delay(2500);
     var heldWeightedRequest = client.GetAsync(proxy + "/api/hold");
