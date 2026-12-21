@@ -61,6 +61,19 @@ public static class LoadBalancingCore
         return ((double)outstanding+1)*Math.Clamp(milliseconds??50.0,1.0,60000.0)/effectiveWeight;
     }
 
+    // One ordinary request per eight selections explores the next slot in the
+    // available-destination snapshot. A stable snapshot visits every slot in
+    // count exploration turns instead of leaving sampling to random chance.
+    // The caller skips draining destinations and picks the smallest distance.
+    public static int ExplorationDistance(ulong ticket, int count, int index)
+    {
+        if (count <= 0 || index < 0 || index >= count)
+            throw new ArgumentOutOfRangeException(nameof(index));
+        if (ticket % 8 != 0) return int.MaxValue;
+        var start = (int)((ticket / 8) % (ulong)count);
+        return index >= start ? index - start : count - start + index;
+    }
+
     public static int PickWeightedIndex(IReadOnlyList<int> weights, int ticket)
     {
         if (weights.Count == 0) return -1;
