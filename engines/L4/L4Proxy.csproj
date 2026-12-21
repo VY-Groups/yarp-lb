@@ -11,6 +11,7 @@
     <Compile Include="../GslbHealthContracts/StrictJsonPropertyNames.cs" Link="StrictJsonPropertyNames.cs" />
     <Compile Include="../../control-center/BoundedDistributedPersistence.cs" Link="BoundedDistributedPersistence.cs" />
     <Compile Include="../../control-center/AdcManagedPersistenceAuthority.cs" Link="AdcManagedPersistenceAuthority.cs" />
+    <Compile Include="../../control-center/AdcRedisCredentialVerifier.cs" Link="AdcRedisCredentialVerifier.cs" />
     <PackageReference Include="StackExchange.Redis" Version="2.9.32" />
   </ItemGroup>
   <ItemGroup Condition="'$(GatewayCoreCommercial)' == 'true'">

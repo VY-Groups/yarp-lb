@@ -80,8 +80,6 @@ internal sealed class L4SharedPersistence : IDisposable
         }
     }
 
-    private const int RedisCredentialIterations = 600_000;
-
     private static void BindRedisCredential(Options options, ConfigurationOptions settings, string path)
     {
         if (options.RedisCredentialSaltBase64 is null && options.RedisCredentialVerifierBase64 is null)
@@ -92,34 +90,24 @@ internal sealed class L4SharedPersistence : IDisposable
         }
         if (options.RedisCredentialSaltBase64 is null || options.RedisCredentialVerifierBase64 is null ||
             !string.IsNullOrEmpty(settings.Password)) throw new InvalidDataException();
-        var salt = Convert.FromBase64String(options.RedisCredentialSaltBase64);
-        var expected = Convert.FromBase64String(options.RedisCredentialVerifierBase64);
-        if (salt.Length != 16 || expected.Length != 32) throw new InvalidDataException();
+        var verifier = AdcRedisCredentialVerifier.Parse(options.RedisCredentialSaltBase64,
+            options.RedisCredentialVerifierBase64);
         // No caller-selected secondary path. Apply the same private-file
         // and single-link checks as the settings. A changed secret cannot
         // authenticate to Redis without matching the independently pinned verifier.
         var credentialPath = path + ".redis-credential";
         if (OperatingSystem.IsWindows()) CheckWindows(credentialPath);
-        byte[]? credential = null, derived = null;
+        byte[]? credential = null;
         try
         {
             credential = PrivateKeyFileSecurity.ReadPrivateFileBytes(credentialPath,
-                "native Redis credential", 64, requireSingleLink: true);
-            // Require a 32-byte random-token representation; no whitespace
-            // normalization, truncation or alternate encoding is accepted.
-            if (credential.Length != 64 || credential.Any(c =>
-                !(c >= (byte)'0' && c <= (byte)'9' || c >= (byte)'a' && c <= (byte)'f')))
-                throw new InvalidDataException();
-            derived = Rfc2898DeriveBytes.Pbkdf2(credential, salt, RedisCredentialIterations,
-                HashAlgorithmName.SHA256, 32);
-            if (!CryptographicOperations.FixedTimeEquals(derived, expected))
-                throw new InvalidDataException();
+                "native Redis credential", AdcRedisCredentialVerifier.CredentialBytes, requireSingleLink: true);
+            verifier.Verify(credential);
             settings.Password = Encoding.ASCII.GetString(credential);
         }
         finally
         {
             if (credential is not null) CryptographicOperations.ZeroMemory(credential);
-            if (derived is not null) CryptographicOperations.ZeroMemory(derived);
         }
     }
 

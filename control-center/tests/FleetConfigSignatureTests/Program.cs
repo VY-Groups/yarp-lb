@@ -112,6 +112,7 @@ if(args.Length==4&&args[0]=="--disposable-windows-persistence-readback")
         throw new InvalidDataException("Windows authority readback differs.");
     return;
 }
+AdcRedisCredentialVerifierTests.Run();
 AdcListenerPlanTests.Run();
 AdcDeploymentJournalTests.Run();
 AdcDeploymentCoordinatorTests.Run();
