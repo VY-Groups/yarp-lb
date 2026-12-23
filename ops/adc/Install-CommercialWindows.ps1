@@ -22,7 +22,7 @@ param(
     [Parameter(ParameterSetName='Authority')][string]$StageItem,
     [Parameter(ParameterSetName='Authority')][ValidatePattern('^[A-F0-9]{64}$')][string]$AuthorityPin,
     [Parameter(ParameterSetName='Authority')][ValidatePattern('^[A-F0-9]{64}$')][string]$AuthorityScope,
-    [Parameter(ParameterSetName='Authority')][ValidateSet('gateway','l4','pair')][string]$AuthorityRole,
+    [Parameter(ParameterSetName='Authority')][ValidateSet('gateway','l4','pair','pair-split')][string]$AuthorityRole,
     [Parameter(Mandatory,ParameterSetName='BindScope')][ValidatePattern('^[A-F0-9]{64}$')][string]$ExpectedScope,
     [Parameter(Mandatory,ParameterSetName='Finalize')][switch]$Finalize,
     [Parameter(ParameterSetName='Finalize')][ValidateSet('before','after','reboot')][string]$RuntimeProof,
@@ -135,7 +135,7 @@ if($finalizing){
 }elseif($authority){
     $roleAction=$AuthorityAction.StartsWith('role-',[StringComparison]::Ordinal)
     $needsRole=$roleAction -or $AuthorityAction -eq 'persistence-import'
-    if($AuthorityRole -eq 'pair' -and $AuthorityAction -ne 'persistence-import'){throw 'Pair role only valid for persistence import'}
+    if($AuthorityRole -in @('pair','pair-split') -and $AuthorityAction -ne 'persistence-import'){throw 'Pair role only valid for persistence import'}
     $needsPin=$AuthorityAction -in @('license-import','quorum-import','bootstrap-import','persistence-import','role-import','stage')
     $needsScope=$AuthorityAction -in @('role-import','role-verify')
     if($needsRole -ne [bool]$AuthorityRole -or $needsPin -ne [bool]$AuthorityPin -or $needsScope -ne [bool]$AuthorityScope){throw 'Unexpected commissioning authority arguments'}

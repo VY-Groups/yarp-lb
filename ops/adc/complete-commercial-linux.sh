@@ -5,9 +5,9 @@ set -euo pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 unset BASH_ENV ENV CDPATH
-[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after|prepare-migration|migrate-state|recover-migration|verify-reboot|persistence-import-gateway|persistence-import-l4|persistence-import-pair]' >&2; exit 64; }
+[[ $EUID == 0 && ( $# == 7 || $# == 8 ) ]] || { echo 'Expected root and SOURCE VERIFIER VERIFIER_SHA256 TRUST_JSON TRUST_SHA256 POLICY POLICY_SHA256 [before|after|prepare-migration|migrate-state|recover-migration|verify-reboot|persistence-import-gateway|persistence-import-l4|persistence-import-pair|persistence-import-pair-split]' >&2; exit 64; }
 proof=${8:-}
-[[ $# == 7 || $proof == before || $proof == after || $proof == prepare-migration || $proof == migrate-state || $proof == recover-migration || $proof == verify-reboot || $proof == persistence-import-gateway || $proof == persistence-import-l4 || $proof == persistence-import-pair ]] || exit 64
+[[ $# == 7 || $proof == before || $proof == after || $proof == prepare-migration || $proof == migrate-state || $proof == recover-migration || $proof == verify-reboot || $proof == persistence-import-gateway || $proof == persistence-import-l4 || $proof == persistence-import-pair || $proof == persistence-import-pair-split ]] || exit 64
 source=$1
 verifier=$2
 verifier_pin=${3^^}
@@ -70,10 +70,12 @@ verify() {
         { echo 'Unexpected installed package evidence' >&2; return 78; }
 }
 verify
-if [[ $proof == persistence-import-gateway || $proof == persistence-import-l4 || $proof == persistence-import-pair ]]; then
+if [[ $proof == persistence-import-gateway || $proof == persistence-import-l4 || $proof == persistence-import-pair || $proof == persistence-import-pair-split ]]; then
     role=${proof#persistence-import-}
     # Fixed protected inventory, no caller-selected authority destination.
-    [[ $policy == "$controller/persistence-import/$role.json" ]] && private_path "$policy" file || exit 78
+    inventory=$role
+    [[ $role != pair-split ]] || inventory=pair
+    [[ $policy == "$controller/persistence-import/$inventory.json" ]] && private_path "$policy" file || exit 78
     [[ $(digest "$policy") == "$policy_pin" ]] || exit 78
     for unit in gatewaycore-yarp.service gatewaycore-l4.service; do
         [[ $(systemctl show "$unit" --property=ActiveState --value) == inactive &&
