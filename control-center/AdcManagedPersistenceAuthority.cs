@@ -193,7 +193,7 @@ internal static class AdcManagedPersistenceAuthority
         }
         if (!hasSettings || !hasPin)
             throw new InvalidDataException("Incomplete managed persistence authority.");
-        var bytes = Read(role,Path.Combine(directory,PinName),64);
+        var bytes = Read(role,Path.Combine(directory,PinName),64,allowCredential:allowCredential);
         try
         {
             var digest = Encoding.ASCII.GetString(bytes);
