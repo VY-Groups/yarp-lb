@@ -108,7 +108,7 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                     if time.monotonic()>=deadline:raise
                     time.sleep(1)
             print("ADC_COMMISSIONED_CONTROLLER_REAL_QUORUM_PASS",flush=True)
-            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG,GC_ADC_SEPARATE_IDENTITIES,GC_ADC_UPGRADE_TARGET_ROOT,GC_ADC_PERSISTENCE_ROTATION,GC_ADC_PAIRED_REFUSAL,GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE,GITHUB_EVENT_NAME",
+            subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,CI,DOTNET_ROOT,PATH,GC_ADC_COMMERCIAL_ROOT,GC_ADC_QUORUM_CONFIG,GC_ADC_SEPARATE_IDENTITIES,GC_ADC_UPGRADE_TARGET_ROOT,GC_ADC_PERSISTENCE_ROTATION,GC_ADC_SPLIT_CREDENTIALS,GC_ADC_PAIRED_REFUSAL,GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE,GITHUB_EVENT_NAME",
                 sys.executable,str(ROOT/"tests/AdcNative/dual_engine.py")],env=env,check=True,
                 timeout=5400 if os.environ.get("GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE") else
                 3600 if os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT") else 1100)

@@ -42,6 +42,8 @@ commercial=os.environ.get("GC_ADC_COMMERCIAL_ROOT")
 separate=os.environ.get("GC_ADC_SEPARATE_IDENTITIES")=="true"
 upgrade_target=os.environ.get("GC_ADC_UPGRADE_TARGET_ROOT")
 rotation=os.environ.get("GC_ADC_PERSISTENCE_ROTATION")=="true"
+if os.environ.get("GC_ADC_SPLIT_CREDENTIALS") not in (None,"true","false"):
+    raise RuntimeError("Invalid split credential scenario")
 paired_refusal=os.environ.get("GC_ADC_PAIRED_REFUSAL")=="true"
 if paired_refusal and not rotation:raise RuntimeError("Paired refusal requires dedicated licensed persistence fixture")
 paired_upgrade=bool(rotation and upgrade_target)
