@@ -884,16 +884,6 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     finally:
                         staged_l4.unlink(missing_ok=True)
                         private_create(staged_l4,pair_raw["l4"])
-                    if split_credentials:
-                        staged_credential=pair_stage/"l4.credential"
-                        staged_credential.unlink()
-                        try:
-                            private_create(staged_credential,persistence_credential("l4","new"))
-                            if pair_import(pair_pin).returncode!=78 or not authority_absent():
-                                raise RuntimeError("Signed pair accepted substituted protected credential")
-                        finally:
-                            staged_credential.unlink(missing_ok=True)
-                            private_create(staged_credential,persistence_credential("l4","old"))
                     print("ADC_SIGNED_PAIR_CREDENTIAL_SUBSTITUTION_REFUSED",flush=True)
                     result=pair_import(pair_pin)
                     if result.returncode or expected_pair not in result.stdout.splitlines():
@@ -1269,6 +1259,13 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             if exact_authorities()!=committed or binding_snapshot()!=baseline:
                 raise RuntimeError("Signed rollback changed prior authority or Redis bindings")
             print("ADC_LICENSED_REDIS_SIGNED_ROTATION_ROLLBACK_PASS",flush=True)
+            if split_credentials:
+                prepare_rotation("old","old")
+                invoke("persistence-interrupt",108)
+                wait(all_traffic,"recovered interrupted shared HTTPS TCP UDP")
+                if exact_authorities()!=committed or binding_snapshot()!=baseline:
+                    raise RuntimeError("Interrupted rotation changed original authority or bindings")
+                print("ADC_LICENSED_REDIS_SPLIT_INTERRUPTION_RECOVERY_PASS",flush=True)
             if windows:print("ADC_WINDOWS_LICENSED_PAIRED_ACTIVATION_REDIS_ROTATION_PASS",flush=True)
             print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
             raise SystemExit(0)

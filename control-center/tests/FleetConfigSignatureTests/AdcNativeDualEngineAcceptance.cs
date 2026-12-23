@@ -49,6 +49,88 @@ internal static class AdcNativeDualEngineAcceptance
         if(!ok)throw new InvalidOperationException("FAIL: "+label);
         Console.WriteLine("PASS: "+label);
     }
+    // Hosted-only crash fixture. The parent kills this process after the
+    // durable Applying record and a partial protected write have reached disk.
+    internal static void SplitCrashChild(string state,string sequenceText)
+    {
+        if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+            Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||
+            Environment.GetEnvironmentVariable("GC_ADC_SPLIT_CREDENTIALS")!="true"||
+            Environment.GetEnvironmentVariable("GC_ADC_PERSISTENCE_ROTATION")!="true"||
+            Environment.GetEnvironmentVariable("GC_ADC_COMMERCIAL_ROOT") is null||
+            !Path.IsPathFullyQualified(state)||!long.TryParse(sequenceText,out var sequence)||sequence!=108)
+            throw new InvalidOperationException("Hosted licensed split crash fixture required.");
+        var json=new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        using var policy=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(state,"secrets","policy-"+sequence+".json")));
+        var doc=policy.RootElement;
+        var approvalPin=doc.GetProperty("approval");
+        var approval=new AdcHostApproval(approvalPin.GetProperty("path").GetString()!,
+            approvalPin.GetProperty("sha256").GetString()!,allowPersistence:true);
+        var approved=approval.Read();
+        if(approved.Sequence!=sequence||doc.GetProperty("purpose").GetString()!="persistence-split-rotation")
+            throw new InvalidDataException("Split crash approval mismatch.");
+        var files=AdcPersistenceDeploymentFiles.Commissioned(true);
+        var (gw,l4)=files.Read();
+        var (gc,lc)=files.ReadCredentials();
+        AdcDeploymentBundle Bundle(JsonElement source,byte[] ga,byte[] la,byte[] gcred,byte[] lcred)=>
+            new(File.ReadAllBytes(source.GetProperty("manifest").GetString()!),
+                File.ReadAllBytes(source.GetProperty("gateway").GetString()!),
+                File.ReadAllBytes(source.GetProperty("l4").GetString()!),approved.ApprovedRevision,
+                File.ReadAllBytes(source.GetProperty("listenerSettings").GetString()!),ga,la,gcred,lcred);
+        AdcDeploymentBundle before,after;
+        try
+        {
+            before=Bundle(doc.GetProperty("active"),gw,l4,gc,lc);
+            var candidate=doc.GetProperty("persistence");
+            after=Bundle(doc.GetProperty("candidate"),
+                File.ReadAllBytes(candidate.GetProperty("gateway").GetString()!),
+                File.ReadAllBytes(candidate.GetProperty("l4").GetString()!),
+                File.ReadAllBytes(candidate.GetProperty("gatewayCredential").GetString()!),
+                File.ReadAllBytes(candidate.GetProperty("l4Credential").GetString()!));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(gw);CryptographicOperations.ZeroMemory(l4);
+            CryptographicOperations.ZeroMemory(gc);CryptographicOperations.ZeroMemory(lc);
+        }
+        var keys=doc.GetProperty("signingKeys").Deserialize<Dictionary<string,string>>(json)!;
+        var grant=JsonSerializer.Deserialize<FleetConfigSignature.SignedV2>(
+            File.ReadAllBytes(doc.GetProperty("grantFile").GetString()!),json)!;
+        if(before.Identity!=approved.Before||after.Identity!=approved.After||grant.Sequence!=sequence||
+            !AdcDeploymentAuthorization.Verify(keys,approved.Transaction,approved.Node,before,after,grant,DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+            throw new InvalidDataException("Split crash grant refused.");
+        var journalDir=Path.Combine(state,"journal");
+        using var gate=new FileStream(Path.Combine(journalDir,"adc-host.lock"),FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        using var quorum=FleetQuorum.Open(Environment.GetEnvironmentVariable("GC_ADC_QUORUM_CONFIG")!,true)
+            ??throw new InvalidOperationException("Real quorum required.");
+        var fence=new AdcFenceLifecycle(journalDir,approval,new AdcRaftFence(quorum));
+        fence.Acquire();
+        fence.Assert();
+        var journal=new AdcDeploymentJournal(journalDir);
+        journal.Begin(approved.Transaction,sequence,before.Plan,after.Plan,approved.RouteReferences,before.Identity,after.Identity);
+        new AdcDeploymentBackupStore(journalDir).Store(approved.Transaction,sequence,before);
+        _=new AdcDeploymentBackupStore(journalDir).Load(approved.Transaction,sequence,before.Identity);
+        journal.Advance(approved.Transaction,sequence,Phase.Prepared,Phase.Applying);
+        var timeout=TimeSpan.FromSeconds(30);
+        var gp=doc.GetProperty("gatewayService").Deserialize<AdcNativeServiceControl.Pin>(json)!;
+        var lp=doc.GetProperty("l4Service").Deserialize<AdcNativeServiceControl.Pin>(json)!;
+        void Require()=>fence.Assert();
+        new AdcNativeServiceControl(Engine.Gateway,gp,Require,timeout).Stop();
+        Require();
+        new AdcNativeServiceControl(Engine.L4,lp,Require,timeout).Stop();
+        Require();
+        if(!AdcNativeServiceControl.InspectStoppedBaseline(gp,lp,timeout))
+            throw new InvalidOperationException("Both native services must be stopped.");
+        // Deliberately interrupt an in-place protected write after flushing.
+        using(var file=new FileStream(files.Paths[4],FileMode.Open,FileAccess.Write,FileShare.None))
+        {
+            file.WriteByte((byte)'0');file.SetLength(1);file.Flush(true);
+        }
+        Console.WriteLine("ADC_SPLIT_CRASH_POINT_READY");
+        Console.Out.Flush();
+        Thread.Sleep(Timeout.Infinite);
+    }
+
     internal static void Run(string operation,string state,string argument)
     {
         if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
@@ -72,7 +154,7 @@ internal static class AdcNativeDualEngineAcceptance
             }
             return;
         }
-        var rotation=operation is "persistence-commit" or "persistence-rollback";
+        var rotation=operation is "persistence-commit" or "persistence-rollback" or "persistence-interrupt";
         if(rotation)
         {
             if((!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows())||
@@ -117,7 +199,7 @@ internal static class AdcNativeDualEngineAcceptance
         var authorityBound=rotation||pairedActivation||pairedUpgrade;
         var activation=operation is "activation-rollback" or "activation-commit";
         var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
-        if(!activation&&!upgrade&&operation is not ("rollback" or "commit" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
+        if(!activation&&!upgrade&&operation is not ("rollback" or "commit" or "interrupt" or "initial-management"))throw new ArgumentException("Unknown fixture operation.");
         long sequence=long.Parse(argument,System.Globalization.CultureInfo.InvariantCulture);
         const string node="native-ci";
         var revision=new string('A',64);
@@ -486,6 +568,45 @@ internal static class AdcNativeDualEngineAcceptance
                     }
                 }
                 return finalizing&&windows&&child.ExitCode==1?78:child.ExitCode;
+            }
+            if(operation=="interrupt")
+            {
+                Must(split&&Environment.GetEnvironmentVariable("GC_ADC_SPLIT_CREDENTIALS")=="true",
+                    "split-only native interruption fixture");
+                var info=new ProcessStartInfo("dotnet"){UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+                foreach(var arg in new[]{typeof(AdcNativeDualEngineAcceptance).Assembly.Location,"--disposable-split-crash-child",state,sequence.ToString(System.Globalization.CultureInfo.InvariantCulture)})
+                    info.ArgumentList.Add(arg);
+                using var child=Process.Start(info)??throw new InvalidOperationException("Crash fixture child unavailable.");
+                var ready=child.StandardOutput.ReadLineAsync();
+                var errors=child.StandardError.ReadToEndAsync();
+                try
+                {
+                    Must(ready.Wait(TimeSpan.FromSeconds(120))&&ready.Result=="ADC_SPLIT_CRASH_POINT_READY",
+                        "child durably stopped services and partially wrote the protected credential");
+                }
+                finally
+                {
+                    if(!child.HasExited)child.Kill(entireProcessTree:true);
+                    child.WaitForExit();
+                    _=errors.GetAwaiter().GetResult();
+                }
+                var interrupted=new AdcDeploymentJournal(journalDir).Read();
+                Must(interrupted?.Transaction==tx&&interrupted.Phase==Phase.Applying,
+                    "killed child left durable applying intent");
+                Must(Operator("recover")==0,"shipping recovery restored interrupted native rotation");
+                var restored=new AdcDeploymentJournal(journalDir).Read();
+                Must(restored?.Phase==Phase.RolledBack&&restored.Evidence is {GatewayReady:true,L4Ready:true}&&
+                    restored.Evidence.Snapshot==before.Identity&&Read(config).Identity==before.Identity,
+                    "native recovery verified exact original credentials and both services");
+                using var fenceProof=JsonDocument.Parse(File.ReadAllBytes(Path.Combine(journalDir,"adc-fence-"+tx+".json")));
+                Must(fenceProof.RootElement.GetProperty("released").GetBoolean()&&
+                    fenceProof.RootElement.GetProperty("outcome").GetString()=="rolled-back",
+                    "interrupted native transaction released the original quorum fence after rollback");
+                var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
+                Must(Operator("recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
+                    "native interruption recovery is idempotent");
+                Console.WriteLine("ADC_NATIVE_DUAL_INTERRUPT_PASS");
+                return;
             }
             if(activation)
             {
