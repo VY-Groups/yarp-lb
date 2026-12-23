@@ -16,6 +16,35 @@ internal sealed class AdcRedisCredentialVerifier
         this.expected = expected;
     }
 
+    // Each role receives an independently generated credential. The caller
+    // must publish it through protected storage and erase the returned buffer.
+    internal static (byte[] Credential,string Salt,string Verifier) Create()
+    {
+        var random = RandomNumberGenerator.GetBytes(32);
+        byte[]? credential = null, derived = null;
+        try
+        {
+            credential = new byte[CredentialBytes];
+            ReadOnlySpan<byte> hex = "0123456789abcdef"u8;
+            for (int i=0;i<random.Length;i++)
+            {
+                credential[2*i]=hex[random[i] >> 4];
+                credential[2*i+1]=hex[random[i] & 15];
+            }
+            var salt=RandomNumberGenerator.GetBytes(16);
+            derived=Rfc2898DeriveBytes.Pbkdf2(credential,salt,Iterations,HashAlgorithmName.SHA256,32);
+            var result=(credential,Convert.ToBase64String(salt),Convert.ToBase64String(derived));
+            credential=null;
+            return result;
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(random);
+            if(credential is not null) CryptographicOperations.ZeroMemory(credential);
+            if(derived is not null) CryptographicOperations.ZeroMemory(derived);
+        }
+    }
+
     internal static AdcRedisCredentialVerifier Parse(string? saltBase64, string? verifierBase64)
     {
         if (saltBase64 is null || verifierBase64 is null)

@@ -28,6 +28,20 @@ internal static class AdcRedisCredentialVerifierTests
         Refuse(() => AdcRedisCredentialVerifier.Parse(salt, Convert.ToBase64String(new byte[31])));
         Refuse(() => AdcRedisCredentialVerifier.Parse(Convert.ToBase64String(new byte[16]), verifier).Verify(token));
         Refuse(() => AdcRedisCredentialVerifier.Parse(salt, Convert.ToBase64String(new byte[32])).Verify(token));
+        var gateway=AdcRedisCredentialVerifier.Create();
+        var l4=AdcRedisCredentialVerifier.Create();
+        try
+        {
+            AdcRedisCredentialVerifier.Parse(gateway.Salt,gateway.Verifier).Verify(gateway.Credential);
+            AdcRedisCredentialVerifier.Parse(l4.Salt,l4.Verifier).Verify(l4.Credential);
+            Refuse(()=>AdcRedisCredentialVerifier.Parse(gateway.Salt,gateway.Verifier).Verify(l4.Credential));
+            Refuse(()=>AdcRedisCredentialVerifier.Parse(l4.Salt,l4.Verifier).Verify(gateway.Credential));
+        }
+        finally
+        {
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(gateway.Credential);
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(l4.Credential);
+        }
         // Managed settings cannot declare the split format until the signed
         // controller inventories, publishes and recovers the sidecar.
         void Managed(string json, string role = "l4") => AdcManagedPersistenceAuthority.RequireSupportedSettings(role,Encoding.UTF8.GetBytes(json));
