@@ -602,8 +602,8 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(fenceProof.RootElement.GetProperty("released").GetBoolean()&&
                     fenceProof.RootElement.GetProperty("outcome").GetString()=="rolled-back",
                     "interrupted native transaction released the original quorum fence after rollback");
-                var g=Identity(Engine.Gateway);var l=Identity(Engine.L4);
-                Must(Operator("recover")==0&&Identity(Engine.Gateway)==g&&Identity(Engine.L4)==l,
+                var recoveredGateway=Identity(Engine.Gateway);var recoveredL4=Identity(Engine.L4);
+                Must(Operator("recover")==0&&Identity(Engine.Gateway)==recoveredGateway&&Identity(Engine.L4)==recoveredL4,
                     "native interruption recovery is idempotent");
                 Console.WriteLine("ADC_NATIVE_DUAL_INTERRUPT_PASS");
                 return;
