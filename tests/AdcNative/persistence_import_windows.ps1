@@ -47,6 +47,13 @@ try {
                 throw 'Unjournaled credential import mutated inventory'
             }
         } finally { Remove-Item -LiteralPath $sidecar -Force }
+        # An exact pin cannot authorize unsupported split settings.
+        [IO.File]::WriteAllText($source,('{"fixtureRole":"'+$role+'","redisCredentialVerifierBase64":"fixture"}'),[Text.UTF8Encoding]::new($false))
+        $splitDigest=(Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+        Invoke-Fixture @('--adc-import-persistence',$role,$splitDigest) $false
+        if ((Test-Path -LiteralPath $settings) -or (Test-Path -LiteralPath $pin)) { throw 'Unsupported split settings left files' }
+        [IO.File]::WriteAllText($source,('{"fixtureRole":"'+$role+'"}'),[Text.UTF8Encoding]::new($false))
+        if ((Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash -cne $digest) { throw 'Fixture restore differs' }
         Invoke-Fixture @('--adc-import-persistence',$role,('0'*64)) $false
         if ((Test-Path $settings) -or (Test-Path $pin)) { throw 'Refused import left files' }
         Invoke-Fixture @('--adc-import-persistence',$role,$digest) $true

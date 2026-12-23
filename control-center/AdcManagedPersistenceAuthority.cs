@@ -4,6 +4,7 @@ using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using GatewayCore.Gslb.Contracts;
 
 // Managed native roles consume only the controller-owned, role-readable
@@ -24,6 +25,37 @@ internal static class AdcManagedPersistenceAuthority
         if(Directory.EnumerateFileSystemEntries(directory).Any(path=>
             string.Equals(Path.GetFileName(path),RedisCredentialName,comparison)))
             throw new InvalidDataException("Unjournaled managed Redis credential refused.");
+    }
+
+    // The currently signed managed lifecycle inventories only the role JSON
+    // and pin. Reject a split-credential declaration before any import or
+    // signed deployment can publish settings that the engine cannot load.
+    // Preserve exact L4 null fields: the existing runtime treats them as
+    // absent. Non-null or differently-cased split fields remain unsupported.
+    internal static void RequireSupportedSettings(string role, byte[] bytes)
+    {
+        try
+        {
+            using var document = JsonDocument.Parse(bytes);
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !StrictJsonPropertyNames.HasNoDuplicates(bytes))
+                throw new InvalidDataException("Invalid managed persistence settings object.");
+            foreach (var property in document.RootElement.EnumerateObject())
+            {
+                var exactName = property.Name is "redisCredentialSaltBase64" or "redisCredentialVerifierBase64";
+                if (!exactName &&
+                    !string.Equals(property.Name,"redisCredentialSaltBase64",StringComparison.OrdinalIgnoreCase) &&
+                    !string.Equals(property.Name,"redisCredentialVerifierBase64",StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (role != "l4" || !exactName || property.Value.ValueKind != JsonValueKind.Null)
+                    throw new InvalidDataException("Managed split Redis credential requires a signed lifecycle.");
+            }
+        }
+        catch (JsonException)
+        {
+            // Do not propagate parser diagnostics from protected role data.
+            throw new InvalidDataException("Invalid managed persistence settings object.");
+        }
     }
 
     private static string Root => OperatingSystem.IsWindows()

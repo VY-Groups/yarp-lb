@@ -28,6 +28,20 @@ internal static class AdcRedisCredentialVerifierTests
         Refuse(() => AdcRedisCredentialVerifier.Parse(salt, Convert.ToBase64String(new byte[31])));
         Refuse(() => AdcRedisCredentialVerifier.Parse(Convert.ToBase64String(new byte[16]), verifier).Verify(token));
         Refuse(() => AdcRedisCredentialVerifier.Parse(salt, Convert.ToBase64String(new byte[32])).Verify(token));
+        // Managed settings cannot declare the split format until the signed
+        // controller inventories, publishes and recovers the sidecar.
+        void Managed(string json, string role = "l4") => AdcManagedPersistenceAuthority.RequireSupportedSettings(role,Encoding.UTF8.GetBytes(json));
+        Managed("""{"fixtureRole":"l4"}""");
+        Managed("""{"redisCredentialSaltBase64":null,"redisCredentialVerifierBase64":null}""");
+        Refuse(() => Managed("""{"redisCredentialSaltBase64":"fixture"}"""));
+        Refuse(() => Managed("""{"redisCredentialSaltBase64":null}""","gateway"));
+        Refuse(() => Managed("""{"redisCredentialVerifierBase64":"fixture"}"""));
+        Refuse(() => Managed("""{"RedisCredentialSaltBase64":"fixture","redisCredentialVerifierBase64":"fixture"}"""));
+        Refuse(() => Managed("""{"RedisCredentialSaltBase64":null}"""));
+        Refuse(() => Managed("""{"redisCredential\u0053altBase64":"fixture"}"""));
+        Refuse(() => Managed("""{"fixtureRole":"l4","fixtureRole":"gateway"}"""));
+        Refuse(() => Managed("[]"));
+        Refuse(() => Managed("{"));
         Console.WriteLine("ADC_REDIS_CREDENTIAL_VERIFIER_CONTRACT_PASS");
     }
 

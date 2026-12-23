@@ -133,6 +133,18 @@ with registered_services():
     bad=stage_pair({**pins,"l4.json":"0"*64})
     invoke(["--adc-import-persistence","pair",bad],False)
     assert absent()
+    # Even independently pinned split settings without a sidecar must be
+    # refused before either authority or the durable pair intent is created.
+    split=json.dumps({"fixtureRole":"l4","redisCredentialSaltBase64":"fixture",
+                      "redisCredentialVerifierBase64":None}).encode()
+    l4_source=staging/"l4.json"
+    l4_source.write_bytes(split)
+    split_pin=stage_pair({**pins,"l4.json":hashlib.sha256(split).hexdigest().upper()})
+    invoke(["--adc-import-persistence","pair",split_pin],False)
+    assert absent() and not (root/"controller/persistence-pair-install.json").exists()
+    assert not any((path/name).exists() for path in role_paths.values()
+                   for name in ("persistence.json.pair-pending","persistence.sha256.pair-pending"))
+    l4_source.write_bytes(role_data["l4"])
     good=stage_pair(pins)
     # The second role's unsupported sidecar must block the whole paired
     # import before even the first role or prepared receipt is published.

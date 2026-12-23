@@ -212,3 +212,7 @@ and beside an existing exact authority pair, and verify that the original
 inventory remains unchanged and acceptance resumes after the disposable test
 removes its own marker. This is a fail-closed inventory prerequisite, not
 implementation or approval of managed split-credential rotation.
+
+### Split-format preflight boundary
+
+Until a separately signed and durably recoverable sidecar lifecycle exists, managed role imports and shipping signed deployment validation refuse non-null or differently-cased split Redis verifier fields, including partial declarations. Exact L4 null fields retain their legacy runtime meaning (absent); Gateway does not accept either field. The refusal occurs before publishing a fresh import intent or replacing active settings; it does not inspect or erase a credential sidecar. Legacy settings remain subject to existing independent pins, role isolation and loaded-authority checks. This is fail-closed preflight hardening, not implementation of managed split-credential rotation. The disposable native import regressions require no published role files or prepared paired receipt after an independently pinned unsupported declaration.

@@ -207,6 +207,23 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
     public void ValidateShippingConfigurations(AdcDeploymentBundle bundle)
     {
         RequireAuthority();approval.RequireBundle(bundle);
+        if(bundle.Identity.HasPersistence)
+        {
+            var gatewayAuthority=bundle.GatewayAuthorityBytes();
+            var l4Authority=bundle.L4AuthorityBytes();
+            try
+            {
+                if(gatewayAuthority is null||l4Authority is null)
+                    throw new InvalidDataException("Paired managed persistence settings required.");
+                AdcManagedPersistenceAuthority.RequireSupportedSettings("gateway",gatewayAuthority);
+                AdcManagedPersistenceAuthority.RequireSupportedSettings("l4",l4Authority);
+            }
+            finally
+            {
+                if(gatewayAuthority is not null)CryptographicOperations.ZeroMemory(gatewayAuthority);
+                if(l4Authority is not null)CryptographicOperations.ZeroMemory(l4Authority);
+            }
+        }
         if(JsonNode.Parse(bundle.L4Bytes()) is not JsonObject l4||
             !EngineConfigContract.Validate("l4",l4,allowPublicL4))
             throw new InvalidDataException("Shipping signed L4 config validator refused bundle.");

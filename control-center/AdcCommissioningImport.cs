@@ -432,9 +432,7 @@ internal static class AdcCommissioningImport
                 if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(digest))||
                     !StrictJsonPropertyNames.HasNoDuplicates(bytes))
                     throw new InvalidDataException("Unapproved persistence input.");
-                using(var document=JsonDocument.Parse(bytes))
-                    if(document.RootElement.ValueKind!=JsonValueKind.Object)
-                        throw new InvalidDataException("Persistence input must be an object.");
+                AdcManagedPersistenceAuthority.RequireSupportedSettings(role,bytes);
             }
             // A retry validates the entire staged inventory and any
             // already published outputs before it changes a destination.
