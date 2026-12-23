@@ -512,7 +512,8 @@ internal static class AdcShippingOperator
         }
         if(activation)AdcInitialTiming.Mark("validate-host-layout");
         if(boot)AdcInitialTiming.Mark("boot-policy-layout");
-        var splitRotation=rotation && cfg.Purpose=="persistence-split-rotation";
+        var splitRotation=(rotation && cfg.Purpose=="persistence-split-rotation") ||
+            (authorityInitial && (cfg.Persistence?.GatewayCredential is not null || cfg.Persistence?.L4Credential is not null));
         if(splitRotation && (cfg.Persistence!.GatewayCredential is null || cfg.Persistence.L4Credential is null))
             throw new InvalidDataException("Paired protected candidate credentials required.");
         if(!splitRotation && cfg.Persistence is { } pf && (pf.GatewayCredential is not null || pf.L4Credential is not null))

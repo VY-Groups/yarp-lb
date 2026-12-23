@@ -63,7 +63,9 @@ internal sealed class AdcInitialActivation
     {
         if(a.Schema!=4||!a.Before.HasPersistence||!a.After.HasPersistence||
             a.Before.GatewayAuthoritySha256!=a.After.GatewayAuthoritySha256||
-            a.Before.L4AuthoritySha256!=a.After.L4AuthoritySha256)
+            a.Before.L4AuthoritySha256!=a.After.L4AuthoritySha256||
+            a.Before.GatewayCredentialSha256!=a.After.GatewayCredentialSha256||
+            a.Before.L4CredentialSha256!=a.After.L4CredentialSha256)
             throw new InvalidDataException("Initial activation requires unchanged independently approved paired authority.");
     }
     private string PathFor(AdcHostApproval.Document a)=>Path.Combine(directory,"adc-initial-activation-"+a.Transaction+".json");

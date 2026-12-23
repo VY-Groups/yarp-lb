@@ -226,7 +226,8 @@ internal static class AdcCommissioningImport
     // The controller-only fixed receipt contains pins, never credential bytes.
     // A prepared receipt is durable before any role destination is published.
     private sealed record PairReceipt(int Schema,string ManifestPin,string GatewayPin,string L4Pin,
-        string State,string? Transaction=null,string? PolicyPin=null);
+        string State,string? Transaction=null,string? PolicyPin=null,
+        string? GatewayCredentialPin=null,string? L4CredentialPin=null);
     private static string PairDirectory=>Path.Combine(Root,"controller");
     private static string PairJournal=>Path.Combine(PairDirectory,"persistence-pair-install.json");
     private static readonly JsonSerializerOptions PairJson=new(JsonSerializerDefaults.Web)
@@ -261,6 +262,10 @@ internal static class AdcCommissioningImport
             (r.State is "prepared" or "ready"?r.Transaction is not null||r.PolicyPin is not null:
                 !FleetRolloutJournal.IsTransaction(r.Transaction!)||!FleetRolloutJournal.IsDigest(r.PolicyPin!)))
             throw new InvalidDataException("Invalid persistence install receipt.");
+        if((r.GatewayCredentialPin is null)!=(r.L4CredentialPin is null) ||
+           (r.GatewayCredentialPin is not null && (!FleetRolloutJournal.IsDigest(r.GatewayCredentialPin) ||
+             !FleetRolloutJournal.IsDigest(r.L4CredentialPin!))))
+            throw new InvalidDataException("Invalid paired credential inventory.");
         return r;
     }
     private static void SavePair(PairReceipt r,bool create=false)
@@ -284,7 +289,7 @@ internal static class AdcCommissioningImport
     private static void VerifyPairFile(Entry entry,uint group,string path,string expected)
     {
         CheckDestinationParent(entry,path,allowExisting:true);
-        using var stream=Windows?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path)
+        using var stream=Windows?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path,credential:true)
             :PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group);
         if(stream.Length<1||stream.Length>16384||!CryptographicOperations.FixedTimeEquals(
             SHA256.HashData(stream),Convert.FromHexString(expected)))
@@ -302,13 +307,17 @@ internal static class AdcCommissioningImport
             yield return (entry,group,Path.Combine(dir,AdcManagedPersistenceAuthority.SettingsName),pin);
             yield return (entry,group,Path.Combine(dir,AdcManagedPersistenceAuthority.PinName),
                 Convert.ToHexString(SHA256.HashData(System.Text.Encoding.ASCII.GetBytes(pin))));
+            var credentialPin=role=="gateway"?r.GatewayCredentialPin:r.L4CredentialPin;
+            if(credentialPin is not null)
+                yield return (entry,group,Path.Combine(dir,AdcManagedPersistenceAuthority.RedisCredentialName),credentialPin);
         }
     }
     // Callers hold OpenPairGate throughout activation/boot/recovery.
     internal static void BindPairActivation(AdcHostApproval.Document a,string policyPin,bool forward,bool boot)
     {
         var r=ReadPair()??throw new InvalidOperationException("Durable paired provisioning required for authority-bound activation.");
-        if(r.GatewayPin!=a.Before.GatewayAuthoritySha256||r.L4Pin!=a.Before.L4AuthoritySha256)
+        if(r.GatewayPin!=a.Before.GatewayAuthoritySha256||r.L4Pin!=a.Before.L4AuthoritySha256||
+           r.GatewayCredentialPin!=a.Before.GatewayCredentialSha256||r.L4CredentialPin!=a.Before.L4CredentialSha256)
             throw new InvalidDataException("Activation approval differs from provisioned pair.");
         if(r.State=="ready"&&forward)
         {
@@ -324,7 +333,8 @@ internal static class AdcCommissioningImport
     {
         var r=ReadPair()??throw new InvalidOperationException("Missing persistence install receipt.");
         if(r.Transaction!=a.Transaction||r.PolicyPin!=policyPin||
-            r.GatewayPin!=a.Before.GatewayAuthoritySha256||r.L4Pin!=a.Before.L4AuthoritySha256)
+            r.GatewayPin!=a.Before.GatewayAuthoritySha256||r.L4Pin!=a.Before.L4AuthoritySha256||
+            r.GatewayCredentialPin!=a.Before.GatewayCredentialSha256||r.L4CredentialPin!=a.Before.L4CredentialSha256)
             throw new InvalidDataException("Persistence install completion identity differs.");
         var files=PairFiles(r).ToArray();
         if(outcome=="activated")
@@ -365,7 +375,7 @@ internal static class AdcCommissioningImport
     // overwrite, rotation or live configuration mutation is performed here.
     internal static int ImportPersistence(string[] args,Action? afterFirstPublication=null)
     {
-        if (args.Length!=3 || args[1] is not ("gateway" or "l4" or "pair") ||
+        if (args.Length!=3 || args[1] is not ("gateway" or "l4" or "pair" or "pair-split") ||
             !FleetRolloutJournal.IsDigest(args[2]))
             throw new InvalidDataException("Persistence import requires role or pair and independent SHA256.");
         if (Windows)
@@ -377,7 +387,8 @@ internal static class AdcCommissioningImport
         else if(!OperatingSystem.IsLinux()||AdcNativeServiceControl.CurrentPrincipal(TimeSpan.FromSeconds(5))!="0")
             throw new InvalidDataException("Root persistence controller required.");
         RequirePersistenceStopped();
-        var paired=args[1]=="pair";
+        var split=args[1]=="pair-split";
+        var paired=args[1] is "pair" or "pair-split";
         using var pairGate=OpenPairGate();
         var prior=ReadPair();
         if(prior is not null&&(!paired||prior.State!="prepared"||prior.ManifestPin!=args[2]))
@@ -385,7 +396,8 @@ internal static class AdcCommissioningImport
         var roles=paired?new[]{"gateway","l4"}:new[]{args[1]};
         var staging=Path.Combine(Root,"controller","persistence-import");
         AdcHostApproval.PrivateDirectory(staging);
-        var expected=roles.Select(role=>role+".json").Concat(paired?new[]{"pair.json"}:Array.Empty<string>());
+        var expected=roles.Select(role=>role+".json").Concat(paired?new[]{"pair.json"}:Array.Empty<string>())
+            .Concat(split?new[]{"gateway.credential","l4.credential"}:Array.Empty<string>());
         if(!Directory.EnumerateFileSystemEntries(staging).Select(Path.GetFileName)
             .ToHashSet(StringComparer.Ordinal).SetEquals(expected))
             throw new InvalidDataException("Exact persistence staging inventory required.");
@@ -399,15 +411,17 @@ internal static class AdcCommissioningImport
                 throw new InvalidDataException("Unapproved paired persistence inventory.");
             pins=JsonSerializer.Deserialize<Dictionary<string,string>>(manifest)
                 ??throw new InvalidDataException("Missing paired persistence inventory.");
-            if(!pins.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(roles.Select(role=>role+".json"))||
+            if(!pins.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(roles.Select(role=>role+".json").Concat(split?new[]{"gateway.credential","l4.credential"}:Array.Empty<string>()))||
                 pins.Values.Any(pin=>!FleetRolloutJournal.IsDigest(pin)))
                 throw new InvalidDataException("Exact paired persistence pins required.");
         }
         else pins=new(StringComparer.Ordinal){{roles[0]+".json",args[2]}};
-        var receipt=paired?new PairReceipt(1,args[2],pins["gateway.json"],pins["l4.json"],"prepared"):null;
+        var receipt=paired?new PairReceipt(1,args[2],pins["gateway.json"],pins["l4.json"],"prepared",
+            GatewayCredentialPin:split?pins["gateway.credential"]:null,L4CredentialPin:split?pins["l4.credential"]:null):null;
         if(prior is not null&&prior!=receipt)throw new InvalidDataException("Interrupted paired inventory differs.");
         var staged=new List<(Entry Entry,string Settings,string Pin,string Digest,byte[] Bytes,uint Group)>();
         var created=new List<string>();
+        var credentials=new List<(Entry Entry,string Path,byte[] Bytes,uint Group)>();
         try
         {
             // Validate BOTH inputs and ALL destinations before the first write.
@@ -421,7 +435,7 @@ internal static class AdcCommissioningImport
                 var entry=new Entry(source,account+"/config/"+AdcManagedPersistenceAuthority.SettingsName,role,false,16384);
                 CheckDestinationParent(entry,settings,allowExisting:prior is not null);
                 CheckDestinationParent(entry,pin,allowExisting:prior is not null);
-                AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(directory);
+                if(!split||prior is null)AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(directory);
                 if(prior is null&&(Exists(settings+".pair-pending")||Exists(pin+".pair-pending")))
                     throw new InvalidDataException("Unowned pending persistence file.");
                 uint group=Windows?0:Gid(account);
@@ -432,8 +446,27 @@ internal static class AdcCommissioningImport
                 if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(bytes),Convert.FromHexString(digest))||
                     !StrictJsonPropertyNames.HasNoDuplicates(bytes))
                     throw new InvalidDataException("Unapproved persistence input.");
-                AdcManagedPersistenceAuthority.RequireSupportedSettings(role,bytes);
+                if(!split)AdcManagedPersistenceAuthority.RequireSupportedSettings(role,bytes);
+                else
+                {
+                    var credentialName=role+".credential";
+                    var credentialPath=Path.Combine(directory,AdcManagedPersistenceAuthority.RedisCredentialName);
+                    CheckDestinationParent(entry,credentialPath,allowExisting:prior is not null);
+                    if(prior is null&&Exists(credentialPath+".pair-pending"))
+                        throw new InvalidDataException("Unowned credential staging file.");
+                    var secret=PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(staging,credentialName),
+                        "ADC role credential",AdcRedisCredentialVerifier.CredentialBytes,requireSingleLink:true);
+                    credentials.Add((entry,credentialPath,secret,group));
+                    if(!CryptographicOperations.FixedTimeEquals(SHA256.HashData(secret),Convert.FromHexString(pins[credentialName])))
+                        throw new InvalidDataException("Unapproved role credential.");
+                    using var doc=JsonDocument.Parse(bytes);
+                    var root=doc.RootElement;
+                    AdcRedisCredentialVerifier.Parse(root.GetProperty("redisCredentialSaltBase64").GetString(),
+                        root.GetProperty("redisCredentialVerifierBase64").GetString()).Verify(secret);
+                }
             }
+            if(split && CryptographicOperations.FixedTimeEquals(credentials[0].Bytes,credentials[1].Bytes))
+                throw new InvalidDataException("Independent role credentials required.");
             // A retry validates the entire staged inventory and any
             // already published outputs before it changes a destination.
             if(prior is not null)
@@ -466,7 +499,7 @@ internal static class AdcCommissioningImport
                         // A crash may occur either before or after final
                         // chmod/chown. Accept only these two protected states.
                         using(var pending=Windows
-                            ?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path,pending:true)
+                            ?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path,pending:true,credential:split)
                             :File.GetUnixFileMode(path)==(UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead)
                                 ?PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group)
                                 :PrivateKeyFileSecurity.OpenPrivateFileRead(path,
@@ -501,7 +534,7 @@ internal static class AdcCommissioningImport
                     AdcDurablePublication.Publish(path,destination,overwrite:false);
                     path=destination;
                 }
-                using var verified=Windows?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path)
+                using var verified=Windows?AdcManagedPersistenceAuthority.OpenWindowsCommissioned(entry.Role,path,credential:split)
                     :PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(path,group);
                 if(verified.Length!=data.Length)throw new InvalidDataException("Persistence readback length differs.");
                 var actual=new byte[data.Length];
@@ -525,6 +558,8 @@ internal static class AdcCommissioningImport
                 }
                 Create(row.Entry,row.Group,row.Pin,System.Text.Encoding.ASCII.GetBytes(row.Digest));
             }
+            foreach(var credential in credentials)
+                Create(credential.Entry,credential.Group,credential.Path,credential.Bytes);
             RequirePersistenceStopped();
             if(receipt is not null)
             {
@@ -539,7 +574,11 @@ internal static class AdcCommissioningImport
             foreach(var path in created.AsEnumerable().Reverse())File.Delete(path);
             throw;
         }
-        finally{foreach(var row in staged)CryptographicOperations.ZeroMemory(row.Bytes);}
+        finally
+        {
+            foreach(var row in staged)CryptographicOperations.ZeroMemory(row.Bytes);
+            foreach(var row in credentials)CryptographicOperations.ZeroMemory(row.Bytes);
+        }
     }
 
     [DllImport("libc",EntryPoint="chown",SetLastError=true)]
