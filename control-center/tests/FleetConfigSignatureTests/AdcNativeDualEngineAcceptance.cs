@@ -113,6 +113,7 @@ internal static class AdcNativeDualEngineAcceptance
                 throw new InvalidOperationException("Dedicated licensed native paired upgrade fixture required.");
             operation=operation["paired-".Length..];
         }
+        var split=Environment.GetEnvironmentVariable("GC_ADC_SPLIT_CREDENTIALS")=="true"&&(rotation||pairedActivation);
         var authorityBound=rotation||pairedActivation||pairedUpgrade;
         var activation=operation is "activation-rollback" or "activation-commit";
         var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
@@ -138,27 +139,39 @@ internal static class AdcNativeDualEngineAcceptance
         {
             var paths=directory==config?activePaths:new[]{"manifest.json","appsettings.json","l4.json","listeners.json"}
                 .Select(name=>Path.Combine(directory,name)).ToArray();
-            byte[]? gw=null,l4Bytes=null;
+            byte[]? gw=null,l4Bytes=null,gc=null,lc=null;
             try
             {
                 if(authorityBound&&includeAuthority)
                 {
-                    if(directory==config)(gw,l4Bytes)=AdcPersistenceDeploymentFiles.Commissioned().Read();
+                    if(directory==config)
+                    {
+                        var files=AdcPersistenceDeploymentFiles.Commissioned(split);
+                        (gw,l4Bytes)=files.Read();
+                        if(split)(gc,lc)=files.ReadCredentials();
+                    }
                     else
                     {
                         gw=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(
                             Path.Combine(directory,"gateway-authority.json"),"disposable gateway authority",16384,requireSingleLink:true);
                         l4Bytes=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(
                             Path.Combine(directory,"l4-authority.json"),"disposable L4 authority",16384,requireSingleLink:true);
+                        if(split)
+                        {
+                            gc=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(directory,"gateway-credential"),"disposable gateway credential",64,requireSingleLink:true);
+                            lc=GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(directory,"l4-credential"),"disposable L4 credential",64,requireSingleLink:true);
+                        }
                     }
                 }
                 return new(File.ReadAllBytes(paths[0]),File.ReadAllBytes(paths[1]),File.ReadAllBytes(paths[2]),revision,
-                    File.ReadAllBytes(paths[3]),gw,l4Bytes);
+                    File.ReadAllBytes(paths[3]),gw,l4Bytes,gc,lc);
             }
             finally
             {
                 if(gw is not null)CryptographicOperations.ZeroMemory(gw);
                 if(l4Bytes is not null)CryptographicOperations.ZeroMemory(l4Bytes);
+                if(gc is not null)CryptographicOperations.ZeroMemory(gc);
+                if(lc is not null)CryptographicOperations.ZeroMemory(lc);
             }
         }
         if(operation=="initial-management")
@@ -344,9 +357,15 @@ internal static class AdcNativeDualEngineAcceptance
                 management=new {clientCertificate=PinFile(Path.Combine(secrets,"client.crt")),
                     clientKey=PinFile(Path.Combine(secrets,"client.key")),root=PinFile(Path.Combine(secrets,"ca.crt")),
                     serverSha256=Hash(admin),sessionFile=sessionPath,initialCredentials=initialPin},beforeProbes=catalog,afterProbes=catalog,allowPublicL4=false,
-                    purpose=pairedActivation?"persistence-initial-activation":rotation?"persistence-rotation":activation?"initial-activation":migration?"customer-state-migration":upgrade?(pairedUpgrade?"persistence-two-version-upgrade":"two-version-upgrade"):null,upgrade=upgradePolicy},json)!.AsObject();
+                    purpose=pairedActivation?"persistence-initial-activation":rotation?(split?"persistence-split-rotation":"persistence-rotation"):activation?"initial-activation":migration?"customer-state-migration":upgrade?(pairedUpgrade?"persistence-two-version-upgrade":"two-version-upgrade"):null,upgrade=upgradePolicy},json)!.AsObject();
             if(authorityBound)policyDocument["persistence"]=JsonSerializer.SerializeToNode(new {
                 gateway=Path.Combine(candidate,"gateway-authority.json"),l4=Path.Combine(candidate,"l4-authority.json")},json);
+            if(split)
+            {
+                var persistence=policyDocument["persistence"]!.AsObject();
+                persistence["gatewayCredential"]=Path.Combine(candidate,"gateway-credential");
+                persistence["l4Credential"]=Path.Combine(candidate,"l4-credential");
+            }
             Write(policyPath,policyDocument);
             string? healthJson=null;
             int Operator(string command)
@@ -496,10 +515,10 @@ internal static class AdcNativeDualEngineAcceptance
                         pair.GetProperty("l4Pin").GetString()==before.Identity.L4AuthoritySha256&&
                         pair.GetProperty("policyPin").GetString()==Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath))),
                         "combined rollback receipt matches original signed authority and policy");
-                    Must(AdcPersistenceDeploymentFiles.Commissioned().Paths.All(path=>!Path.Exists(path)),
+                    Must(AdcPersistenceDeploymentFiles.Commissioned(split).Paths.All(path=>!Path.Exists(path)),
                         "combined rollback removed every newly provisioned authority file");
                     Must(Read(config,includeAuthority:false).Identity==(before.Identity with
-                        {GatewayAuthoritySha256=null,L4AuthoritySha256=null}),
+                        {GatewayAuthoritySha256=null,L4AuthoritySha256=null,GatewayCredentialSha256=null,L4CredentialSha256=null}),
                         "combined rollback preserved exact non-authority configuration");
                 }
                 if(pairedRefusal)VerifyPairCompensation();

@@ -310,7 +310,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 resources.callback(remove_redis_trust)
                 run(["/usr/sbin/update-ca-certificates"],timeout=90)
             redis_port=unique()
-            passwords={role:{side:secrets.token_hex(24) for side in ("old","new")} for role in ("gateway","l4")}
+            passwords={role:{side:secrets.token_hex(32) for side in ("old","new","invalid")} for role in ("gateway","l4")}
             observer_secret=secrets.token_hex(24)
             persistence_hmac_keys={role:base64.b64encode(secrets.token_bytes(32)).decode() for role in passwords}
             redis_work=root/"redis"
@@ -353,10 +353,17 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if r.returncode:raise OSError("Disposable Redis observer refused")
                 return r.stdout.strip()
             wait(lambda:redis_cli("PING")=="PONG","authenticated TLS Redis startup")
+            split_credentials=os.environ.get("GC_ADC_SPLIT_CREDENTIALS")=="true"
+            def persistence_credential(role,side):
+                return passwords[role][side].encode("ascii")
             def persistence_authority(role,side,digest):
-                password=secrets.token_hex(24) if side=="invalid" else passwords[role][side]
-                value={"fleetScope":"licensed-rotation-ci","redis":f"localhost:{redis_port},ssl=true,sslHost=localhost,user={role},password={password}",
+                password=passwords[role][side]
+                value={"fleetScope":"licensed-rotation-ci","redis":f"localhost:{redis_port},ssl=true,sslHost=localhost,user={role}"+("" if split_credentials else f",password={password}"),
                     "hmacKeyBase64":persistence_hmac_keys[role],"capacity":32}
+                if split_credentials:
+                    salt=hashlib.sha256(("disposable-"+role+"-"+side).encode()).digest()[:16]
+                    value.update(redisCredentialSaltBase64=base64.b64encode(salt).decode(),
+                        redisCredentialVerifierBase64=base64.b64encode(hashlib.pbkdf2_hmac("sha256",persistence_credential(role,side),salt,600000,32)).decode())
                 if role=="gateway":
                     value.update(clusterId="shared",clusterSha256=digest,lifetimeMinutes=60)
                 else:
@@ -832,20 +839,26 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if windows:run([dotnet,controller,"--disposable-create-windows-persistence-stage"])
                 else:pair_stage.mkdir(mode=0o700,exist_ok=True)
                 for role,raw in pair_raw.items():private_create(pair_stage/(role+".json"),raw)
-                pair_manifest=json.dumps({role+".json":hashlib.sha256(raw).hexdigest().upper() for role,raw in pair_raw.items()}).encode()
+                pins={role+".json":hashlib.sha256(raw).hexdigest().upper() for role,raw in pair_raw.items()}
+                if split_credentials:
+                    for role in pair_raw:
+                        credential=persistence_credential(role,"old")
+                        private_create(pair_stage/(role+".credential"),credential)
+                        pins[role+".credential"]=hashlib.sha256(credential).hexdigest().upper()
+                pair_manifest=json.dumps(pins).encode()
                 private_create(pair_stage/"pair.json",pair_manifest)
                 pair_pin=hashlib.sha256(pair_manifest).hexdigest().upper()
                 if windows:
                     setup=pathlib.Path(finalizer_env["GC_ADC_SIGNED_SETUP"])
                     if digest(setup)!=finalizer_env["GC_ADC_SIGNED_SETUP_SHA256"]:raise RuntimeError("Signed Setup pin differs")
-                    def pair_import(pin):return run([setup,"authority","persistence-import","pair",pin],False,timeout=180)
-                    expected_pair="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE persistence-import pair"
+                    def pair_import(pin):return run([setup,"authority","persistence-import","pair-split" if split_credentials else "pair",pin],False,timeout=180)
+                    expected_pair="ADC_WINDOWS_AUTHORITY_OPERATION_COMPLETE persistence-import "+("pair-split" if split_credentials else "pair")
                 else:
                     base=["/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],finalizer_env["GC_ADC_FINALIZER_SOURCE"],
                           finalizer_env["GC_ADC_FINALIZER_VERIFIER"],finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],
                           finalizer_env["GC_ADC_FINALIZER_TRUST"],finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],pair_stage/"pair.json"]
-                    def pair_import(pin):return run([*base,pin,"persistence-import-pair"],False,timeout=180)
-                    expected_pair="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" pair"
+                    def pair_import(pin):return run([*base,pin,"persistence-import-pair-split" if split_credentials else "persistence-import-pair"],False,timeout=180)
+                    expected_pair="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+(" pair-split" if split_credentials else " pair")
                 try:
                     role_accounts=("gateway","l4") if windows else ("gateway-gateway","gateway-l4")
                     def authority_absent():
@@ -871,6 +884,16 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     finally:
                         staged_l4.unlink(missing_ok=True)
                         private_create(staged_l4,pair_raw["l4"])
+                    if split_credentials:
+                        staged_credential=pair_stage/"l4.credential"
+                        staged_credential.unlink()
+                        try:
+                            private_create(staged_credential,persistence_credential("l4","new"))
+                            if pair_import(pair_pin).returncode!=78 or not authority_absent():
+                                raise RuntimeError("Signed pair accepted substituted protected credential")
+                        finally:
+                            staged_credential.unlink(missing_ok=True)
+                            private_create(staged_credential,persistence_credential("l4","old"))
                     print("ADC_SIGNED_PAIR_CREDENTIAL_SUBSTITUTION_REFUSED",flush=True)
                     result=pair_import(pair_pin)
                     if result.returncode or expected_pair not in result.stdout.splitlines():
@@ -878,12 +901,14 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     if windows:
                         for name in names:run(["sc.exe","config",name,"start=","demand"])
                 finally:
-                    for name in ("gateway.json","l4.json","pair.json"):(pair_stage/name).unlink()
+                    for name in ("gateway.json","l4.json","pair.json","gateway.credential","l4.credential"):(pair_stage/name).unlink(missing_ok=True)
                 for name,path in active.items():(candidate/name).write_bytes(path.read_bytes())
                 changed=json.loads((candidate/"appsettings.json").read_bytes())
                 changed["FixtureMarker"]="paired-signed-activation"
                 write(candidate/"appsettings.json",changed)
-                for role,raw in pair_raw.items():private_create(candidate/(role+"-authority.json"),raw)
+                for role,raw in pair_raw.items():
+                    private_create(candidate/(role+"-authority.json"),raw)
+                    if split_credentials:private_create(candidate/(role+"-credential"),persistence_credential(role,"old"))
                 if (engine_state/"admin-users.json").exists() or not all(stopped(name) for name in names):
                     raise RuntimeError("Offline authority provisioning changed runtime state")
                 if paired_refusal:
@@ -1209,7 +1234,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 raise RuntimeError("Expected actual Redis bindings for all three protocols")
             role_dirs={role:commissioned/account/"config" for role,account in zip(("gateway","l4"),role_accounts)}
             def exact_authorities():
-                return {role:tuple((directory/name).read_bytes() for name in ("persistence.json","persistence.sha256"))
+                return {role:tuple((directory/name).read_bytes() for name in (("persistence.json","persistence.sha256","persistence.json.redis-credential") if split_credentials else ("persistence.json","persistence.sha256")))
                     for role,directory in role_dirs.items()}
             if paired_upgrade:
                 run_two_version_upgrade(all_traffic, binding_snapshot, exact_authorities, baseline)
@@ -1220,13 +1245,19 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     target=candidate/(role+"-authority.json")
                     target.unlink(missing_ok=True)
                     private_create(target,persistence_authority(role,side,digest))
+                    if split_credentials:
+                        target=candidate/(role+"-credential")
+                        target.unlink(missing_ok=True)
+                        private_create(target,persistence_credential(role,side))
             prepare_rotation("new","new")
             invoke("persistence-commit",106)
             wait(all_traffic,"signed rotated shared HTTPS TCP UDP")
             committed=exact_authorities()
             for role in role_dirs:
                 raw=(candidate/(role+"-authority.json")).read_bytes()
-                if committed[role]!=(raw,hashlib.sha256(raw).hexdigest().upper().encode()):
+                expected=(raw,hashlib.sha256(raw).hexdigest().upper().encode())
+                if split_credentials:expected+=((candidate/(role+"-credential")).read_bytes(),)
+                if committed[role]!=expected:
                     raise RuntimeError("Rotated authority differs from signed candidate")
             if binding_snapshot()!=baseline:raise RuntimeError("Rotation changed existing Redis bindings")
             print("ADC_LICENSED_REDIS_SIGNED_ROTATION_ASSIGNMENT_PASS",flush=True)
