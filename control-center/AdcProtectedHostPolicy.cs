@@ -41,6 +41,9 @@ internal sealed class AdcHostApproval
         FleetRolloutJournal.IsDigest(s.ManifestBytesSha256)&&FleetRolloutJournal.IsDigest(s.GatewayConfigSha256)&&
         FleetRolloutJournal.IsDigest(s.L4ConfigSha256) &&
         (s.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256)) &&
+        ((s.GatewayCredentialSha256 is null&&s.L4CredentialSha256 is null)||
+         (s.HasPersistence&&FleetRolloutJournal.IsDigest(s.GatewayCredentialSha256!)&&
+          FleetRolloutJournal.IsDigest(s.L4CredentialSha256!))) &&
         ((s.GatewayAuthoritySha256 is null&&s.L4AuthoritySha256 is null)||
          (s.HasPersistence&&s.GatewayListenerSettingsSha256 is not null&&
           FleetRolloutJournal.IsDigest(s.GatewayAuthoritySha256!)&&FleetRolloutJournal.IsDigest(s.L4AuthoritySha256!)));
@@ -215,8 +218,14 @@ internal sealed class AdcProtectedHostPolicy : IAdcDeploymentHostPolicy
             {
                 if(gatewayAuthority is null||l4Authority is null)
                     throw new InvalidDataException("Paired managed persistence settings required.");
-                AdcManagedPersistenceAuthority.RequireSupportedSettings("gateway",gatewayAuthority);
-                AdcManagedPersistenceAuthority.RequireSupportedSettings("l4",l4Authority);
+                if(bundle.Identity.GatewayCredentialSha256 is null)
+                {
+                    AdcManagedPersistenceAuthority.RequireSupportedSettings("gateway",gatewayAuthority);
+                    AdcManagedPersistenceAuthority.RequireSupportedSettings("l4",l4Authority);
+                }
+                // Credential-bearing bundles are verified against both pinned
+                // role settings in the bundle constructor and require the
+                // dedicated split rotation file adapter.
             }
             finally
             {

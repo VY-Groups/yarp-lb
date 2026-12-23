@@ -121,13 +121,13 @@ internal static class AdcManagedPersistenceAuthority
     // The importer may read back the exact file as administrator; the
     // traffic-engine Resolve entry point separately verifies the current SID.
     [SupportedOSPlatform("windows")]
-    internal static FileStream OpenWindowsCommissioned(string role,string path,bool pending=false)
+    internal static FileStream OpenWindowsCommissioned(string role,string path,bool pending=false,bool credential=false)
     {
         var directory = DirectoryFor(role);
-        if (!new[]{SettingsName,PinName}.Any(n=>string.Equals(Path.Combine(directory,n+(pending?".pair-pending":"")),path,StringComparison.OrdinalIgnoreCase)))
+        if (!new[]{SettingsName,PinName}.Concat(credential?new[]{RedisCredentialName}:Array.Empty<string>()).Any(n=>string.Equals(Path.Combine(directory,n+(pending?".pair-pending":"")),path,StringComparison.OrdinalIgnoreCase)))
             throw new InvalidDataException("Unexpected fixed persistence file.");
         CheckWindowsDirectories(role);
-        RequireNoUnjournaledCredential(directory);
+        if(!credential) RequireNoUnjournaledCredential(directory);
         var stream = PrivateKeyFileSecurity.OpenPrivateFileRead(path,"ADC role persistence authority",requireSingleLink:true);
         try
         {
@@ -138,7 +138,7 @@ internal static class AdcManagedPersistenceAuthority
         catch { stream.Dispose(); throw; }
     }
 
-    internal static (string? Path,string? Pin) Resolve(string role,string? path,string? pin)
+    internal static (string? Path,string? Pin) Resolve(string role,string? path,string? pin,bool allowCredential=false)
     {
         if (!OperatingSystem.IsLinux() && !OperatingSystem.IsWindows()) throw new PlatformNotSupportedException();
         if (path is not null || pin is not null)
@@ -182,11 +182,15 @@ internal static class AdcManagedPersistenceAuthority
         // interpret an unreadable directory as an unconfigured authority.
         var names = Directory.EnumerateFileSystemEntries(directory)
             .Select(Path.GetFileName).ToHashSet(OperatingSystem.IsWindows()?StringComparer.OrdinalIgnoreCase:StringComparer.Ordinal);
-        if(names.Contains(RedisCredentialName))
+        if(!allowCredential && names.Contains(RedisCredentialName))
             throw new InvalidDataException("Unjournaled managed Redis credential refused.");
         var hasSettings = names.Contains(SettingsName);
         var hasPin = names.Contains(PinName);
-        if (!hasSettings && !hasPin) return (null,null);
+        if (!hasSettings && !hasPin)
+        {
+            RequireNoUnjournaledCredential(directory);
+            return (null,null);
+        }
         if (!hasSettings || !hasPin)
             throw new InvalidDataException("Incomplete managed persistence authority.");
         var bytes = Read(role,Path.Combine(directory,PinName),64);
@@ -200,12 +204,12 @@ internal static class AdcManagedPersistenceAuthority
         finally { CryptographicOperations.ZeroMemory(bytes); }
     }
 
-    internal static byte[] Read(string role,string path,int max)
+    internal static byte[] Read(string role,string path,int max,bool allowCredential=false)
     {
         // Resolve already proved the dedicated role identity. Linux uses
         // descriptor-based group checks; Windows uses the fixed role DACL.
-        if(OperatingSystem.IsLinux())RequireNoUnjournaledCredential(DirectoryFor(role));
-        using var stream = OperatingSystem.IsWindows() ? OpenWindowsCommissioned(role,path)
+        if(OperatingSystem.IsLinux()&&!allowCredential)RequireNoUnjournaledCredential(DirectoryFor(role));
+        using var stream = OperatingSystem.IsWindows() ? OpenWindowsCommissioned(role,path,credential:allowCredential)
             : PrivateKeyFileSecurity.OpenLinuxManagedConfiguration(path,EffectiveGroup());
         if (stream.Length < 1 || stream.Length > max)
             throw new InvalidDataException("Managed persistence input size refused.");
@@ -215,6 +219,26 @@ internal static class AdcManagedPersistenceAuthority
             stream.ReadExactly(bytes);
             if (stream.ReadByte() != -1)
                 throw new InvalidDataException("Managed persistence input changed.");
+            return bytes;
+        }
+        catch { CryptographicOperations.ZeroMemory(bytes); throw; }
+    }
+
+    // Fixed role path only. Resolve must first establish the dedicated
+    // service identity. The caller verifies against the pinned settings.
+    internal static byte[] ReadCredential(string role)
+    {
+        var path=Path.Combine(DirectoryFor(role),RedisCredentialName);
+        using var stream=OperatingSystem.IsWindows()
+            ?OpenWindowsCommissioned(role,path,credential:true)
+            :PrivateKeyFileSecurity.OpenLinuxManagedConfiguration(path,EffectiveGroup());
+        if(stream.Length!=AdcRedisCredentialVerifier.CredentialBytes)
+            throw new InvalidDataException("Invalid managed credential size.");
+        var bytes=new byte[AdcRedisCredentialVerifier.CredentialBytes];
+        try
+        {
+            stream.ReadExactly(bytes);
+            if(stream.ReadByte()!=-1)throw new InvalidDataException("Managed credential changed.");
             return bytes;
         }
         catch { CryptographicOperations.ZeroMemory(bytes); throw; }

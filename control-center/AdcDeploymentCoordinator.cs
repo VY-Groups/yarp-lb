@@ -120,6 +120,8 @@ internal static class AdcDeploymentAuthorization
     private const string Purpose = "gatewaycore-adc-listener-deployment-v1";
     private const string EnrollmentPurpose = "gatewaycore-adc-persistence-history-enrollment-v1";
     private static string PurposeFor(AdcDeploymentBundle before,AdcDeploymentBundle after)=>
+        before.Identity.GatewayCredentialSha256 is not null || after.Identity.GatewayCredentialSha256 is not null
+            ?"gatewaycore-adc-persistence-split-rotation-v1":
         AdcDeploymentJournal.IsEnrollment(before.Identity,after.Identity)?EnrollmentPurpose:Purpose;
     private static bool ValidNode(string node) => node is not null &&
         Regex.IsMatch(node, @"\A[A-Za-z0-9_-]{1,64}\z");

@@ -204,6 +204,58 @@ internal static class AdcFileDeploymentRuntimeTests
                 File.ReadAllText(authorityPaths[3])==rotationAfter.Identity.L4AuthoritySha256,
                 "reopened coordinator compensates interrupted authority write from exact archive");
             Must(authoritySecurity.SequenceEqual(authorityPaths.Select(Security)),"interrupted rotation recovery preserves ACLs");
+
+            var splitDir=Path.Combine(dir,"split-journal");
+            if(OperatingSystem.IsWindows())WindowsStateProtection.CreateNewOfflinePrivateDirectory(splitDir);
+            else Directory.CreateDirectory(splitDir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+            var credentials=new[]{AdcRedisCredentialVerifier.Create(),AdcRedisCredentialVerifier.Create(),
+                AdcRedisCredentialVerifier.Create(),AdcRedisCredentialVerifier.Create()};
+            try
+            {
+                byte[] Settings(int i)=>JsonSerializer.SerializeToUtf8Bytes(new {
+                    redisCredentialSaltBase64=credentials[i].Salt,
+                    redisCredentialVerifierBase64=credentials[i].Verifier });
+                AdcDeploymentBundle Split(int i)=>new(before.PlanBytes(),before.GatewayBytes(),before.L4Bytes(),
+                    revision,before.GatewayListenerSettingsBytes(),Settings(i),Settings(i+1),
+                    credentials[i].Credential,credentials[i+1].Credential);
+                var first=Split(0);var second=Split(2);
+                var files=AdcPersistenceDeploymentFiles.PrivateFixture(splitDir,includeCredentials:true);
+                var paths=files.Paths;
+                Seed(paths[0],Settings(0));Seed(paths[1],Encoding.ASCII.GetBytes(first.Identity.GatewayAuthoritySha256!));
+                Seed(paths[2],Settings(1));Seed(paths[3],Encoding.ASCII.GetBytes(first.Identity.L4AuthoritySha256!));
+                Seed(paths[4],credentials[0].Credential);Seed(paths[5],credentials[1].Credential);
+                Seed(plan,first.PlanBytes());Seed(gateway,first.GatewayBytes());Seed(l4,first.L4Bytes());
+                Seed(settings,first.GatewayListenerSettingsBytes()!);
+                var splitJournal=new AdcDeploymentJournal(splitDir);
+                var splitRuntime=new AdcFileDeploymentRuntime(host,plan,gateway,l4,settings,persistence:files);
+                var splitCoordinator=new AdcDeploymentCoordinator(splitJournal,new AdcDeploymentBackupStore(splitDir),splitRuntime,"node",pinned);
+                const string splitId="rollout_5123456789ABCDEF01234567";
+                var splitGrant=AdcDeploymentAuthorization.Sign(key.ExportPkcs8PrivateKeyPem(),splitId,"node",first,second,1,
+                    DateTimeOffset.UtcNow.ToUnixTimeSeconds()+120);
+                host.FailGatewayOnce=true;
+                rejected=false;
+                try{splitCoordinator.Deploy(splitId,first,second,[],splitGrant);}
+                catch(InvalidOperationException){rejected=true;}
+                Must(rejected&&splitJournal.Read()?.Phase==Phase.RolledBack&&
+                    File.ReadAllBytes(paths[4]).SequenceEqual(credentials[0].Credential)&&
+                    File.ReadAllBytes(paths[5]).SequenceEqual(credentials[1].Credential),
+                    "signed credential rotation failure restores both role credentials");
+                const string interrupted="rollout_6123456789ABCDEF01234567";
+                splitJournal.Begin(interrupted,2,first.Plan,second.Plan,[],first.Identity,second.Identity);
+                new AdcDeploymentBackupStore(splitDir).Store(interrupted,2,first);
+                splitJournal.Advance(interrupted,2,Phase.Prepared,Phase.Applying);
+                Seed(paths[4],credentials[2].Credential);
+                var recovery=new AdcDeploymentCoordinator(new AdcDeploymentJournal(splitDir),
+                    new AdcDeploymentBackupStore(splitDir),splitRuntime,"node",pinned);
+                Must(recovery.Recover(interrupted,2).Phase==Phase.RolledBack&&
+                    File.ReadAllBytes(paths[4]).SequenceEqual(credentials[0].Credential)&&
+                    File.ReadAllBytes(paths[5]).SequenceEqual(credentials[1].Credential),
+                    "interrupted credential publication recovers original protected pair");
+            }
+            finally
+            {
+                foreach(var credential in credentials)CryptographicOperations.ZeroMemory(credential.Credential);
+            }
         }
         finally { Directory.Delete(root,true); }
     }

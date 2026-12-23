@@ -122,11 +122,9 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
 
     private void RequireSettings(AdcDeploymentBundle bundle)
     {
-        // The shipping file adapter currently publishes four authority files.
-        // Refuse credential-bearing bundles until it inventories and restores
-        // the protected sidecars under the same deployment fence.
-        if(bundle.Identity.GatewayCredentialSha256 is not null || bundle.Identity.L4CredentialSha256 is not null)
-            throw new InvalidDataException("Managed credential sidecar publication is unavailable.");
+        if((bundle.Identity.GatewayCredentialSha256 is not null)!=(persistence?.IncludesCredentials??false) ||
+           (bundle.Identity.L4CredentialSha256 is not null)!=(persistence?.IncludesCredentials??false))
+            throw new InvalidDataException("Credential inventory must match the commissioned deployment adapter.");
         if((persistence is not null)!=bundle.Identity.HasPersistence)
             throw new InvalidDataException("Persistence rotation requires an exact paired authority snapshot.");
         if((gatewayListenerSettings is null)!=(bundle.Identity.GatewayListenerSettingsSha256 is null))
@@ -134,16 +132,19 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
     }
     private AdcDeploymentBundle ReadActual()
     {
-        byte[]? gwAuthority=null,l4Authority=null;
+        byte[]? gwAuthority=null,l4Authority=null,gwCredential=null,l4Credential=null;
         if(persistence is not null)(gwAuthority,l4Authority)=persistence.Read();
+        if(persistence?.IncludesCredentials==true)(gwCredential,l4Credential)=persistence.ReadCredentials();
         try
         {
             return new(Read(plan,65536),Read(gateway,262144),Read(l4,262144),
                 host.ReadApprovedRevision(),gatewayListenerSettings is null?null:Read(gatewayListenerSettings,65536),
-                gwAuthority,l4Authority);
+                gwAuthority,l4Authority,gwCredential,l4Credential);
         }
         finally
         {
+            if(gwCredential is not null)CryptographicOperations.ZeroMemory(gwCredential);
+            if(l4Credential is not null)CryptographicOperations.ZeroMemory(l4Credential);
             if(gwAuthority is not null)CryptographicOperations.ZeroMemory(gwAuthority);
             if(l4Authority is not null)CryptographicOperations.ZeroMemory(l4Authority);
         }
@@ -215,6 +216,7 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
 internal sealed class AdcPersistenceDeploymentFiles
 {
     private readonly string[] paths;
+    internal bool IncludesCredentials=>paths.Length==6;
     private readonly Func<int,FileStream> open;
     internal IReadOnlyList<string> Paths=>Array.AsReadOnly(paths);
     private AdcPersistenceDeploymentFiles(string[] paths,Func<int,FileStream> open)
@@ -235,15 +237,18 @@ internal sealed class AdcPersistenceDeploymentFiles
         }
         return present;
     }
-    internal static AdcPersistenceDeploymentFiles Commissioned()
+    internal static AdcPersistenceDeploymentFiles Commissioned(bool includeCredentials=false)
     {
         var paths=CommissionedPaths();
+        if(includeCredentials)
+            paths=paths.Concat(new[]{"gateway","l4"}.Select(role=>Path.Combine(
+                AdcManagedPersistenceAuthority.DirectoryFor(role),AdcManagedPersistenceAuthority.RedisCredentialName))).ToArray();
         FileStream Open(int i)
         {
-            var role=i<2?"gateway":"l4";
-            if(OperatingSystem.IsWindows())return AdcManagedPersistenceAuthority.OpenWindowsCommissioned(role,paths[i]);
+            var role=i is 0 or 1 or 4?"gateway":"l4";
+            if(OperatingSystem.IsWindows())return AdcManagedPersistenceAuthority.OpenWindowsCommissioned(role,paths[i],credential:includeCredentials);
             if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
-            AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(AdcManagedPersistenceAuthority.DirectoryFor(role));
+            if(!includeCredentials) AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(AdcManagedPersistenceAuthority.DirectoryFor(role));
             var account=role=="gateway"?"gateway-gateway":"gateway-l4";
             var group=uint.Parse(AdcNativeServiceControl.Run("/usr/bin/id",["-g","--",account],
                 TimeSpan.FromSeconds(5)).Trim(),System.Globalization.CultureInfo.InvariantCulture);
@@ -253,10 +258,12 @@ internal sealed class AdcPersistenceDeploymentFiles
     }
     // No caller-selectable shipping paths. The in-process acceptance fixture
     // uses temporary private files to inject exact partial-write failures.
-    internal static AdcPersistenceDeploymentFiles PrivateFixture(string directory)
+    internal static AdcPersistenceDeploymentFiles PrivateFixture(string directory,bool includeCredentials=false)
     {
         var paths=new[]{"gw-authority.json","gw-authority.sha256","l4-authority.json","l4-authority.sha256"}
             .Select(n=>Path.Combine(directory,n)).ToArray();
+        if(includeCredentials)paths=paths.Concat(new[]{"gw-credential","l4-credential"}
+            .Select(n=>Path.Combine(directory,n))).ToArray();
         FileStream Open(int i)
         {
             if(OperatingSystem.IsWindows())WindowsStateProtection.ValidateOfflineKeyRingDirectory(directory);
@@ -306,6 +313,13 @@ internal sealed class AdcPersistenceDeploymentFiles
         try{return(gateway,ReadRole(2));}
         catch{CryptographicOperations.ZeroMemory(gateway);throw;}
     }
+    internal (byte[] Gateway,byte[] L4) ReadCredentials()
+    {
+        if(!IncludesCredentials)throw new InvalidDataException("Credential inventory unavailable.");
+        var gateway=ReadFile(4,AdcRedisCredentialVerifier.CredentialBytes);
+        try{return(gateway,ReadFile(5,AdcRedisCredentialVerifier.CredentialBytes));}
+        catch{CryptographicOperations.ZeroMemory(gateway);throw;}
+    }
     internal void Replace(AdcDeploymentBundle bundle,Action requireStopped)
     {
         var gateway=bundle.GatewayAuthorityBytes();
@@ -328,6 +342,21 @@ internal sealed class AdcPersistenceDeploymentFiles
                         throw new InvalidDataException("Authority replacement readback differs.");
                 }
                 finally{CryptographicOperations.ZeroMemory(observed);}
+            }
+            if(IncludesCredentials)
+            {
+                var gc=bundle.GatewayCredentialBytes();
+                var lc=bundle.L4CredentialBytes();
+                try
+                {
+                    if(gc is null||lc is null)throw new InvalidDataException("Paired credentials required.");
+                    ReplaceFile(4,gc);ReplaceFile(5,lc);
+                }
+                finally
+                {
+                    if(gc is not null)CryptographicOperations.ZeroMemory(gc);
+                    if(lc is not null)CryptographicOperations.ZeroMemory(lc);
+                }
             }
             ReplaceFile(0,gateway);ReplaceFile(1,Encoding.ASCII.GetBytes(bundle.Identity.GatewayAuthoritySha256!));
             ReplaceFile(2,l4);ReplaceFile(3,Encoding.ASCII.GetBytes(bundle.Identity.L4AuthoritySha256!));

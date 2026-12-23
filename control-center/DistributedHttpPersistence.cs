@@ -20,6 +20,8 @@ internal sealed class DistributedHttpPersistence : IDisposable
         public string? ClusterSha256 { get; set; }
         public string? FleetScope { get; set; }
         public string? Redis { get; set; }
+        public string? RedisCredentialSaltBase64 { get; set; }
+        public string? RedisCredentialVerifierBase64 { get; set; }
         public string? HmacKeyBase64 { get; set; }
         public int Capacity { get; set; }
         public int LifetimeMinutes { get; set; }
@@ -58,14 +60,14 @@ internal sealed class DistributedHttpPersistence : IDisposable
 
     internal static DistributedHttpPersistence? FromFile(string? path, string? pin, bool managedNative = false)
     {
-        if (managedNative) (path,pin) = AdcManagedPersistenceAuthority.Resolve("gateway",path,pin);
+        if (managedNative) (path,pin) = AdcManagedPersistenceAuthority.Resolve("gateway",path,pin,allowCredential:true);
         if (path is null && pin is null) return null;
         if (path is null || !Digest(pin)) throw new InvalidOperationException("Persistence requires a private file and independent digest.");
         byte[]? bytes = null, key = null;
         ConnectionMultiplexer? redis = null;
         try
         {
-            bytes = managedNative ? AdcManagedPersistenceAuthority.Read("gateway",path,16384)
+            bytes = managedNative ? AdcManagedPersistenceAuthority.Read("gateway",path,16384,allowCredential:true)
                 : OperatingSystem.IsLinux()
                     ? GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"HTTP persistence settings",16384,requireSingleLink:true)
                     : EnterpriseOidcPolicy.ReadPrivate(path, 16384);
@@ -83,8 +85,22 @@ internal sealed class DistributedHttpPersistence : IDisposable
             key = Convert.FromBase64String(options.HmacKeyBase64);
             if (key.Length != 32) throw new InvalidDataException();
             var config = ConfigurationOptions.Parse(options.Redis);
-            if (!config.Ssl || config.EndPoints.Count != 1 || !string.IsNullOrEmpty(config.ServiceName) ||
-                string.IsNullOrEmpty(config.Password)) throw new InvalidDataException();
+            if (!config.Ssl || config.EndPoints.Count != 1 || !string.IsNullOrEmpty(config.ServiceName))
+                throw new InvalidDataException();
+            if(options.RedisCredentialSaltBase64 is null && options.RedisCredentialVerifierBase64 is null)
+            {
+                if(managedNative) AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(
+                    AdcManagedPersistenceAuthority.DirectoryFor("gateway"));
+                if(string.IsNullOrEmpty(config.Password))throw new InvalidDataException();
+            }
+            else
+            {
+                if(!managedNative || !string.IsNullOrEmpty(config.Password))throw new InvalidDataException();
+                var verifier=AdcRedisCredentialVerifier.Parse(options.RedisCredentialSaltBase64,options.RedisCredentialVerifierBase64);
+                var credential=AdcManagedPersistenceAuthority.ReadCredential("gateway");
+                try { verifier.Verify(credential); config.Password=Encoding.ASCII.GetString(credential); }
+                finally { CryptographicOperations.ZeroMemory(credential); }
+            }
             config.AbortOnConnectFail = true;
             config.ConnectTimeout = config.SyncTimeout = config.AsyncTimeout = 3000;
             config.BacklogPolicy = BacklogPolicy.FailFast;

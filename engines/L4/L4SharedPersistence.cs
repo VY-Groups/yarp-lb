@@ -113,7 +113,7 @@ internal sealed class L4SharedPersistence : IDisposable
 
     internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config, bool managedNative = false)
     {
-        if (managedNative) (path,pin) = AdcManagedPersistenceAuthority.Resolve("l4",path,pin);
+        if (managedNative) (path,pin) = AdcManagedPersistenceAuthority.Resolve("l4",path,pin,allowCredential:true);
         var required = config.Tcp.Concat(config.Udp).Where(l => l.RequireSharedPersistence)
             .Select(l => l.Name).ToHashSet(StringComparer.Ordinal);
         if (path is null && pin is null && required.Count == 0) return null;
@@ -123,7 +123,7 @@ internal sealed class L4SharedPersistence : IDisposable
         try
         {
             if (OperatingSystem.IsWindows() && !managedNative) CheckWindows(path);
-            bytes = managedNative ? AdcManagedPersistenceAuthority.Read("l4",path,16384)
+            bytes = managedNative ? AdcManagedPersistenceAuthority.Read("l4",path,16384,allowCredential:true)
                 : PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
             if (Convert.ToHexString(SHA256.HashData(bytes)) != pin ||
                 !StrictJsonPropertyNames.HasNoDuplicates(bytes)) throw new InvalidDataException();
@@ -154,12 +154,21 @@ internal sealed class L4SharedPersistence : IDisposable
             var settings = ConfigurationOptions.Parse(options.Redis);
             if (!settings.Ssl || settings.EndPoints.Count != 1 || !string.IsNullOrEmpty(settings.ServiceName))
                 throw new InvalidDataException();
-            // A managed transaction inventories only its signed authority files.
-            // Refuse an unjournaled sidecar in that mode until its lifecycle is
-            // explicitly commissioned, rotated and recovered by the controller.
-            if (managedNative && (options.RedisCredentialSaltBase64 is not null ||
-                options.RedisCredentialVerifierBase64 is not null)) throw new InvalidDataException();
-            BindRedisCredential(options, settings, path);
+            if(managedNative && (options.RedisCredentialSaltBase64 is not null ||
+                options.RedisCredentialVerifierBase64 is not null))
+            {
+                if(!string.IsNullOrEmpty(settings.Password))throw new InvalidDataException();
+                var verifier=AdcRedisCredentialVerifier.Parse(options.RedisCredentialSaltBase64,options.RedisCredentialVerifierBase64);
+                var credential=AdcManagedPersistenceAuthority.ReadCredential("l4");
+                try { verifier.Verify(credential); settings.Password=Encoding.ASCII.GetString(credential); }
+                finally { CryptographicOperations.ZeroMemory(credential); }
+            }
+            else
+            {
+                if(managedNative) AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(
+                    AdcManagedPersistenceAuthority.DirectoryFor("l4"));
+                BindRedisCredential(options, settings, path);
+            }
             settings.AbortOnConnectFail = true;
             settings.ConnectTimeout = 3000;
             settings.AsyncTimeout = settings.SyncTimeout = 1000;

@@ -14,7 +14,7 @@ internal static class AdcShippingOperator
 {
     internal sealed record PinnedFile(string Path,string Sha256);
     internal sealed record BundleFiles(string Manifest,string Gateway,string L4,string ListenerSettings);
-    internal sealed record PersistenceCandidateFiles(string Gateway,string L4);
+    internal sealed record PersistenceCandidateFiles(string Gateway,string L4,string? GatewayCredential=null,string? L4Credential=null);
     internal sealed record ManagementFiles(PinnedFile ClientCertificate,PinnedFile ClientKey,
         PinnedFile Root,string ServerSha256,string SessionFile,PinnedFile? InitialCredentials=null);
     internal sealed record Session(string SessionToken,string PrivacyToken);
@@ -62,11 +62,11 @@ internal static class AdcShippingOperator
         finally{CryptographicOperations.ZeroMemory(bytes);}
     }
     private static AdcDeploymentBundle Bundle(BundleFiles f,string revision,AdcProvisionedActiveStorage? active=null,
-        byte[]? gatewayAuthority=null,byte[]? l4Authority=null)
+        byte[]? gatewayAuthority=null,byte[]? l4Authority=null,byte[]? gatewayCredential=null,byte[]? l4Credential=null)
     {
         byte[] Load(string path,int limit)=>active is null?Read(path,limit):active.Read(path,limit);
         return new(Load(f.Manifest,65536),Load(f.Gateway,262144),Load(f.L4,262144),revision,
-            Load(f.ListenerSettings,65536),gatewayAuthority,l4Authority);
+            Load(f.ListenerSettings,65536),gatewayAuthority,l4Authority,gatewayCredential,l4Credential);
     }
 
     private static X509Certificate2 Root(PinnedFile file,List<X509Certificate2> owned)
@@ -462,7 +462,7 @@ internal static class AdcShippingOperator
             args[1] is not ("activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot")):
             authorityUpgrade?(!requireProvisioned||cfg.Persistence is null||
                 args[1] is not ("prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot")):
-            rotation?(!requireProvisioned||cfg.Purpose is not ("persistence-rotation" or "persistence-enrollment")||cfg.Persistence is null||
+            rotation?(!requireProvisioned||cfg.Purpose is not ("persistence-rotation" or "persistence-enrollment" or "persistence-split-rotation")||cfg.Persistence is null||
             args[1] is not ("deploy" or "recover")):cfg.Persistence is not null)
             throw new InvalidDataException("Dedicated licensed authority operation policy required.");
         var upgrade=args[1] is "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot";
@@ -512,16 +512,22 @@ internal static class AdcShippingOperator
         }
         if(activation)AdcInitialTiming.Mark("validate-host-layout");
         if(boot)AdcInitialTiming.Mark("boot-policy-layout");
-        var persistence=boundAuthority?AdcPersistenceDeploymentFiles.Commissioned():null;
+        var splitRotation=rotation && cfg.Purpose=="persistence-split-rotation";
+        if(splitRotation && (cfg.Persistence!.GatewayCredential is null || cfg.Persistence.L4Credential is null))
+            throw new InvalidDataException("Paired protected candidate credentials required.");
+        if(!splitRotation && cfg.Persistence is { } pf && (pf.GatewayCredential is not null || pf.L4Credential is not null))
+            throw new InvalidDataException("Credential inputs require dedicated split rotation.");
+        var persistence=boundAuthority?AdcPersistenceDeploymentFiles.Commissioned(splitRotation):null;
         var activePaths=Paths(cfg.Active);
         var candidatePaths=Paths(cfg.Candidate);
         if(boundAuthority)
         {
             activePaths=activePaths.Concat(persistence!.Paths).ToArray();
             candidatePaths=candidatePaths.Concat(new[]{cfg.Persistence!.Gateway,cfg.Persistence.L4}).ToArray();
+            if(splitRotation)candidatePaths=candidatePaths.Concat(new[]{cfg.Persistence.GatewayCredential!,cfg.Persistence.L4Credential!}).ToArray();
         }
         AdcHostPathLayout.Validate(activePaths,candidatePaths,inputs,
-            [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory],boundAuthority);
+            [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory],boundAuthority,splitRotation);
         var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256,allowPersistence:boundAuthority,allowEnrollment:enrollment);
         var approved=approval.Read();
         if(approved.Schema!=(enrollment?5:boundAuthority?4:3)||approved.Node!=cfg.Node)
@@ -654,19 +660,27 @@ internal static class AdcShippingOperator
                 var source=current?cfg.Active:cfg.Candidate;
                 var storage=current?provisioned:null;
                 if(persistence is null)return Bundle(source,approved.ApprovedRevision,storage);
-                byte[]? gw=null,l4Bytes=null;
+                byte[]? gw=null,l4Bytes=null,gc=null,lc=null;
                 try
                 {
+                    if(current && splitRotation)(gc,lc)=persistence.ReadCredentials();
+                    if(!current && splitRotation)
+                    {
+                        gc=Read(cfg.Persistence!.GatewayCredential!,64);
+                        lc=Read(cfg.Persistence.L4Credential!,64);
+                    }
                     if(current)(gw,l4Bytes)=persistence.Read();
                     else
                     {
                         gw=Read(cfg.Persistence!.Gateway,16384);
                         l4Bytes=Read(cfg.Persistence.L4,16384);
                     }
-                    return Bundle(source,approved.ApprovedRevision,storage,gw,l4Bytes);
+                    return Bundle(source,approved.ApprovedRevision,storage,gw,l4Bytes,gc,lc);
                 }
                 finally
                 {
+                    if(gc is not null)CryptographicOperations.ZeroMemory(gc);
+                    if(lc is not null)CryptographicOperations.ZeroMemory(lc);
                     if(gw is not null)CryptographicOperations.ZeroMemory(gw);
                     if(l4Bytes is not null)CryptographicOperations.ZeroMemory(l4Bytes);
                 }
