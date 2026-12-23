@@ -13,6 +13,9 @@ internal sealed class AdcDeploymentBundle
 {
     private readonly byte[] planBytes, gatewayBytes, l4Bytes;
     private readonly byte[]? gatewayListenerSettingsBytes, gatewayAuthorityBytes, l4AuthorityBytes;
+    private readonly byte[]? gatewayCredentialBytes, l4CredentialBytes;
+    internal byte[]? GatewayCredentialBytes()=>gatewayCredentialBytes?.ToArray();
+    internal byte[]? L4CredentialBytes()=>l4CredentialBytes?.ToArray();
     internal AdcListenerPlan Plan { get; }
     internal Snapshot Identity { get; }
     internal byte[] PlanBytes() => (byte[])planBytes.Clone();
@@ -30,7 +33,8 @@ internal sealed class AdcDeploymentBundle
     private static string Digest(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes));
 
     internal AdcDeploymentBundle(byte[] plan, byte[] gateway, byte[] l4, string approvedRevision,
-        byte[]? gatewayListenerSettings = null, byte[]? gatewayAuthority = null, byte[]? l4Authority = null)
+        byte[]? gatewayListenerSettings = null, byte[]? gatewayAuthority = null, byte[]? l4Authority = null,
+        byte[]? gatewayCredential = null, byte[]? l4Credential = null)
     {
         planBytes = Copy(plan, 65536);
         gatewayBytes = Copy(gateway, 262144);
@@ -53,6 +57,38 @@ internal sealed class AdcDeploymentBundle
         }
         gatewayAuthorityBytes=Authority(gatewayAuthority);
         l4AuthorityBytes=Authority(l4Authority);
+        if ((gatewayCredential is null)!=(l4Credential is null) ||
+            (gatewayCredential is not null && gatewayAuthorityBytes is null))
+            throw new InvalidDataException("Both credential roles and authorities are required.");
+        byte[]? Credential(byte[]? input,byte[]? authority)
+        {
+            if(input is null)return null;
+            var copy=Copy(input,AdcRedisCredentialVerifier.CredentialBytes);
+            try
+            {
+                using var doc=JsonDocument.Parse(authority!);
+                var root=doc.RootElement;
+                var verifier=AdcRedisCredentialVerifier.Parse(
+                    root.GetProperty("redisCredentialSaltBase64").GetString(),
+                    root.GetProperty("redisCredentialVerifierBase64").GetString());
+                verifier.Verify(copy);
+                return copy;
+            }
+            catch
+            {
+                CryptographicOperations.ZeroMemory(copy);
+                throw new InvalidDataException("Credential does not match its pinned role authority.");
+            }
+        }
+        gatewayCredentialBytes=Credential(gatewayCredential,gatewayAuthorityBytes);
+        l4CredentialBytes=Credential(l4Credential,l4AuthorityBytes);
+        if(gatewayCredentialBytes is not null && l4CredentialBytes is not null &&
+            CryptographicOperations.FixedTimeEquals(gatewayCredentialBytes,l4CredentialBytes))
+        {
+            CryptographicOperations.ZeroMemory(gatewayCredentialBytes);
+            CryptographicOperations.ZeroMemory(l4CredentialBytes);
+            throw new InvalidDataException("Independent role credentials are required.");
+        }
         if(gatewayListenerSettingsBytes is not null && JsonNode.Parse(gatewayListenerSettingsBytes) is not JsonObject)
             throw new InvalidDataException("Gateway listener settings must be a JSON object.");
         if (!FleetRolloutJournal.IsDigest(approvedRevision))
@@ -67,7 +103,9 @@ internal sealed class AdcDeploymentBundle
         Identity = new Snapshot(Plan.Fingerprint(), Digest(gatewayBytes), Digest(l4Bytes), approvedRevision, Digest(planBytes),
             gatewayListenerSettingsBytes is null ? null : Digest(gatewayListenerSettingsBytes),
             gatewayAuthorityBytes is null?null:Digest(gatewayAuthorityBytes),
-            l4AuthorityBytes is null?null:Digest(l4AuthorityBytes));
+            l4AuthorityBytes is null?null:Digest(l4AuthorityBytes),
+            gatewayCredentialBytes is null?null:Digest(gatewayCredentialBytes),
+            l4CredentialBytes is null?null:Digest(l4CredentialBytes));
     }
 }
 

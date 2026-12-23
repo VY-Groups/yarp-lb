@@ -16,7 +16,9 @@ internal sealed class AdcDeploymentJournal
         string L4ConfigSha256, string ApprovedRevision, string ManifestBytesSha256,
         string? GatewayListenerSettingsSha256 = null,
         [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? GatewayAuthoritySha256 = null,
-        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? L4AuthoritySha256 = null)
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? L4AuthoritySha256 = null,
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? GatewayCredentialSha256 = null,
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string? L4CredentialSha256 = null)
     {
         [JsonIgnore] public bool HasPersistence => GatewayAuthoritySha256 is not null && L4AuthoritySha256 is not null;
     }
@@ -129,6 +131,9 @@ internal sealed class AdcDeploymentJournal
         FleetRolloutJournal.IsDigest(value.L4ConfigSha256) && FleetRolloutJournal.IsDigest(value.ApprovedRevision) &&
         FleetRolloutJournal.IsDigest(value.ManifestBytesSha256) &&
         (value.GatewayListenerSettingsSha256 is null || FleetRolloutJournal.IsDigest(value.GatewayListenerSettingsSha256)) &&
+        ((value.GatewayCredentialSha256 is null && value.L4CredentialSha256 is null) ||
+         (value.HasPersistence && FleetRolloutJournal.IsDigest(value.GatewayCredentialSha256!) &&
+          FleetRolloutJournal.IsDigest(value.L4CredentialSha256!))) &&
         ((value.GatewayAuthoritySha256 is null && value.L4AuthoritySha256 is null) ||
          (value.GatewayListenerSettingsSha256 is not null && value.HasPersistence &&
           FleetRolloutJournal.IsDigest(value.GatewayAuthoritySha256!) &&
@@ -145,7 +150,9 @@ internal sealed class AdcDeploymentJournal
          (before.GatewayConfigSha256 != after.GatewayConfigSha256 ||
           before.L4ConfigSha256 != after.L4ConfigSha256 ||
           before.GatewayAuthoritySha256 != after.GatewayAuthoritySha256 ||
-          before.L4AuthoritySha256 != after.L4AuthoritySha256)));
+          before.L4AuthoritySha256 != after.L4AuthoritySha256 ||
+          before.GatewayCredentialSha256 != after.GatewayCredentialSha256 ||
+          before.L4CredentialSha256 != after.L4CredentialSha256)));
     // Enrollment only attests an already-running authority-bearing baseline.
     // It cannot change any routing bytes or replace an existing authority.
     internal static bool IsEnrollment(Snapshot before,Snapshot after) =>

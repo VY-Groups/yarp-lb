@@ -122,6 +122,11 @@ internal sealed class AdcFileDeploymentRuntime : IAdcDeploymentRuntime
 
     private void RequireSettings(AdcDeploymentBundle bundle)
     {
+        // The shipping file adapter currently publishes four authority files.
+        // Refuse credential-bearing bundles until it inventories and restores
+        // the protected sidecars under the same deployment fence.
+        if(bundle.Identity.GatewayCredentialSha256 is not null || bundle.Identity.L4CredentialSha256 is not null)
+            throw new InvalidDataException("Managed credential sidecar publication is unavailable.");
         if((persistence is not null)!=bundle.Identity.HasPersistence)
             throw new InvalidDataException("Persistence rotation requires an exact paired authority snapshot.");
         if((gatewayListenerSettings is null)!=(bundle.Identity.GatewayListenerSettingsSha256 is null))

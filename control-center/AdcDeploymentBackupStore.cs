@@ -16,7 +16,9 @@ internal sealed class AdcDeploymentBackupStore
     private sealed record Archive(int Schema, string Transaction, long Sequence,
         string ApprovedRevision, byte[] Plan, byte[] Gateway, byte[] L4, byte[]? GatewayListenerSettings = null,
         [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] byte[]? GatewayAuthority = null,
-        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] byte[]? L4Authority = null);
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] byte[]? L4Authority = null,
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] byte[]? GatewayCredential = null,
+        [property:JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] byte[]? L4Credential = null);
     private static int SchemaFor(AdcDeploymentJournal.Snapshot snapshot)=>AdcDeploymentJournal.SchemaFor(snapshot)-1;
     private readonly string directory;
 
@@ -47,15 +49,19 @@ internal sealed class AdcDeploymentBackupStore
         var path = PathFor(transaction,sequence);
         var gatewayAuthority=bundle.GatewayAuthorityBytes();
         var l4Authority=bundle.L4AuthorityBytes();
+        var gatewayCredential=bundle.GatewayCredentialBytes();
+        var l4Credential=bundle.L4CredentialBytes();
         byte[] bytes;
         try
         {
             bytes = JsonSerializer.SerializeToUtf8Bytes(new Archive(SchemaFor(bundle.Identity),transaction,sequence,
                 bundle.Identity.ApprovedRevision,bundle.PlanBytes(),bundle.GatewayBytes(),bundle.L4Bytes(),bundle.GatewayListenerSettingsBytes(),
-                gatewayAuthority,l4Authority),Json);
+                gatewayAuthority,l4Authority,gatewayCredential,l4Credential),Json);
         }
         finally
         {
+            if(gatewayCredential is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(gatewayCredential);
+            if(l4Credential is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(l4Credential);
             if(gatewayAuthority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(gatewayAuthority);
             if(l4Authority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(l4Authority);
         }
@@ -100,13 +106,15 @@ internal sealed class AdcDeploymentBackupStore
                    row.ApprovedRevision!=expected.ApprovedRevision)
                     throw new InvalidDataException("Rollback archive transaction or revision mismatch.");
                 var bundle=new AdcDeploymentBundle(row.Plan,row.Gateway,row.L4,row.ApprovedRevision,row.GatewayListenerSettings,
-                    row.GatewayAuthority,row.L4Authority);
+                    row.GatewayAuthority,row.L4Authority,row.GatewayCredential,row.L4Credential);
                 if (bundle.Identity!=expected)
                     throw new InvalidDataException("Rollback archive exact-byte identity mismatch.");
                 return bundle;
             }
             finally
             {
+                if(row.GatewayCredential is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(row.GatewayCredential);
+                if(row.L4Credential is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(row.L4Credential);
                 if(row.GatewayAuthority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(row.GatewayAuthority);
                 if(row.L4Authority is not null)System.Security.Cryptography.CryptographicOperations.ZeroMemory(row.L4Authority);
             }
