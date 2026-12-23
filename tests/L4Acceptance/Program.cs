@@ -862,6 +862,39 @@ async Task ValidatePriorityFailover()
             }
             throw new TimeoutException("Priority health transition missing");
         }
+        // The failover assertion requires a healthy destination, not merely
+        // two unhealthy primaries. A slow Windows probe can transiently
+        // mark the backup unhealthy during the same transition. Observe the
+        // complete pool for a full probe interval before sending application
+        // traffic; never retry or replay an application datagram.
+        async Task WaitForStableBackup()
+        {
+            var elapsed = Stopwatch.StartNew();
+            TimeSpan? stableSince = null;
+            bool Matches(string protocol, int port, bool expected) =>
+                observed.TryGetValue(protocol + ":127.0.0.1:" + port, out var actual) &&
+                actual == expected;
+            while (elapsed.Elapsed < TimeSpan.FromSeconds(12))
+            {
+                if (child.HasExited)
+                    throw new InvalidOperationException("Priority engine exited before backup readiness");
+                for (var i = 0; i < udpWorkers.Length; i++)
+                    if (udpWorkers[i].IsCompleted)
+                        throw new InvalidOperationException("Priority UDP backend stopped before backup readiness", udpWorkers[i].Exception);
+                var ready = Enumerable.Range(0, 3).All(i =>
+                    Matches("L4_TCP_HEALTH", tcpBase + i, i == 2) &&
+                    Matches("L4_UDP_HEALTH", udpBase + i, i == 2));
+                if (ready)
+                {
+                    stableSince ??= elapsed.Elapsed;
+                    if (elapsed.Elapsed - stableSince.Value >= TimeSpan.FromMilliseconds(1250))
+                        return;
+                }
+                else stableSince = null;
+                await Task.Delay(50, lifetime.Token);
+            }
+            throw new TimeoutException("Priority backup never became stably healthy with both primaries down");
+        }
         async Task<string> NewUdp(string message)
         {
             var freshClient=new UdpClient(AddressFamily.InterNetwork);
@@ -887,6 +920,7 @@ async Task ValidatePriorityFailover()
         Assert(await TcpRoundTrip("survivor",tcpPort)=="B|survivor" &&
             await NewUdp("survivor")=="B|survivor","remaining healthy primary retains priority");
         await StopTcp(1); Volatile.Write(ref udpHealth[1],0); await Health(1,false);
+        await WaitForStableBackup();
         {
             using var heldTcp=new TcpClient(AddressFamily.InterNetwork);
             var heldUdp=new UdpClient(AddressFamily.InterNetwork);
