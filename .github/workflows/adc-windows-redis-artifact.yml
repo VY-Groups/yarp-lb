@@ -1,0 +1,101 @@
+name: ADC Windows Redis TLS artifact intake
+on:
+  pull_request:
+    paths:
+      - 'tests/AdcNative/windows_redis_package.py'
+      - 'tests/AdcNative/test_windows_redis_package.py'
+      - 'tests/AdcNative/windows_redis_fixture.py'
+      - '.github/workflows/adc-windows-redis-artifact.yml'
+  workflow_dispatch:
+    inputs:
+      reviewed_asset_id:
+        description: 'Same-repository release asset ID of independently reviewed flat ZIP'
+        required: true
+        type: string
+      reviewed_archive_sha256:
+        description: 'Independently verified uppercase SHA256 of reviewed ZIP'
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  inventory-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Exercise strict inventory and refusal cases (synthetic bytes only)
+        working-directory: tests/AdcNative
+        run: python -m unittest -v test_windows_redis_package.py
+  intake:
+    if: github.event_name == 'workflow_dispatch'
+    needs: inventory-regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Download only the reviewed same-repository release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET_ID: ${{ inputs.reviewed_asset_id }}
+          ARCHIVE_PIN: ${{ inputs.reviewed_archive_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$ASSET_ID" =~ ^[1-9][0-9]{0,19}$ && "$ARCHIVE_PIN" =~ ^[0-9A-F]{64}$ ]]
+          umask 077
+          endpoint="repos/$GITHUB_REPOSITORY/releases/assets/$ASSET_ID"
+          timeout 60s gh api "$endpoint" > "$RUNNER_TEMP/adc-redis-asset.json"
+          PYTHONPATH=tests/AdcNative python - <<'PY'
+          import json, os
+          from pathlib import Path
+          from windows_redis_package import MAX_ARCHIVE_BYTES
+          metadata = json.loads((Path(os.environ["RUNNER_TEMP"]) / "adc-redis-asset.json").read_text())
+          if (str(metadata.get("id")) != os.environ["ASSET_ID"]
+              or metadata.get("state") != "uploaded"
+              or not metadata.get("name", "").lower().endswith(".zip")
+              or not 1 <= metadata.get("size", 0) <= MAX_ARCHIVE_BYTES):
+              raise SystemExit("Reviewed ZIP release asset required")
+          PY
+          timeout 120s gh api "$endpoint" -H 'Accept: application/octet-stream' > "$RUNNER_TEMP/adc-redis-reviewed.zip"
+      - name: Verify archive and create deterministic inventory without executing binaries
+        shell: bash
+        env:
+          ASSET_ID: ${{ inputs.reviewed_asset_id }}
+          ARCHIVE_PIN: ${{ inputs.reviewed_archive_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          manifest_pin="$(python tests/AdcNative/windows_redis_package.py \
+            --archive "$RUNNER_TEMP/adc-redis-reviewed.zip" \
+            --archive-sha256 "$ARCHIVE_PIN" \
+            --destination "$RUNNER_TEMP/adc-windows-redis-tls")"
+          [[ "$manifest_pin" =~ ^[0-9A-F]{64}$ ]]
+          {
+            printf '## Windows Redis test artifact intake\n\n'
+            printf -- '- Intake run ID: `%s`\n' "$GITHUB_RUN_ID"
+            printf -- '- Source release asset ID: `%s`\n' "$ASSET_ID"
+            printf -- '- Verified archive SHA256: `%s`\n' "$ARCHIVE_PIN"
+            printf -- '- Candidate inventory SHA256: `%s`\n' "$manifest_pin"
+            printf '\nIndependent inventory review and pin are still required before executing the Windows licensed acceptance workflows. This job does not execute Redis or certify platform acceptance.\n'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adc-windows-redis-tls
+          path: ${{ runner.temp }}/adc-windows-redis-tls/
+          if-no-files-found: error
+          retention-days: 7
