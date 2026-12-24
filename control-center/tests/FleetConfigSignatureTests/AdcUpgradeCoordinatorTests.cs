@@ -169,6 +169,17 @@ internal static class AdcUpgradeCoordinatorTests
                 "paired committed upgrade changed boot proof");
             runtime.Configuration=pairedAfter with {GatewayAuthoritySha256=D('6')};
             Refused(()=>coordinator.VerifyAfterReboot());
+            var splitBefore=pairedBefore with {GatewayCredentialSha256=D('1'),L4CredentialSha256=D('2')};
+            var splitAfter=pairedAfter with {GatewayCredentialSha256=D('1'),L4CredentialSha256=D('2')};
+            AdcUpgradeCoordinator.RequireStablePersistence(splitBefore,splitAfter);
+            foreach(var invalid in new[]{
+                splitAfter with {GatewayCredentialSha256=null},
+                splitAfter with {L4CredentialSha256=D('3')},
+                splitAfter with {GatewayCredentialSha256="invalid"},
+                pairedAfter})
+                Refused(()=>AdcUpgradeCoordinator.RequireStablePersistence(splitBefore,invalid));
+            Refused(()=>AdcUpgradeCoordinator.RequireStablePersistence(pairedBefore,splitAfter));
+            Refused(()=>AdcUpgradeCoordinator.RequireStablePersistence(before with {GatewayCredentialSha256=D('1')},after));
             // Real private archive and authority file adapter with a
             // simulated binary exchange/service lifecycle. Corrupt the
             // first pin during application and prove compensation uses
@@ -183,15 +194,20 @@ internal static class AdcUpgradeCoordinatorTests
             var plan=System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new AdcListenerPlan.Document(1,rows),
                 new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
             var l4=Bytes("{\"Tcp\":[{\"Name\":\"tcp\",\"ListenHost\":\"127.0.0.1\",\"ListenPort\":19000}],\"Udp\":[]}");
-            var gwAuthority=Bytes("{\"fixture\":\"gateway\"}");var l4Authority=Bytes("{\"fixture\":\"l4\"}");
+            var gatewaySecret=AdcRedisCredentialVerifier.Create();
+            var l4Secret=AdcRedisCredentialVerifier.Create();
+            byte[] Authority((byte[] Credential,string Salt,string Verifier) secret)=>
+                System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new {
+                    redisCredentialSaltBase64=secret.Salt,redisCredentialVerifierBase64=secret.Verifier});
+            var gwAuthority=Authority(gatewaySecret);var l4Authority=Authority(l4Secret);
             AdcDeploymentBundle Bundle(string marker)=>new(plan,Bytes("{\"fixture\":\""+marker+"\"}"),l4,D('D'),
-                Bytes("{\"listener\":true}"),gwAuthority,l4Authority);
+                Bytes("{\"listener\":true}"),gwAuthority,l4Authority,gatewaySecret.Credential,l4Secret.Credential);
             var archiveBefore=Bundle("before");var archiveAfter=Bundle("after");
             intent=NewIntent() with {Before=archiveBefore.Identity,After=archiveAfter.Identity};
-            var files=AdcPersistenceDeploymentFiles.PrivateFixture(dir);
+            var files=AdcPersistenceDeploymentFiles.PrivateFixture(dir,includeCredentials:true);
             var filePaths=files.Paths;
             var expectedBytes=new[]{gwAuthority,Bytes(archiveBefore.Identity.GatewayAuthoritySha256!),
-                l4Authority,Bytes(archiveBefore.Identity.L4AuthoritySha256!)};
+                l4Authority,Bytes(archiveBefore.Identity.L4AuthoritySha256!),gatewaySecret.Credential,l4Secret.Credential};
             for(var index=0;index<filePaths.Count;index++)
             {
                 File.WriteAllBytes(filePaths[index],expectedBytes[index]);
@@ -204,8 +220,18 @@ internal static class AdcUpgradeCoordinatorTests
             runtime.VerifyAuthorityFiles=()=>
             {
                 var observed=files.Read();
-                Must(observed.Gateway.SequenceEqual(gwAuthority)&&observed.L4.SequenceEqual(l4Authority),
-                    "exact active paired authority files observed");
+                var credentials=files.ReadCredentials();
+                try
+                {
+                    Must(observed.Gateway.SequenceEqual(gwAuthority)&&observed.L4.SequenceEqual(l4Authority)&&
+                        credentials.Gateway.SequenceEqual(gatewaySecret.Credential)&&credentials.L4.SequenceEqual(l4Secret.Credential),
+                        "exact active paired authority and credentials observed");
+                }
+                finally
+                {
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(credentials.Gateway);
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(credentials.L4);
+                }
             };
             runtime.ReplaceAuthorityFiles=desired=>
             {
@@ -213,7 +239,7 @@ internal static class AdcUpgradeCoordinatorTests
                 files.Replace(bundle,runtime.VerifyStoppedAndInhibited);
                 if(desired==intent.After)
                 {
-                    File.WriteAllText(filePaths[1],"interrupted-pin");
+                    File.WriteAllText(filePaths[4],"interrupted-credential");
                     throw new IOException("Injected interrupted authority publication during upgrade");
                 }
             };
@@ -221,10 +247,13 @@ internal static class AdcUpgradeCoordinatorTests
             var archiveRollback=coordinator.Run();
             Must(archiveRollback.Phase==AdcUpgradeCoordinator.Phase.RolledBack&&
                 filePaths.Select((path,index)=>File.ReadAllBytes(path).SequenceEqual(expectedBytes[index])).All(ok=>ok),
-                "upgrade rollback restores all four real authority files byte-for-byte");
+                "upgrade rollback restores all six real authority and credential files byte-for-byte");
             boot=D('B');Must(coordinator.VerifyAfterReboot()==(D('A'),D('B')),"archive rollback exact authority reboot proof");
-            File.WriteAllText(filePaths[3],"substituted-pin");
+            File.WriteAllText(filePaths[5],"substituted-credential");
             Refused(()=>coordinator.VerifyAfterReboot());
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(gatewaySecret.Credential);
+            System.Security.Cryptography.CryptographicOperations.ZeroMemory(l4Secret.Credential);
+            Console.WriteLine("ADC_SPLIT_UPGRADE_REAL_ARCHIVE_COMPENSATION_PASS");
             Console.WriteLine("ADC_AUTHORITY_BOUND_UPGRADE_REAL_ARCHIVE_COMPENSATION_PASS");
             Console.WriteLine("ADC_AUTHORITY_BOUND_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");
             Console.WriteLine("ADC_TWO_VERSION_UPGRADE_COORDINATOR_FAULT_INJECTION_PASS");

@@ -39,8 +39,9 @@ internal sealed class AdcNativeUpgradeRuntime : IAdcUpgradeRuntime
         this.readActive=readActive;this.readCandidate=readCandidate;this.host=host;this.authority=authority;
         this.persistence=persistence;
         var approved=approval.Read();
-        if((persistence is not null)!=approved.Before.HasPersistence)
-            throw new InvalidDataException("Explicit upgrade authority storage required.");
+        if((persistence is not null)!=approved.Before.HasPersistence||
+            (persistence?.IncludesCredentials??false)!=(approved.Before.GatewayCredentialSha256 is not null))
+            throw new InvalidDataException("Explicit upgrade authority and credential storage required.");
         AdcUpgradeCoordinator.RequireStablePersistence(approved.Before,approved.After);
         if(!Commit(release.PreviousSource)||!Commit(release.TargetSource)||release.PreviousSource==release.TargetSource||
             !Path.IsPathFullyQualified(release.WorkerPayload)||release.Verifier is null||release.Trust is null)

@@ -213,7 +213,11 @@ internal static class AdcShippingOperator
         var a=approval.Read();var release=cfg.Upgrade!;
         var authorityUpgrade=cfg.Schema==3&&cfg.Purpose=="persistence-two-version-upgrade";
         if(authorityUpgrade)AdcUpgradeCoordinator.RequireStablePersistence(a.Before,a.After);
-        var persistence=authorityUpgrade?AdcPersistenceDeploymentFiles.Commissioned():null;
+        var splitUpgrade=authorityUpgrade&&a.Before.GatewayCredentialSha256 is not null;
+        if(splitUpgrade!=(cfg.Persistence?.GatewayCredential is not null)||
+            splitUpgrade!=(cfg.Persistence?.L4Credential is not null))
+            throw new InvalidDataException("Upgrade credential inventory must match approved snapshot.");
+        var persistence=authorityUpgrade?AdcPersistenceDeploymentFiles.Commissioned(splitUpgrade):null;
         var preparation=new AdcCustomerMigrationPreparation(cfg.BackupDirectory,args[3],quorum.Scope,approval,
             allowPersistenceUpgrade:authorityUpgrade);
         Console.Error.WriteLine("ADC_UPGRADE_STAGE storage");
@@ -242,7 +246,7 @@ internal static class AdcShippingOperator
             var source=current?cfg.Active:cfg.Candidate;
             var activeStorage=current?storage:null;
             if(persistence is null)return Bundle(source,a.ApprovedRevision,activeStorage);
-            byte[]? gatewayAuthority=null,l4Authority=null;
+            byte[]? gatewayAuthority=null,l4Authority=null,gatewayCredential=null,l4Credential=null;
             try
             {
                 if(current)(gatewayAuthority,l4Authority)=persistence.Read();
@@ -251,12 +255,23 @@ internal static class AdcShippingOperator
                     gatewayAuthority=Read(cfg.Persistence!.Gateway,16384);
                     l4Authority=Read(cfg.Persistence.L4,16384);
                 }
-                return Bundle(source,a.ApprovedRevision,activeStorage,gatewayAuthority,l4Authority);
+                if(splitUpgrade)
+                {
+                    if(current)(gatewayCredential,l4Credential)=persistence.ReadCredentials();
+                    else
+                    {
+                        gatewayCredential=Read(cfg.Persistence!.GatewayCredential!,64);
+                        l4Credential=Read(cfg.Persistence.L4Credential!,64);
+                    }
+                }
+                return Bundle(source,a.ApprovedRevision,activeStorage,gatewayAuthority,l4Authority,gatewayCredential,l4Credential);
             }
             finally
             {
                 if(gatewayAuthority is not null)CryptographicOperations.ZeroMemory(gatewayAuthority);
                 if(l4Authority is not null)CryptographicOperations.ZeroMemory(l4Authority);
+                if(gatewayCredential is not null)CryptographicOperations.ZeroMemory(gatewayCredential);
+                if(l4Credential is not null)CryptographicOperations.ZeroMemory(l4Credential);
             }
         }
         AdcDeploymentBundle Active()=>ReadUpgradeBundle(true);
@@ -513,11 +528,11 @@ internal static class AdcShippingOperator
         if(activation)AdcInitialTiming.Mark("validate-host-layout");
         if(boot)AdcInitialTiming.Mark("boot-policy-layout");
         var splitRotation=(rotation && cfg.Purpose=="persistence-split-rotation") ||
-            (authorityInitial && (cfg.Persistence?.GatewayCredential is not null || cfg.Persistence?.L4Credential is not null));
+            ((authorityInitial || authorityUpgrade) && (cfg.Persistence?.GatewayCredential is not null || cfg.Persistence?.L4Credential is not null));
         if(splitRotation && (cfg.Persistence!.GatewayCredential is null || cfg.Persistence.L4Credential is null))
             throw new InvalidDataException("Paired protected candidate credentials required.");
         if(!splitRotation && cfg.Persistence is { } pf && (pf.GatewayCredential is not null || pf.L4Credential is not null))
-            throw new InvalidDataException("Credential inputs require dedicated split rotation.");
+            throw new InvalidDataException("Credential inputs require dedicated split authority lifecycle.");
         var persistence=boundAuthority?AdcPersistenceDeploymentFiles.Commissioned(splitRotation):null;
         var activePaths=Paths(cfg.Active);
         var candidatePaths=Paths(cfg.Candidate);

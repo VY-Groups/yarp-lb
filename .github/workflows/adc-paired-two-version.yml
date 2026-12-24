@@ -1,11 +1,24 @@
 name: ADC licensed paired Redis two-version upgrade acceptance
 on:
+  pull_request:
+    paths:
+      - 'control-center/AdcShippingOperator.cs'
+      - 'control-center/AdcNativeUpgradeRuntime.cs'
+      - 'control-center/AdcUpgradeCoordinator.cs'
+      - 'control-center/tests/FleetConfigSignatureTests/AdcNativeDualEngineAcceptance.cs'
+      - 'tests/AdcNative/dual_engine.py'
+      - '.github/workflows/adc-paired-two-version.yml'
   workflow_dispatch:
     inputs:
       approved_previous_source:
         description: 'Independently reviewed authority-capable previous source SHA (CI only)'
         required: true
         type: string
+      split_credentials:
+        description: 'Require split-capable previous source and preserve both role credentials'
+        required: true
+        type: boolean
+        default: false
       run_windows:
         description: 'Also run Windows with independently reviewed TLS Redis artifact'
         required: true
@@ -112,7 +125,7 @@ jobs:
       - name: Build two exact licensed shipping sources with disposable authority
         shell: bash
         env:
-          APPROVED_PREVIOUS: ${{ inputs.approved_previous_source }}
+          APPROVED_PREVIOUS: ${{ github.event_name == 'pull_request' && 'dd57db74a17338b6f08963fb83be46a8db0a0545' || inputs.approved_previous_source }}
         run: |
           set -euo pipefail
           root="$RUNNER_TEMP/adc-licensed-native"
@@ -148,7 +161,8 @@ jobs:
       - name: Actual paired licensed Redis upgrade and rollback under three-member Raft
         shell: bash
         env:
-          GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE: ${{ inputs.approved_previous_source }}
+          GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE: ${{ github.event_name == 'pull_request' && 'dd57db74a17338b6f08963fb83be46a8db0a0545' || inputs.approved_previous_source }}
+          GC_ADC_SPLIT_CREDENTIALS: ${{ (github.event_name == 'pull_request' || inputs.split_credentials) && 'true' || 'false' }}
         run: |
           set -euo pipefail
           export GC_ADC_NATIVE_ONLY=true
@@ -164,7 +178,7 @@ jobs:
         shell: bash
         run: rm -rf -- "$RUNNER_TEMP/adc-licensed-native"
   licensed-paired-two-version-windows:
-    if: inputs.run_windows
+    if: github.event_name == 'workflow_dispatch' && inputs.run_windows
     runs-on: windows-2022
     timeout-minutes: 150
     steps:
@@ -199,6 +213,7 @@ jobs:
           GC_ADC_PERSISTENCE_ROTATION: 'true'
           GC_ADC_PAIRED_REFUSAL: 'false'
           GC_ADC_WINDOWS_TWO_VERSION: 'true'
+          GC_ADC_SPLIT_CREDENTIALS: ${{ inputs.split_credentials && 'true' || 'false' }}
           GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE: ${{ inputs.approved_previous_source }}
           GC_ADC_WINDOWS_REDIS_MANIFEST_SHA256: ${{ inputs.redis_manifest_sha256 }}
         run: .\tests\AdcNative\windows_role_license.ps1

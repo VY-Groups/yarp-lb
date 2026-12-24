@@ -60,13 +60,19 @@ internal sealed class AdcUpgradeCoordinator
     internal static void RequireStablePersistence(Snapshot before,Snapshot after)
     {
         static bool Complete(Snapshot s)=>
-            s.GatewayAuthoritySha256 is null&&s.L4AuthoritySha256 is null||
-            s.HasPersistence&&FleetRolloutJournal.IsDigest(s.GatewayAuthoritySha256)&&
-            FleetRolloutJournal.IsDigest(s.L4AuthoritySha256)&&
-            FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256);
+            (s.GatewayAuthoritySha256 is null&&s.L4AuthoritySha256 is null&&
+                s.GatewayCredentialSha256 is null&&s.L4CredentialSha256 is null)||
+            (s.HasPersistence&&FleetRolloutJournal.IsDigest(s.GatewayAuthoritySha256)&&
+                FleetRolloutJournal.IsDigest(s.L4AuthoritySha256)&&
+                FleetRolloutJournal.IsDigest(s.GatewayListenerSettingsSha256)&&
+                ((s.GatewayCredentialSha256 is null&&s.L4CredentialSha256 is null)||
+                 (FleetRolloutJournal.IsDigest(s.GatewayCredentialSha256)&&
+                  FleetRolloutJournal.IsDigest(s.L4CredentialSha256))));
         if(!Complete(before)||!Complete(after)||
             before.GatewayAuthoritySha256!=after.GatewayAuthoritySha256||
-            before.L4AuthoritySha256!=after.L4AuthoritySha256)
+            before.L4AuthoritySha256!=after.L4AuthoritySha256||
+            before.GatewayCredentialSha256!=after.GatewayCredentialSha256||
+            before.L4CredentialSha256!=after.L4CredentialSha256)
             throw new InvalidDataException("Binary upgrade cannot rotate, enroll or remove persistence authority.");
     }
     private bool Ready(AdcUpgradeObservation? e,bool target)=>e is {GatewayReady:true,L4Ready:true}&&

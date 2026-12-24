@@ -51,8 +51,15 @@ approved_previous=os.environ.get("GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE")
 if rotation and (not commercial or not separate):
     raise RuntimeError("Dedicated hosted licensed native persistence rotation fixture required")
 if paired_upgrade:
+    # Separately exercise the binary-upgrade regression on hosted Linux
+    # pull requests from the fixed previously CI-tested split baseline.
+    # Manual independently reviewed release acceptance remains separate.
+    event=os.environ.get("GITHUB_EVENT_NAME")
+    split_regression=(not windows and event=="pull_request" and
+        os.environ.get("GC_ADC_SPLIT_CREDENTIALS")=="true" and
+        approved_previous=="dd57db74a17338b6f08963fb83be46a8db0a0545")
     if (paired_refusal or os.environ.get("GC_ADC_WINDOWS_BASELINE_ONLY")=="true" or
-        os.environ.get("GITHUB_EVENT_NAME")!="workflow_dispatch" or
+        (event!="workflow_dispatch" and not split_regression) or
         not re.fullmatch(r"[0-9a-f]{40}",approved_previous or "")):
         raise RuntimeError("Explicit reviewed previous source and paired upgrade scenario required")
     actual_previous=(pathlib.Path(commercial)/"source.commit").read_text(encoding="ascii").strip()
@@ -1318,6 +1325,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     required={"ADC_NATIVE_PAIRED_TWO_VERSION_"+outcome+"_PASS",
                               "ADC_NATIVE_TWO_VERSION_"+outcome+"_PASS",
                               "ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS"}
+                    if split_credentials:required.add("ADC_NATIVE_SPLIT_TWO_VERSION_"+outcome+"_PASS")
                     observed=set(result.stdout.splitlines())
                     for line in result.stderr.splitlines():
                         if re.fullmatch(r"ADC_UPGRADE_STAGE [a-z-]{1,48}|ADC_UPGRADE_COMMAND_EXIT -?[0-9]{1,10}",line):
@@ -1335,7 +1343,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if not all(callable(fn) for fn in (traffic,bindings,authorities)) or not binding_baseline:
                     raise RuntimeError("Missing real paired traffic/authority baseline")
                 stable_authorities=authorities()
-                for raw,pin in stable_authorities.values():
+                for authority in stable_authorities.values():
+                    raw,pin=authority[:2]
                     if hashlib.sha256(raw).hexdigest().upper().encode()!=pin:
                         raise RuntimeError("Commissioned authority digest mismatch")
                 def prepare_paired(vip_port,marker):
@@ -1353,10 +1362,15 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     # cluster must not change during a binary-only authority upgrade.
                     if (candidate/"l4.json").read_bytes()!=original["l4.json"]:
                         raise RuntimeError("Paired upgrade changed L4 authority configuration")
-                    for role,(raw,_) in stable_authorities.items():
+                    for role,authority in stable_authorities.items():
+                        raw=authority[0]
                         path=candidate/(role+"-authority.json")
                         path.unlink(missing_ok=True)
                         private_create(path,raw)
+                        if split_credentials:
+                            path=candidate/(role+"-credential")
+                            path.unlink(missing_ok=True)
+                            private_create(path,authority[2])
                 def verify_paired(expected_files,expected_hashes,label):
                     wait(readiness,"authenticated "+label)
                     wait(traffic,"real shared HTTPS TCP UDP "+label)
@@ -1380,6 +1394,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 verify_paired(expected,target_hashes,"after paired upgrade")
                 print("ADC_LICENSED_PAIRED_UPGRADE_COMMIT_HTTPS_TCP_UDP_BINDINGS_PASS",flush=True)
                 print("ADC_LICENSED_PAIRED_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
+                if split_credentials:print("ADC_LICENSED_SPLIT_TWO_DISTINCT_SOURCE_UPGRADE_ACCEPTANCE_PASS",flush=True)
                 print("ADC_LICENSED_NATIVE_RAFT_ACCEPTANCE_PASS",flush=True)
                 return
             with bound() as blocker:

@@ -195,7 +195,7 @@ internal static class AdcNativeDualEngineAcceptance
                 throw new InvalidOperationException("Dedicated licensed native paired upgrade fixture required.");
             operation=operation["paired-".Length..];
         }
-        var split=Environment.GetEnvironmentVariable("GC_ADC_SPLIT_CREDENTIALS")=="true"&&(rotation||pairedActivation);
+        var split=Environment.GetEnvironmentVariable("GC_ADC_SPLIT_CREDENTIALS")=="true"&&(rotation||pairedActivation||pairedUpgrade);
         var authorityBound=rotation||pairedActivation||pairedUpgrade;
         var activation=operation is "activation-rollback" or "activation-commit";
         var upgrade=operation is "upgrade-rollback" or "upgrade-commit";
@@ -296,7 +296,9 @@ internal static class AdcNativeDualEngineAcceptance
         if(pairedUpgrade)
             Must(before.Identity.HasPersistence&&after.Identity.HasPersistence&&
                 before.Identity.GatewayAuthoritySha256==after.Identity.GatewayAuthoritySha256&&
-                before.Identity.L4AuthoritySha256==after.Identity.L4AuthoritySha256,
+                before.Identity.L4AuthoritySha256==after.Identity.L4AuthoritySha256&&
+                before.Identity.GatewayCredentialSha256==after.Identity.GatewayCredentialSha256&&
+                before.Identity.L4CredentialSha256==after.Identity.L4CredentialSha256,
                 "paired binary upgrade requires unchanged exact commissioned authorities");
         var timeout=TimeSpan.FromSeconds(30);
         AdcNativeServiceControl.ProcessIdentity Identity(Engine engine)
@@ -860,9 +862,12 @@ internal static class AdcNativeDualEngineAcceptance
                 {
                     Must(history?.Schema==4&&Read(config).Identity.HasPersistence&&
                         Read(config).Identity.GatewayAuthoritySha256==before.Identity.GatewayAuthoritySha256&&
-                        Read(config).Identity.L4AuthoritySha256==before.Identity.L4AuthoritySha256,
+                        Read(config).Identity.L4AuthoritySha256==before.Identity.L4AuthoritySha256&&
+                        Read(config).Identity.GatewayCredentialSha256==before.Identity.GatewayCredentialSha256&&
+                        Read(config).Identity.L4CredentialSha256==before.Identity.L4CredentialSha256,
                         "paired terminal upgrade preserves both authority pins and schema-4 history");
                     Console.WriteLine("ADC_NATIVE_PAIRED_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
+                    if(split)Console.WriteLine("ADC_NATIVE_SPLIT_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
                 }
                 Console.WriteLine("ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS");
                 Console.WriteLine("ADC_NATIVE_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
