@@ -826,12 +826,17 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if windows:run([dotnet,controller,"--disposable-create-windows-persistence-stage"])
                 else:pair_stage.mkdir(mode=0o700,exist_ok=True)
                 for role,raw in pair_raw.items():private_create(pair_stage/(role+".json"),raw)
-                pins={role+".json":protected_import_pin(raw) for role,raw in pair_raw.items()}
+                # The independently pinned previous release predates salted
+                # import pins. Its signed importer requires exact SHA256
+                # inventory digests for the two-version compatibility test.
+                pins={role+".json":digest(pair_stage/(role+".json")) if paired_upgrade
+                      else protected_import_pin(raw) for role,raw in pair_raw.items()}
                 if split_credentials:
                     for role in pair_raw:
                         credential=persistence_credential(role,"old")
                         private_create(pair_stage/(role+".credential"),credential)
-                        pins[role+".credential"]=protected_import_pin(credential)
+                        pins[role+".credential"]=(digest(pair_stage/(role+".credential")) if paired_upgrade
+                            else protected_import_pin(credential))
                 pair_manifest=json.dumps(pins).encode()
                 private_create(pair_stage/"pair.json",pair_manifest)
                 pair_pin=hashlib.sha256(pair_manifest).hexdigest().upper()
@@ -874,7 +879,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     print("ADC_SIGNED_PAIR_CREDENTIAL_SUBSTITUTION_REFUSED",flush=True)
                     result=pair_import(pair_pin)
                     if result.returncode or expected_pair not in result.stdout.splitlines():
-                        raise RuntimeError("Signed paired import evidence absent")
+                        raise RuntimeError(f"Signed paired import evidence absent (exit {result.returncode})")
                     if windows:
                         for name in names:run(["sc.exe","config",name,"start=","demand"])
                 finally:
