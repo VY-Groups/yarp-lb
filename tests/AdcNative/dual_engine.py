@@ -363,6 +363,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 return r.stdout.strip()
             wait(lambda:redis_cli("PING")=="PONG","authenticated TLS Redis startup")
             split_credentials=os.environ.get("GC_ADC_SPLIT_CREDENTIALS")=="true"
+            def protected_import_pin(value):
+                # The approved manifest binds a salted, expensive verifier for
+                # credential-bearing files. Never publish a fast password hash.
+                salt=secrets.token_bytes(16)
+                derived=hashlib.pbkdf2_hmac("sha256",value,salt,600000,32)
+                return "pbkdf2-sha256$600000$"+salt.hex().upper()+"$"+derived.hex().upper()
             def persistence_credential(role,side):
                 return passwords[role][side].encode("ascii")
             def persistence_authority(role,side,digest):
@@ -378,34 +384,6 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 else:
                     value.update(configurationSha256=digest,listenerNames=["tcp","udp"],lifetimeSeconds=3600)
                 return json.dumps(value,separators=(",",":")).encode()
-            def import_authority(role,raw,release_verified=False):
-                stage=commissioned/"controller/persistence-import"
-                stage.mkdir(mode=0o700,exist_ok=True)
-                source=stage/(role+".json")
-                private_create(source,raw)
-                # Test the installed release's real offline import entry.
-                pin=hashlib.sha256(raw).hexdigest().upper()
-                try:
-                    if release_verified:
-                        base=["/bin/bash","-p",finalizer_env["GC_ADC_FINALIZER"],
-                              finalizer_env["GC_ADC_FINALIZER_SOURCE"],finalizer_env["GC_ADC_FINALIZER_VERIFIER"],
-                              finalizer_env["GC_ADC_FINALIZER_VERIFIER_PIN"],finalizer_env["GC_ADC_FINALIZER_TRUST"],
-                              finalizer_env["GC_ADC_FINALIZER_TRUST_PIN"],source]
-                        command="persistence-import-"+role
-                        destination=commissioned/("gateway-gateway" if role=="gateway" else "gateway-l4")/"config"
-                        rejected=run([*base,"0"*64,command],False,timeout=180)
-                        if rejected.returncode!=78 or any((destination/n).exists() for n in ("persistence.json","persistence.sha256")):
-                            raise RuntimeError("Signed import wrong pin mutated role authority")
-                        observed=run([*base,pin,command],timeout=180)
-                        expected="ADC_LINUX_SIGNED_PERSISTENCE_IMPORTED "+finalizer_env["GC_ADC_FINALIZER_SOURCE"]+" "+role
-                        if observed.stdout.strip()!=expected:raise RuntimeError("Signed persistence import evidence absent")
-                        repeated=run([*base,pin,command],False,timeout=180)
-                        if repeated.returncode!=78 or (destination/"persistence.json").read_bytes()!=raw:
-                            raise RuntimeError("Signed repeat import changed role authority")
-                        print("ADC_LINUX_SIGNED_PERSISTENCE_IMPORT_PASS",flush=True)
-                    else:
-                        run([dotnet,gateway/"GatewayCoreYarp.dll","--adc-import-persistence",role,pin])
-                finally:source.unlink()
             def binding_snapshot():
                 names=redis_cli("KEYS","gatewaycore:persistence:v1:*:bindings").splitlines()
                 result={}
@@ -848,12 +826,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 if windows:run([dotnet,controller,"--disposable-create-windows-persistence-stage"])
                 else:pair_stage.mkdir(mode=0o700,exist_ok=True)
                 for role,raw in pair_raw.items():private_create(pair_stage/(role+".json"),raw)
-                pins={role+".json":hashlib.sha256(raw).hexdigest().upper() for role,raw in pair_raw.items()}
+                pins={role+".json":protected_import_pin(raw) for role,raw in pair_raw.items()}
                 if split_credentials:
                     for role in pair_raw:
                         credential=persistence_credential(role,"old")
                         private_create(pair_stage/(role+".credential"),credential)
-                        pins[role+".credential"]=hashlib.sha256(credential).hexdigest().upper()
+                        pins[role+".credential"]=protected_import_pin(credential)
                 pair_manifest=json.dumps(pins).encode()
                 private_create(pair_stage/"pair.json",pair_manifest)
                 pair_pin=hashlib.sha256(pair_manifest).hexdigest().upper()

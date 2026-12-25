@@ -241,3 +241,16 @@ python tests/AdcNative/windows_redis_package.py --archive reviewed.zip --archive
 ````
 
 The parser accepts only regular files with the two fixed executable names and DLLs, a maximum of 64 members, 128 MiB per file and 256 MiB cumulative decompressed content. It refuses links, reparse attributes, reserved Windows device names, duplicate names (case-insensitive), encrypted entries, unexpected file types, traversal, missing files, incorrect pins, and pre-existing output directories. The runtime artifact validator uses the same inventory policy and revalidates every member before staging. Intake CI uses synthetic byte fixtures, not a real Redis binary, so passing these tests alone is not licensed Windows acceptance.
+
+### Salted paired-import pins
+
+A paired manifest may bind each role input with
+`pbkdf2-sha256$600000$SALT_HEX$VERIFIER_HEX`, using a fresh random 16-byte
+salt and a 32-byte PBKDF2-HMAC-SHA256 output, both encoded in uppercase hex.
+The independently approved SHA256 of the complete pair.json remains mandatory.
+The importer verifies each private staged input before resolving the existing
+protected receipt's byte digest and checks the input again during publication.
+Legacy uppercase SHA256 file pins remain supported for existing installations
+and interrupted transactions. Prefer the salted format for credential-bearing
+inputs. Protect the staging directory, manifest and controller receipt from
+unauthorized access, including when using the salted format.

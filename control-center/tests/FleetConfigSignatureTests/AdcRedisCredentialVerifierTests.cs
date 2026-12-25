@@ -4,6 +4,17 @@ internal static class AdcRedisCredentialVerifierTests
 {
     internal static void Run()
     {
+        const string importPin="pbkdf2-sha256$600000$000102030405060708090A0B0C0D0E0F$0508463BA67988389568133D009C58C082369829C81182F9ECEFD6CF19AEFBBF";
+        var input=Encoding.ASCII.GetBytes("fixture-secret");
+        if(!AdcPersistenceImportPin.IsSupported(importPin) ||
+           AdcPersistenceImportPin.Resolve(importPin,input)!=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input)))
+            throw new InvalidOperationException("Persistence import pin vector differs.");
+        Refuse(()=>AdcPersistenceImportPin.Resolve(importPin,Encoding.ASCII.GetBytes("changed")));
+        Refuse(()=>AdcPersistenceImportPin.Resolve("pbkdf2-sha256$1$00$00",input));
+        var legacyPin=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(input));
+        if(AdcPersistenceImportPin.Resolve(legacyPin,input)!=legacyPin)
+            throw new InvalidOperationException("Legacy persistence import pin differs.");
+        Refuse(()=>AdcPersistenceImportPin.Resolve(legacyPin,Encoding.ASCII.GetBytes("changed")));
         // Public deterministic interoperability test vector; not an operational
         // Redis credential. PBKDF2-HMAC-SHA256, 600000 iterations, 32-byte output.
         const string salt = "AAECAwQFBgcICQoLDA0ODw==";

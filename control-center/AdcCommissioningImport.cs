@@ -412,8 +412,19 @@ internal static class AdcCommissioningImport
             pins=JsonSerializer.Deserialize<Dictionary<string,string>>(manifest)
                 ??throw new InvalidDataException("Missing paired persistence inventory.");
             if(!pins.Keys.ToHashSet(StringComparer.Ordinal).SetEquals(roles.Select(role=>role+".json").Concat(split?new[]{"gateway.credential","l4.credential"}:Array.Empty<string>()))||
-                pins.Values.Any(pin=>!FleetRolloutJournal.IsDigest(pin)))
+                pins.Values.Any(pin=>!AdcPersistenceImportPin.IsSupported(pin)))
                 throw new InvalidDataException("Exact paired persistence pins required.");
+            // Resolve independently pinned, salted import verifiers to the
+            // existing protected receipt's byte digests. Re-read and compare
+            // those digests during publication to detect staging changes.
+            foreach(var name in pins.Keys.ToArray())
+            {
+                var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(staging,name),
+                    "ADC paired persistence input",name.EndsWith(".credential",StringComparison.Ordinal)
+                        ?AdcRedisCredentialVerifier.CredentialBytes:16384,requireSingleLink:true);
+                try { pins[name]=AdcPersistenceImportPin.Resolve(pins[name],bytes); }
+                finally { CryptographicOperations.ZeroMemory(bytes); }
+            }
         }
         else pins=new(StringComparer.Ordinal){{roles[0]+".json",args[2]}};
         var receipt=paired?new PairReceipt(1,args[2],pins["gateway.json"],pins["l4.json"],"prepared",
