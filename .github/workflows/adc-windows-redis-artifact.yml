@@ -87,10 +87,10 @@ jobs:
           [[ "$manifest_pin" =~ ^[0-9A-F]{64}$ ]]
           {
             printf '## Windows Redis test artifact intake\n\n'
-            printf -- '- Intake run ID: `%s`\n' "$GITHUB_RUN_ID"
-            printf -- '- Source release asset ID: `%s`\n' "$ASSET_ID"
-            printf -- '- Verified archive SHA256: `%s`\n' "$ARCHIVE_PIN"
-            printf -- '- Candidate inventory SHA256: `%s`\n' "$manifest_pin"
+            printf -- '- Intake run ID: **%s**\n' "$GITHUB_RUN_ID"
+            printf -- '- Source release asset ID: **%s**\n' "$ASSET_ID"
+            printf -- '- Verified archive SHA256: **%s**\n' "$ARCHIVE_PIN"
+            printf -- '- Candidate inventory SHA256: **%s**\n' "$manifest_pin"
             printf '\nIndependent inventory review and pin are still required before executing the Windows licensed acceptance workflows. This job does not execute Redis or certify platform acceptance.\n'
           } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
