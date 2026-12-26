@@ -45,21 +45,23 @@ public sealed class AdaptiveHttpPolicy : ILoadBalancingPolicy
         DestinationState? best=null,exploration=null;
         var bestScore=double.PositiveInfinity;
         var ties=0;
-        var eligible=0;
+        var explorationDistance=int.MaxValue;
         var now=Stopwatch.GetTimestamp();
         var cursor=cursors.GetValue(cluster,static _=>new Cursor());
         var ticket=unchecked((ulong)Interlocked.Increment(ref cursor.Value));
-        foreach(var destination in availableDestinations)
+        for(var i=0;i<availableDestinations.Count;i++)
         {
+            var destination=availableDestinations[i];
             if(TrafficLifecycle.IsDraining(destination))continue;
             var weight=TrafficLifecycle.EffectiveWeightedRandomWeight(destination,WeightedRandomPolicy.WeightOf(destination));
             var score=LoadBalancingCore.AdaptiveScore(destination.ConcurrentRequestCount,weight,Read(destination,now));
-            if(Random.Shared.Next(++eligible)==0)exploration=destination;
+            var distance=LoadBalancingCore.ExplorationDistance(ticket,availableDestinations.Count,i);
+            if(distance<explorationDistance){explorationDistance=distance;exploration=destination;}
             if(score<bestScore){best=destination;bestScore=score;ties=1;}
             else if(score==bestScore&&Random.Shared.Next(++ties)==0)best=destination;
         }
         // Exploration is bounded to one ordinary request per eight selections.
         // Never retry, fan out, or explore an unavailable or draining origin.
-        return ticket%8==0 ? exploration : best;
+        return exploration ?? best;
     }
 }

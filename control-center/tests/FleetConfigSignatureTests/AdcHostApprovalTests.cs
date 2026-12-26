@@ -96,6 +96,39 @@ internal static class AdcHostApprovalTests
             Reject(()=>new AdcHostApproval(path,Convert.ToHexString(SHA256.HashData(disguisedBytes))),
                 "same-socket approval refuses manifest substitution");
             Console.WriteLine("PASS: independently pinned same-socket engine update");
+            byte[] Authority(string fixture)=>Encoding.UTF8.GetBytes("{\"fixture\":\""+fixture+"\"}");
+            AdcDeploymentBundle Rotate(string marker)=>new(before.PlanBytes(),before.GatewayBytes(),before.L4Bytes(),
+                revision,Encoding.UTF8.GetBytes("{}"),Authority("gateway-"+marker),Authority("l4-"+marker));
+            var oldAuthority=Rotate("old");
+            var newAuthority=Rotate("new");
+            var rotation=approval with {Schema=4,Before=oldAuthority.Identity,After=newAuthority.Identity};
+            string WriteApproval(AdcHostApproval.Document row)
+            {
+                var raw=JsonSerializer.SerializeToUtf8Bytes(row,new JsonSerializerOptions(JsonSerializerDefaults.Web));
+                File.WriteAllBytes(path,raw);
+                return Convert.ToHexString(SHA256.HashData(raw));
+            }
+            var rotationPin=WriteApproval(rotation);
+            Reject(()=>new AdcHostApproval(path,rotationPin),"legacy operator refuses schema-4 authority approval");
+            var rotationPolicy=new AdcHostApproval(path,rotationPin,allowPersistence:true);
+            rotationPolicy.RequireOperation("node1",tx,1);
+            rotationPolicy.RequireBundle(oldAuthority);
+            rotationPolicy.RequireBundle(newAuthority);
+            Reject(()=>rotationPolicy.RequireBundle(Rotate("substituted")),"independent approval refuses authority substitution");
+            var incompletePin=WriteApproval(rotation with {After=rotation.After with {L4AuthoritySha256=null}});
+            Reject(()=>new AdcHostApproval(path,incompletePin,allowPersistence:true),"partial authority approval refused");
+            var downgradePin=WriteApproval(rotation with {Schema=3});
+            Reject(()=>new AdcHostApproval(path,downgradePin),"authority fields refused in legacy schema");
+            Reject(()=>new AdcHostApproval(path,downgradePin,allowPersistence:true),"rotation refuses downgraded approval");
+            Console.WriteLine("PASS: exact separately authorized paired authority rotation");
+            var enrollment=rotation with {Schema=5,Before=oldAuthority.Identity with
+                {GatewayAuthoritySha256=null,L4AuthoritySha256=null},After=oldAuthority.Identity};
+            var enrollmentPin=WriteApproval(enrollment);
+            Reject(()=>new AdcHostApproval(path,enrollmentPin,allowPersistence:true),"rotation cannot enroll history implicitly");
+            var enrollmentPolicy=new AdcHostApproval(path,enrollmentPin,allowPersistence:true,allowEnrollment:true);
+            enrollmentPolicy.RequireBundle(oldAuthority);
+            var changedRouting=WriteApproval(enrollment with {Before=enrollment.Before with {GatewayConfigSha256=new string('F',64)}});
+            Reject(()=>new AdcHostApproval(path,changedRouting,allowPersistence:true,allowEnrollment:true),"enrollment cannot change routing bytes");
 
         }
         finally{Directory.Delete(root,true);}

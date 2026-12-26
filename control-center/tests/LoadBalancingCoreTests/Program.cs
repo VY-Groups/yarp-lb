@@ -30,6 +30,26 @@ var invalidAdaptive=false;
 try{_=LoadBalancingCore.AdaptiveScore(0,1,double.NaN);}
 catch(ArgumentOutOfRangeException){invalidAdaptive=true;}
 Check(invalidAdaptive,"nonfinite adaptive sample refused");
+for (var size = 1; size <= 16; size++)
+{
+    var seen = new HashSet<int>();
+    for (ulong ticket = 0; ticket < (ulong)size * 8; ticket++)
+    {
+        var distances = Enumerable.Range(0, size)
+            .Select(i => LoadBalancingCore.ExplorationDistance(ticket, size, i)).ToArray();
+        if (ticket % 8 == 0)
+        {
+            Check(distances.Count(d => d == 0) == 1, "one exploration slot");
+            seen.Add(Array.IndexOf(distances, 0));
+        }
+        else Check(distances.All(d => d == int.MaxValue), "no extra exploration");
+    }
+    Check(seen.Count == size, "every stable available slot explored without random starvation");
+}
+Check(LoadBalancingCore.ExplorationDistance(16, 3, 0) <
+    LoadBalancingCore.ExplorationDistance(16, 3, 1), "exploration wraps around a skipped draining slot");
+Check(LoadBalancingCore.ExplorationDistance(ulong.MaxValue - 7, 3, 1) >= 0,
+    "exploration counter remains bounded across signed cursor wrap");
 foreach (var badWeight in new[] {0, 101})
 {
     var invalidLoadWeight = false;

@@ -34,10 +34,18 @@ def eventually(operation, seconds=15):
         time.sleep(.15)
     raise AssertionError("Timed out waiting for disposable fixture")
 
+_allocated_ports = set()
+
 def port(kind):
-    with socket.socket(socket.AF_INET, kind) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    # Avoid reusing an ephemeral port already selected for this fixture.
+    for _ in range(100):
+        with socket.socket(socket.AF_INET, kind) as s:
+            s.bind(("127.0.0.1", 0))
+            selected = s.getsockname()[1]
+        if selected not in _allocated_ports:
+            _allocated_ports.add(selected)
+            return selected
+    raise AssertionError("Could not allocate distinct disposable ports")
 
 def preferred_peer(a, b):
     def score(peer, p):

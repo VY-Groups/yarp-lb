@@ -15,6 +15,29 @@ public static class SecureAffinityDraft
     public const string LifetimeKey = "ADC.Persistence.LifetimeMinutes";
     public const string HeaderPrefix = "X-GatewayCore-Affinity-", RoutingHeader = "X-GatewayCore-Route-Key";
     public const string RoutingQuery = "gc_route_key", PeerKey = "GatewayCorePeerIp";
+
+    // Consume only the routing key. Preserve the original encoding and order
+    // of all other query components when forwarding to the selected origin.
+    public static string? StripRoutingQuery(string? query)
+    {
+        if (string.IsNullOrEmpty(query) || query[0] != '?') return query;
+        var parts = query[1..].Split('&');
+        var retained = new List<string>(parts.Length);
+        var removed = false;
+        foreach (var part in parts)
+        {
+            var equals = part.IndexOf('=');
+            var rawName = equals < 0 ? part : part[..equals];
+            var name = System.Net.WebUtility.UrlDecode(rawName);
+            if (string.Equals(name, RoutingQuery, StringComparison.OrdinalIgnoreCase))
+                removed = true;
+            else
+                retained.Add(part);
+        }
+        if (!removed) return query;
+        var remainder = string.Join("&", retained);
+        return remainder.Length == 0 ? null : "?" + remainder;
+    }
     public static bool Advanced(string? mode) => mode is SecureHeader or SourceIp or HeaderKey or QueryKey;
     public static bool AdvancedPolicy(string? policy) => policy is HeaderPolicy or KeyPolicy;
     public static bool ReservedHeader(string? name) =>

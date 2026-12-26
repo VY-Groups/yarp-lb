@@ -20,12 +20,16 @@ internal sealed class DistributedHttpPersistence : IDisposable
         public string? ClusterSha256 { get; set; }
         public string? FleetScope { get; set; }
         public string? Redis { get; set; }
+        public string? RedisCredentialSaltBase64 { get; set; }
+        public string? RedisCredentialVerifierBase64 { get; set; }
         public string? HmacKeyBase64 { get; set; }
         public int Capacity { get; set; }
         public int LifetimeMinutes { get; set; }
     }
 
     private readonly ConnectionMultiplexer connection;
+    internal string AuthoritySha256 { get; }
+    private readonly SemaphoreSlim readiness = new(1,1);
     private readonly BoundedDistributedPersistence store;
     private readonly HttpPersistenceAdmission admission = new();
     internal HttpPersistenceAdmission Admission => admission;
@@ -34,9 +38,10 @@ internal sealed class DistributedHttpPersistence : IDisposable
     private readonly ConditionalWeakTable<ClusterConfig, Match> matches = new();
     private sealed record Match(bool Valid);
 
-    private DistributedHttpPersistence(ConnectionMultiplexer connection, Options options, byte[] secret)
+    private DistributedHttpPersistence(ConnectionMultiplexer connection, Options options, byte[] secret, string authoritySha256)
     {
         this.connection = connection;
+        AuthoritySha256 = authoritySha256;
         this.secret = secret;
         clusterId = options.ClusterId!;
         clusterPin = options.ClusterSha256!;
@@ -53,16 +58,22 @@ internal sealed class DistributedHttpPersistence : IDisposable
         value.Length >= 1 && value.Length <= max &&
         value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.' or '-');
 
-    internal static DistributedHttpPersistence? FromFile(string? path, string? pin)
+    internal static DistributedHttpPersistence? FromFile(string? path, string? pin, bool managedNative = false)
     {
+        if (managedNative) (path,pin) = AdcManagedPersistenceAuthority.Resolve("gateway",path,pin,allowCredential:true);
         if (path is null && pin is null) return null;
         if (path is null || !Digest(pin)) throw new InvalidOperationException("Persistence requires a private file and independent digest.");
         byte[]? bytes = null, key = null;
         ConnectionMultiplexer? redis = null;
         try
         {
-            bytes = EnterpriseOidcPolicy.ReadPrivate(path, 16384);
-            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin) throw new InvalidDataException();
+            bytes = managedNative ? AdcManagedPersistenceAuthority.Read("gateway",path,16384,allowCredential:true)
+                : OperatingSystem.IsLinux()
+                    ? GatewayCore.Gslb.Contracts.PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"HTTP persistence settings",16384,requireSingleLink:true)
+                    : EnterpriseOidcPolicy.ReadPrivate(path, 16384);
+            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin ||
+                !GatewayCore.Gslb.Contracts.StrictJsonPropertyNames.HasNoDuplicates(bytes))
+                throw new InvalidDataException();
             var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web)
             {
                 UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
@@ -74,15 +85,29 @@ internal sealed class DistributedHttpPersistence : IDisposable
             key = Convert.FromBase64String(options.HmacKeyBase64);
             if (key.Length != 32) throw new InvalidDataException();
             var config = ConfigurationOptions.Parse(options.Redis);
-            if (!config.Ssl || config.EndPoints.Count != 1 || !string.IsNullOrEmpty(config.ServiceName) ||
-                string.IsNullOrEmpty(config.Password)) throw new InvalidDataException();
+            if (!config.Ssl || config.EndPoints.Count != 1 || !string.IsNullOrEmpty(config.ServiceName))
+                throw new InvalidDataException();
+            if(options.RedisCredentialSaltBase64 is null && options.RedisCredentialVerifierBase64 is null)
+            {
+                if(managedNative) AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(
+                    AdcManagedPersistenceAuthority.DirectoryFor("gateway"));
+                if(string.IsNullOrEmpty(config.Password))throw new InvalidDataException();
+            }
+            else
+            {
+                if(!managedNative || !string.IsNullOrEmpty(config.Password))throw new InvalidDataException();
+                var verifier=AdcRedisCredentialVerifier.Parse(options.RedisCredentialSaltBase64,options.RedisCredentialVerifierBase64);
+                var credential=AdcManagedPersistenceAuthority.ReadCredential("gateway");
+                try { verifier.Verify(credential); config.Password=Encoding.ASCII.GetString(credential); }
+                finally { CryptographicOperations.ZeroMemory(credential); }
+            }
             config.AbortOnConnectFail = true;
             config.ConnectTimeout = config.SyncTimeout = config.AsyncTimeout = 3000;
             config.BacklogPolicy = BacklogPolicy.FailFast;
             redis = ConnectionMultiplexer.Connect(config);
             var server = redis.GetServer(config.EndPoints[0]);
             if (server.ServerType != ServerType.Standalone || server.IsReplica) throw new InvalidDataException();
-            var result = new DistributedHttpPersistence(redis, options, key);
+            var result = new DistributedHttpPersistence(redis, options, key, pin!);
             redis = null;
             key = null;
             return result;
@@ -118,6 +143,24 @@ internal sealed class DistributedHttpPersistence : IDisposable
 
     private bool Valid(ClusterConfig cluster) => matches.GetValue(cluster, snapshot => new Match(
         Reviewed(snapshot) && ClusterDigest(snapshot) == clusterPin)).Valid;
+
+    // One diagnostic operation at a time. Check the actual loaded cluster
+    // fingerprint, not the staged file; never create an affinity binding here.
+    internal async Task<bool> ProbeAuthorityAsync(IProxyStateLookup runtime, CancellationToken cancellation)
+    {
+        if(cancellation.IsCancellationRequested||!readiness.Wait(0))return false;
+        try
+        {
+            var required=runtime.GetClusters().Select(x=>x.Model.Config).Where(Required).ToArray();
+            if(required.Length!=1||!Applies(required[0])||!Valid(required[0])||!connection.IsConnected)
+                return false;
+            await connection.GetDatabase().PingAsync().ConfigureAwait(false);
+            return !cancellation.IsCancellationRequested&&connection.IsConnected;
+        }
+        catch(Exception ex) when(ex is RedisException or TimeoutException or InvalidOperationException)
+        {return false;}
+        finally{readiness.Release();}
+    }
 
     internal async Task<bool> SelectAsync(HttpContext context)
     {

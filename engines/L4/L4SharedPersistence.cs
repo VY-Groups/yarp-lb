@@ -29,14 +29,16 @@ internal sealed class L4SharedPersistence : IDisposable
     }
 
     private readonly ConnectionMultiplexer connection;
+    internal string AuthoritySha256 { get; }
     private readonly byte[] secret;
     private readonly Dictionary<string, (string Scope, BoundedDistributedPersistence Store)> listeners;
     private readonly SemaphoreSlim admission = new(64, 64);
 
     private L4SharedPersistence(ConnectionMultiplexer connection, byte[] secret,
-        Dictionary<string, (string, BoundedDistributedPersistence)> listeners)
+        Dictionary<string, (string, BoundedDistributedPersistence)> listeners,string authoritySha256)
     {
         this.connection = connection;
+        AuthoritySha256 = authoritySha256;
         this.secret = secret;
         this.listeners = listeners;
     }
@@ -78,8 +80,6 @@ internal sealed class L4SharedPersistence : IDisposable
         }
     }
 
-    private const int RedisCredentialIterations = 600_000;
-
     private static void BindRedisCredential(Options options, ConfigurationOptions settings, string path)
     {
         if (options.RedisCredentialSaltBase64 is null && options.RedisCredentialVerifierBase64 is null)
@@ -90,39 +90,30 @@ internal sealed class L4SharedPersistence : IDisposable
         }
         if (options.RedisCredentialSaltBase64 is null || options.RedisCredentialVerifierBase64 is null ||
             !string.IsNullOrEmpty(settings.Password)) throw new InvalidDataException();
-        var salt = Convert.FromBase64String(options.RedisCredentialSaltBase64);
-        var expected = Convert.FromBase64String(options.RedisCredentialVerifierBase64);
-        if (salt.Length != 16 || expected.Length != 32) throw new InvalidDataException();
+        var verifier = AdcRedisCredentialVerifier.Parse(options.RedisCredentialSaltBase64,
+            options.RedisCredentialVerifierBase64);
         // No caller-selected secondary path. Apply the same private-file
         // and single-link checks as the settings. A changed secret cannot
         // authenticate to Redis without matching the independently pinned verifier.
         var credentialPath = path + ".redis-credential";
         if (OperatingSystem.IsWindows()) CheckWindows(credentialPath);
-        byte[]? credential = null, derived = null;
+        byte[]? credential = null;
         try
         {
             credential = PrivateKeyFileSecurity.ReadPrivateFileBytes(credentialPath,
-                "native Redis credential", 64, requireSingleLink: true);
-            // Require a 32-byte random-token representation; no whitespace
-            // normalization, truncation or alternate encoding is accepted.
-            if (credential.Length != 64 || credential.Any(c =>
-                !(c >= (byte)'0' && c <= (byte)'9' || c >= (byte)'a' && c <= (byte)'f')))
-                throw new InvalidDataException();
-            derived = Rfc2898DeriveBytes.Pbkdf2(credential, salt, RedisCredentialIterations,
-                HashAlgorithmName.SHA256, 32);
-            if (!CryptographicOperations.FixedTimeEquals(derived, expected))
-                throw new InvalidDataException();
+                "native Redis credential", AdcRedisCredentialVerifier.CredentialBytes, requireSingleLink: true);
+            verifier.Verify(credential);
             settings.Password = Encoding.ASCII.GetString(credential);
         }
         finally
         {
             if (credential is not null) CryptographicOperations.ZeroMemory(credential);
-            if (derived is not null) CryptographicOperations.ZeroMemory(derived);
         }
     }
 
-    internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config)
+    internal static L4SharedPersistence? FromFile(string? path, string? pin, byte[] configurationBytes, L4Config config, bool managedNative = false)
     {
+        if (managedNative) (path,pin) = AdcManagedPersistenceAuthority.Resolve("l4",path,pin,allowCredential:true);
         var required = config.Tcp.Concat(config.Udp).Where(l => l.RequireSharedPersistence)
             .Select(l => l.Name).ToHashSet(StringComparer.Ordinal);
         if (path is null && pin is null && required.Count == 0) return null;
@@ -131,9 +122,11 @@ internal sealed class L4SharedPersistence : IDisposable
         ConnectionMultiplexer? redis = null;
         try
         {
-            if (OperatingSystem.IsWindows()) CheckWindows(path);
-            bytes = PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
-            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin) throw new InvalidDataException();
+            if (OperatingSystem.IsWindows() && !managedNative) CheckWindows(path);
+            bytes = managedNative ? AdcManagedPersistenceAuthority.Read("l4",path,16384,allowCredential:true)
+                : PrivateKeyFileSecurity.ReadPrivateFileBytes(path, "native persistence settings", 16384, requireSingleLink: true);
+            if (Convert.ToHexString(SHA256.HashData(bytes)) != pin ||
+                !StrictJsonPropertyNames.HasNoDuplicates(bytes)) throw new InvalidDataException();
             var options = JsonSerializer.Deserialize<Options>(bytes, new JsonSerializerOptions(JsonSerializerDefaults.Web)
             {
                 UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow, PropertyNameCaseInsensitive = false
@@ -161,7 +154,21 @@ internal sealed class L4SharedPersistence : IDisposable
             var settings = ConfigurationOptions.Parse(options.Redis);
             if (!settings.Ssl || settings.EndPoints.Count != 1 || !string.IsNullOrEmpty(settings.ServiceName))
                 throw new InvalidDataException();
-            BindRedisCredential(options, settings, path);
+            if(managedNative && (options.RedisCredentialSaltBase64 is not null ||
+                options.RedisCredentialVerifierBase64 is not null))
+            {
+                if(!string.IsNullOrEmpty(settings.Password))throw new InvalidDataException();
+                var verifier=AdcRedisCredentialVerifier.Parse(options.RedisCredentialSaltBase64,options.RedisCredentialVerifierBase64);
+                var credential=AdcManagedPersistenceAuthority.ReadCredential("l4");
+                try { verifier.Verify(credential); settings.Password=Encoding.ASCII.GetString(credential); }
+                finally { CryptographicOperations.ZeroMemory(credential); }
+            }
+            else
+            {
+                if(managedNative) AdcManagedPersistenceAuthority.RequireNoUnjournaledCredential(
+                    AdcManagedPersistenceAuthority.DirectoryFor("l4"));
+                BindRedisCredential(options, settings, path);
+            }
             settings.AbortOnConnectFail = true;
             settings.ConnectTimeout = 3000;
             settings.AsyncTimeout = settings.SyncTimeout = 1000;
@@ -172,7 +179,7 @@ internal sealed class L4SharedPersistence : IDisposable
             var stores = selected.ToDictionary(p => p.Key,
                 p => (p.Value, new BoundedDistributedPersistence(redis.GetDatabase(), p.Value, options.Capacity,
                     TimeSpan.FromSeconds(options.LifetimeSeconds))), StringComparer.Ordinal);
-            var result = new L4SharedPersistence(redis, key, stores);
+            var result = new L4SharedPersistence(redis, key, stores, pin!);
             redis = null;
             key = null;
             return result;
@@ -186,6 +193,20 @@ internal sealed class L4SharedPersistence : IDisposable
             if (bytes is not null) CryptographicOperations.ZeroMemory(bytes);
             if (key is not null) CryptographicOperations.ZeroMemory(key);
         }
+    }
+
+    // Called serially by the existing private evidence publisher. No
+    // mutation, fallback or detached timeout task.
+    internal async Task<bool> ProbeAuthorityAsync(CancellationToken cancellation)
+    {
+        if(cancellation.IsCancellationRequested||!connection.IsConnected)return false;
+        try
+        {
+            await connection.GetDatabase().PingAsync().ConfigureAwait(false);
+            return !cancellation.IsCancellationRequested&&connection.IsConnected;
+        }
+        catch(Exception ex) when(ex is RedisException or TimeoutException or InvalidOperationException)
+        {return false;}
     }
 
     internal bool Applies(L4Listener listener) => listeners.ContainsKey(listener.Name);

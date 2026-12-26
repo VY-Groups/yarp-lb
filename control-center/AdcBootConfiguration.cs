@@ -49,17 +49,42 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
             throw new InvalidOperationException("Mixed startup modes.");
         AdcNativeServiceControl.VerifyIndependentRunning(s.Gateway.Current,s.L4.Current,Timeout);
     }
-    private void Restore()
+    private void Restore(Action? requireFence=null)
     {
-        // Reducing automatic startup is a local safety action.
+        // Legacy boot recovery is a local safety action. Integrated
+        // activation must retain its original distributed fence.
         Exception? first=null;
+        requireFence?.Invoke();
         try{AdcNativeServiceControl.SetBoot(Engine.Gateway,gateway,false,Timeout);}
         catch(Exception e){first=e;}
+        requireFence?.Invoke();
         AdcNativeServiceControl.SetBoot(Engine.L4,l4,false,Timeout);
         var s=States();
         if(first is not null||s.Gateway.Enabled||s.L4.Enabled)
             throw new InvalidOperationException("Manual-start baseline not restored.",first);
+        requireFence?.Invoke();
         Save("restored");
+    }
+    // Caller owns adc-host.lock and the original activation fence. Never
+    // reacquire the lock or publish a successful boot before readback.
+    internal void EnableWithinActivation(Action? afterL4Enabled=null)
+    {
+        if(RunCore(false,integrated:true,afterL4Enabled:afterL4Enabled)!=0)
+            throw new InvalidOperationException("Integrated automatic startup refused.");
+    }
+    internal void RestoreWithinActivation()
+    {
+        requireMajority();
+        var r=Read();
+        var s=States();
+        if(r is null)
+        {
+            if(s.Gateway.Enabled||s.L4.Enabled)
+                throw new InvalidOperationException("Unjournaled startup mode change refused.");
+            return;
+        }
+        if(r.State=="restored"&&!s.Gateway.Enabled&&!s.L4.Enabled)return;
+        Restore(requireMajority);
     }
     // A real OS boot identity, not service PID or wall-clock uptime.
     internal static string CurrentBootIdentity()
@@ -185,6 +210,10 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         var lockPath=Path.Combine(directory,"adc-host.lock");
         using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC host lock",requireSingleLink:true)){}
         using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        return RunCore(recovery,integrated:false);
+    }
+    private int RunCore(bool recovery,bool integrated,Action? afterL4Enabled=null)
+    {
         AdcInitialTiming.Mark("boot-require-committed");
         requireCommitted();
         AdcInitialTiming.Mark("boot-read-receipt");
@@ -207,11 +236,15 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         AdcInitialTiming.Mark("boot-read-identity");
         var originalBoot=CurrentBootIdentity();
         AdcInitialTiming.Mark("boot-save-prepared");
+        if(integrated)requireMajority();
         Save("prepared",create:true);
         try
         {
             AdcInitialTiming.Mark("boot-enable-l4");
             requireMajority();AdcNativeServiceControl.SetBoot(Engine.L4,l4,true,Timeout);
+            // In-process disposable acceptance seam only. The shipping
+            // caller supplies no callback; no CLI/environment fault switch.
+            afterL4Enabled?.Invoke();
             AdcInitialTiming.Mark("boot-enable-gateway");
             requireMajority();AdcNativeServiceControl.SetBoot(Engine.Gateway,gateway,true,Timeout);
             AdcInitialTiming.Mark("boot-verify-running");
@@ -219,6 +252,7 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
             AdcInitialTiming.Mark("boot-recheck-identity");
             if(CurrentBootIdentity()!=originalBoot)throw new InvalidOperationException("Operating-system boot changed during enablement.");
             AdcInitialTiming.Mark("boot-save-enabled");
+            if(integrated)requireMajority();
             Save("enabled",bootIdentity:originalBoot);
             AdcInitialTiming.Mark("boot-enabled");
             Console.WriteLine("ADC_AUTOMATIC_STARTUP_ENABLED");
@@ -227,7 +261,7 @@ internal sealed class AdcBootConfiguration(string directory,string transaction,s
         catch
         {
             AdcInitialTiming.Mark("boot-restore");
-            Restore();
+            Restore(integrated?requireMajority:null);
             AdcInitialTiming.Mark("boot-restored");
             Console.Error.WriteLine("ADC_AUTOMATIC_STARTUP_ROLLED_BACK");
             return 78;

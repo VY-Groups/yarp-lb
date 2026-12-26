@@ -97,6 +97,37 @@ internal static class AdcDeploymentBackupStoreTests
                 File.Move(path+".real",path);
             }
             Must(store.Load(id,1,before.Identity).Identity==before.Identity,"original archive remains recoverable");
+            var gw=AdcRedisCredentialVerifier.Create();
+            var lp=AdcRedisCredentialVerifier.Create();
+            byte[] Authority((byte[] Credential,string Salt,string Verifier) v) =>
+                JsonSerializer.SerializeToUtf8Bytes(new { redisCredentialSaltBase64=v.Salt,
+                    redisCredentialVerifierBase64=v.Verifier });
+            try
+            {
+                var gwAuthority=Authority(gw);
+                var lpAuthority=Authority(lp);
+                var bound=new AdcDeploymentBundle(plan,gateway,l4,before.Identity.ApprovedRevision,
+                    Encoding.UTF8.GetBytes("{}"),gwAuthority,lpAuthority,gw.Credential,lp.Credential);
+                Must(bound.Identity.GatewayCredentialSha256 is not null && bound.Identity.L4CredentialSha256 is not null,
+                    "credential digests bound to signed snapshot");
+                Reject(()=>new AdcDeploymentBundle(plan,gateway,l4,before.Identity.ApprovedRevision,
+                    Encoding.UTF8.GetBytes("{}"),gwAuthority,lpAuthority,lp.Credential,gw.Credential),
+                    "cross-role credential substitution refused");
+                const string credentialId="rollout_2123456789ABCDEF01234567";
+                store.Store(credentialId,1,bound);
+                var reopened=store.Load(credentialId,1,bound.Identity);
+                Must(reopened.Identity==bound.Identity,"protected credential archive reopens with bound identity");
+                var credentialPath=Path.Combine(dir,credentialId+"-1.json");
+                var altered=JsonNode.Parse(File.ReadAllBytes(credentialPath))!.AsObject();
+                altered["gatewayCredential"]=Convert.ToBase64String(lp.Credential);
+                File.WriteAllText(credentialPath,altered.ToJsonString());
+                Reject(()=>store.Load(credentialId,1,bound.Identity),"credential archive substitution refused");
+            }
+            finally
+            {
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(gw.Credential);
+                System.Security.Cryptography.CryptographicOperations.ZeroMemory(lp.Credential);
+            }
             const string fourId="rollout_1123456789ABCDEF01234567";
             var settings=Encoding.UTF8.GetBytes("{\"listener\":true}");
             var four=new AdcDeploymentBundle(plan,gateway,l4,before.Identity.ApprovedRevision,settings);
