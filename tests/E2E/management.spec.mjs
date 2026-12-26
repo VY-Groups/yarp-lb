@@ -1,4 +1,5 @@
 import {test, expect} from '@playwright/test';
+import {get as httpGet} from 'node:http';
 
 // Real Chromium against the real, separate GatewayCore Kestrel process.
 // No HTML mocks, no page.route(), no mocked /admin/api responses.
@@ -943,10 +944,21 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     expect(reloaded.routes['approved-app-route'].ClusterId).toBe('approved-app-pool');
     expect(reloaded.clusters['approved-app-pool'].Metadata['ADC.ServiceGroupTemplate']).toBe('approved-template');
     expect(reloaded.clusters['approved-app-pool'].Destinations['approved-origin'].Address).toBe(browserFixtureOrigin);
-    await expect.poll(async()=>{
-      const forwarded=await fetch('http://127.0.0.1:18889/template-test/proof',{headers:{Host:'app.template.example.invalid'}});
-      return {status:forwarded.status,body:await forwarded.text()};
-    },{timeout:10000}).toEqual({status:200,body:'e2e-origin:/template-test/proof'});
+    // Use node:http so the selected route sees the explicit application Host.
+    // WHATWG fetch may replace a caller-supplied Host with the loopback address.
+    const requestTemplateRoute=()=>new Promise((resolve,reject)=>{
+      const req=httpGet({hostname:'127.0.0.1',port:18889,path:'/template-test/proof',
+        headers:{Host:'app.template.example.invalid'},timeout:3000},res=>{
+        let body='';
+        res.setEncoding('utf8');
+        res.on('data',chunk=>{body+=chunk;});
+        res.on('end',()=>resolve({status:res.statusCode,body}));
+        res.on('error',reject);
+      });
+      req.on('timeout',()=>req.destroy(new Error('Template route request timed out')));
+      req.on('error',reject);
+    });
+    await expect.poll(requestTemplateRoute,{timeout:10000}).toEqual({status:200,body:'e2e-origin:/template-test/proof'});
     await page.locator('#logout').click();
     await expect(page.locator('#auth-screen')).toBeVisible();
     await page.locator('#auth-username').fill('browser_viewer');
