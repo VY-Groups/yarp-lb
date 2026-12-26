@@ -521,7 +521,7 @@ async function bindVirtualService(id) {
         show(String(error), true);
     }
 }
-function routes() { const rows = keys(data.routes).map(id => { const r = data.routes[id]; return `<tr><td><b>${esc(id)}</b><div class="subtle">${esc(r.Metadata?.['ADC.VirtualServer.Id'] || 'Default listener')}</div></td><td class="mono">${esc((r.Match?.Hosts || []).join(', ') || 'Any host')}</td><td class="mono">${esc(r.Match?.Path)}</td><td>${esc(r.ClusterId)}</td><td>${actionBtn('Edit', 'route-edit', id)} ${currentRole === 'Viewer' ? '' : actionBtn('Bind virtual service', 'route-bind-socket', id) + ' ' + actionBtn('Access policy', 'route-access', id)} ${actionBtn('Advanced', 'route-advanced', id)} ${actionBtn('Delete', 'route-delete', id, 'danger-btn mini')}</td></tr>`; }).join(''); return `<div class="toolbar"><div><h2>Websites &amp; routes</h2><p class="subtle">A route matches the client hostname and path, then forwards to a backend group (cluster). Draft changes need approval.</p></div>${actionBtn('+ Add website / API', 'setup-simple-website', '', 'primary')} ${actionBtn('Advanced: add route', 'route-add', '')}</div><div class="tablewrap"><table><thead><tr><th>Route ID</th><th>Hosts</th><th>Path</th><th>Cluster</th><th>Actions</th></tr></thead><tbody>${rows || '<tr><td colspan="5" class="empty">No routes configured. Use Add website / API to create your first draft.</td></tr>'}</tbody></table></div>`; }
+function routes() { const rows = keys(data.routes).map(id => { const r = data.routes[id]; return `<tr><td><b>${esc(id)}</b><div class="subtle">${esc(r.Metadata?.['ADC.VirtualServer.Id'] || 'Default listener')}</div></td><td class="mono">${esc((r.Match?.Hosts || []).join(', ') || 'Any host')}</td><td class="mono">${esc(r.Match?.Path)}</td><td>${esc(r.ClusterId)}</td><td>${actionBtn('Edit', 'route-edit', id)} ${currentRole === 'Viewer' ? '' : actionBtn('Bind virtual service', 'route-bind-socket', id) + ' ' + actionBtn('Access policy', 'route-access', id)} ${actionBtn('Advanced', 'route-advanced', id)} ${actionBtn('Delete', 'route-delete', id, 'danger-btn mini')}</td></tr>`; }).join(''); return `<div class="toolbar"><div><h2>Websites &amp; routes</h2><p class="subtle">A route matches the client hostname and path, then forwards to a backend group (cluster). Draft changes need approval.</p></div>${actionBtn('+ Add website / API', 'setup-simple-website', '', 'primary')}${currentRole === 'Viewer' ? '' : actionBtn('Add from template', 'application-from-template', '')} ${actionBtn('Advanced: add route', 'route-add', '')}</div><div class="tablewrap"><table><thead><tr><th>Route ID</th><th>Hosts</th><th>Path</th><th>Cluster</th><th>Actions</th></tr></thead><tbody>${rows || '<tr><td colspan="5" class="empty">No routes configured. Use Add website / API to create your first draft.</td></tr>'}</tbody></table></div>`; }
 const monitorSourceKey = 'ADC.HealthMonitorSource';
 const compoundModeKey = 'ADC.Health.CompoundMode';
 const compoundPathKey = 'ADC.Health.SecondaryPath';
@@ -866,6 +866,68 @@ function deployServiceGroup(id) {
         data.clusters = { ...data.clusters, [v.id]: group };
         edit();
     });
+}
+function addApplicationFromTemplate() {
+    if (currentRole === 'Viewer')
+        return show('Viewer accounts cannot submit configuration changes', true);
+    if (topologyResponse?.status !== 'design-confirmed')
+        return show('Confirm the gateway architecture first.', true);
+    const templates = keys(data.serviceGroups || {});
+    if (!templates.length)
+        return show('Create a service group template first.', true);
+    modal('Add application from template', 'Create a route and linked backend group in the draft. The existing template supplies its members, policy and monitor. A different administrator must approve the resulting configuration.', [
+        { name: 'id', label: 'Application ID (up to 64 letters, digits, - or _)', value: '' },
+        { name: 'template', label: 'Service group template', value: templates[0], options: templates },
+        { name: 'hostname', label: 'Client hostname (FQDN)', value: '' },
+        { name: 'path', label: 'Route path', value: '/{**catch-all}' }
+    ], v => {
+        const id = String(v.id).trim(), host = String(v.hostname).trim().toLowerCase();
+        const path = String(v.path).trim(), templateId = String(v.template);
+        if (!validId(id) || id.length > 64)
+            throw Error('Enter a valid application ID up to 64 characters.');
+        if (host.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host))
+            throw Error('Enter a valid fully qualified hostname.');
+        if (path.length > 256 || !/^\/(?:[A-Za-z0-9_-]+\/)*(?:[A-Za-z0-9_-]+|\{\*\*catch-all\})?$/.test(path) ||
+            /^\/(?:admin|dashboard|gateway)(?:\/|$)/i.test(path))
+            throw Error('Use a literal path or terminal catch-all outside reserved management paths.');
+        const clusterId = id + '-pool', routeId = id + '-route';
+        if (keys(data.clusters).some(key => key.toLowerCase() === clusterId.toLowerCase()) ||
+            keys(data.routes).some(key => key.toLowerCase() === routeId.toLowerCase()) ||
+            keys(data.clusters).length >= 100)
+            throw Error('The application ID already exists or the group limit was reached.');
+        if (keys(data.routes).some(key => (data.routes[key].Match?.Hosts || []).some((h) => {
+            const match = String(h).toLowerCase();
+            return match === host || match === '*' || (match.startsWith('*.') && host.endsWith(match.slice(1)));
+        })))
+            throw Error('This hostname already matches an existing route.');
+        if (!Object.prototype.hasOwnProperty.call(data.serviceGroups || {}, templateId))
+            throw Error('Service group template not found.');
+        const template = data.serviceGroups?.[templateId];
+        const destinations = Object.create(null);
+        for (const serverId of keys(template.Members)) {
+            const server = data.realServers?.[serverId], member = template.Members[serverId];
+            if (!server || !validCatalogOrigin(server.Address))
+                throw Error('Missing or invalid real server: ' + serverId);
+            Object.defineProperty(destinations, serverId, { value: {
+                    Address: server.Address, Metadata: { Weight: member.Weight, TrafficRole: member.TrafficRole, TrafficState: 'active' }
+                }, enumerable: true, writable: true, configurable: true });
+        }
+        if (!keys(destinations).length)
+            throw Error('The service group template has no members.');
+        const group = { LoadBalancingPolicy: template.Policy, Destinations: destinations,
+            Metadata: { 'ADC.ServiceGroupTemplate': templateId } };
+        if (template.MonitorProfile) {
+            const profile = data.monitorProfiles?.[template.MonitorProfile];
+            if (!profile)
+                throw Error('Referenced monitor profile is missing.');
+            applyMonitorSnapshot({ HealthCheck: { Active: profile.Active }, Metadata: profile.Metadata }, group);
+        }
+        data.clusters = { ...data.clusters, [clusterId]: group };
+        data.routes = { ...data.routes, [routeId]: { ClusterId: clusterId, Match: { Hosts: [host], Path: path } } };
+        view = 'routes';
+        edit();
+        show('Application added to draft. Submit it for independent approval when ready.');
+    }, 'Add to draft');
 }
 function syncLinkedGroup(id) {
     if (currentRole === 'Viewer' || !Object.prototype.hasOwnProperty.call(data.clusters, id))
@@ -2361,6 +2423,10 @@ async function verifiedHaPolicyExport(reply, proposal) {
     return reply.json;
 }
 function act(type, id) {
+    if (type === 'application-from-template') {
+        addApplicationFromTemplate();
+        return;
+    }
     if (type === 'listener-preflight') {
         void editListenerCandidate();
         return;
