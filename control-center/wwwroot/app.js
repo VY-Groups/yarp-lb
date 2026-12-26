@@ -727,13 +727,43 @@ function assignMonitorProfile(id) {
         edit();
     });
 }
+function syncMonitorProfile(id) {
+    if (currentRole === 'Viewer' || !Object.prototype.hasOwnProperty.call(data.monitorProfiles || {}, id))
+        return;
+    const profile = data.monitorProfiles?.[id];
+    if (!profile?.Active)
+        return show('Monitor profile not found.', true);
+    const templates = keys(data.serviceGroups || {}).filter(key => data.serviceGroups?.[key].MonitorProfile === id);
+    const targets = keys(data.clusters).filter(key => templates.includes(data.clusters[key].Metadata?.['ADC.ServiceGroupTemplate']));
+    if (!targets.length)
+        return show('No linked runtime groups use this profile.', true);
+    const updates = Object.create(null);
+    try {
+        for (const key of targets) {
+            const group = JSON.parse(JSON.stringify(data.clusters[key]));
+            if (group.Metadata?.[monitorSourceKey])
+                throw Error('A linked service group also references another monitor.');
+            if (profile.Metadata?.[compoundModeKey])
+                checkCompoundTarget(group);
+            applyMonitorSnapshot({ HealthCheck: { Active: profile.Active }, Metadata: profile.Metadata }, group);
+            updates[key] = group;
+        }
+    }
+    catch (error) {
+        return show(String(error), true);
+    }
+    if (!confirm('Synchronize monitor profile ' + id + ' to linked groups: ' + targets.join(', ') + '? Only draft monitor settings change. Independent approval is required.'))
+        return;
+    data.clusters = { ...data.clusters, ...updates };
+    edit();
+}
 function monitorRegistryPanel() {
     const profiles = data.monitorProfiles || {};
     const rows = keys(profiles).map(id => {
         const p = profiles[id];
-        return `<tr><td>${esc(id)}</td><td>${esc(p.Active?.Path || '—')}</td><td>${esc(p.Metadata?.[compoundModeKey] || 'HTTP')}</td><td>${esc(p.Active?.Interval || '—')} / ${esc(p.Active?.Timeout || '—')}</td><td>${currentRole === 'Viewer' ? '' : actionBtn('Edit profile', 'profile-edit', id) + ' ' + actionBtn('Delete profile', 'profile-delete', id, 'danger-btn mini')}</td></tr>`;
+        return `<tr><td>${esc(id)}</td><td>${esc(p.Active?.Path || '—')}</td><td>${esc(p.Metadata?.[compoundModeKey] || 'HTTP')}</td><td>${esc(p.Active?.Interval || '—')} / ${esc(p.Active?.Timeout || '—')}</td><td>${currentRole === 'Viewer' ? '' : actionBtn('Edit profile', 'profile-edit', id) + ' ' + actionBtn('Sync linked groups', 'profile-sync', id) + ' ' + actionBtn('Delete profile', 'profile-delete', id, 'danger-btn mini')}</td></tr>`;
     }).join('');
-    return `<div class="card"><div class="toolbar"><div><h2>Reusable monitor profiles</h2><p class="subtle">Independent templates; assign a snapshot to a service group. All changes require approval.</p></div>${currentRole === 'Viewer' ? '' : actionBtn('+ Create monitor profile', 'profile-add', '')}</div><div class="tablewrap"><table><thead><tr><th>Profile</th><th>Readiness path</th><th>Mode</th><th>Interval / timeout</th><th>Actions</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No reusable profiles</td></tr>'}</tbody></table></div></div>`;
+    return `<div class="card"><div class="toolbar"><div><h2>Reusable monitor profiles</h2><p class="subtle">Assign snapshots or synchronize linked service groups explicitly. All changes require approval.</p></div>${currentRole === 'Viewer' ? '' : actionBtn('+ Create monitor profile', 'profile-add', '')}</div><div class="tablewrap"><table><thead><tr><th>Profile</th><th>Readiness path</th><th>Mode</th><th>Interval / timeout</th><th>Actions</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No reusable profiles</td></tr>'}</tbody></table></div></div>`;
 }
 const serviceGroupPolicies = ['RoundRobin', 'WeightedRoundRobin', 'WeightedRandom', 'LeastRequests', 'WeightedLeastRequests', 'FastestResponse', 'Adaptive', 'SourceIpHash', 'PrimaryBackup'];
 function editServiceGroup(id = '') {
@@ -2364,6 +2394,10 @@ function act(type, id) {
     }
     if (type === 'profile-add' || type === 'profile-edit') {
         editMonitorProfile(type === 'profile-edit' ? id : '');
+        return;
+    }
+    if (type === 'profile-sync') {
+        syncMonitorProfile(id);
         return;
     }
     if (type === 'profile-delete') {

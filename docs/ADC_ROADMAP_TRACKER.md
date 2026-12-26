@@ -135,3 +135,14 @@ P2-30 proposed: protected fresh activation intent, same local host lock and Raft
 P2-31 proposed: initial activation optional pinned private administrator input, real isolated pinned mTLS bootstrap/login, exact policy revision acknowledgement, CSRF and real in-memory session cookies; refuses interactive OTP/SSO rather than bypassing it. Ordinary deployment continues to require the pre-provisioned session file. Fresh actual signed-package integrated startup and rollback, boot configuration and existing-install upgrades remain open.
 
 P2-32 proposed: post-commit native automatic startup, exact Windows startup-mode projection and pinned Linux systemd enablement; durable intent and recovery, restore manual boot on partial failure without changing active runtime. Native reboot acceptance, full commercial installer and upgrade rollback remain open.
+
+## Phase 4 — linked monitor profile synchronization (proposed)
+
+The Control Center can explicitly synchronize a changed monitor profile to
+runtime groups linked through service-group templates. The draft operation
+preflights all targets, preserves unrelated group and destination settings,
+and leaves independent snapshots unchanged. Operators review and submit the
+result through the existing two-person approval flow. Backend and signed
+fleet validation still reject divergent linked snapshots. Browser regression
+covers cancellation, synchronization and snapshot isolation. Exact-head CI
+and independent review remain required.
