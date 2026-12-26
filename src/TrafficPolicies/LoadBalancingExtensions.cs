@@ -219,17 +219,25 @@ public sealed class FastestResponsePolicy : ILoadBalancingPolicy
     public DestinationState? PickDestination(HttpContext context, ClusterState cluster,
         IReadOnlyList<DestinationState> availableDestinations)
     {
-        DestinationState? best = null, exploration = null;
+        DestinationState? best = null, exploration = null, fallback = null;
         var bestScore = double.PositiveInfinity;
+        var explorationDistance = int.MaxValue;
         var count = 0;
         var cursor = cursors.GetValue(cluster, static _ => new Cursor());
         var ticket = unchecked((ulong)Interlocked.Increment(ref cursor.Value));
         var now = System.Diagnostics.Stopwatch.GetTimestamp();
-        foreach (var candidate in availableDestinations)
+        for (var i = 0; i < availableDestinations.Count; i++)
         {
+            var candidate = availableDestinations[i];
             if (TrafficLifecycle.IsDraining(candidate)) continue;
             count++;
-            if (Random.Shared.Next(count) == 0) exploration = candidate;
+            if (Random.Shared.Next(count) == 0) fallback = candidate;
+            var distance = LoadBalancingCore.ExplorationDistance(ticket, availableDestinations.Count, i);
+            if (distance < explorationDistance)
+            {
+                explorationDistance = distance;
+                exploration = candidate;
+            }
             if (!Samples.TryGetValue(candidate, out var sample)) continue;
             lock (sample)
             {
@@ -243,6 +251,6 @@ public sealed class FastestResponsePolicy : ILoadBalancingPolicy
                 }
             }
         }
-        return ticket % 8 == 0 ? exploration : best ?? exploration;
+        return exploration ?? best ?? fallback;
     }
 }

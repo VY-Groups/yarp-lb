@@ -208,7 +208,7 @@ public static class EngineConfigContract
                 !Num(listener["ListenPort"],1025,65535) ||
                 (!IPAddress.IsLoopback(address) && (!allowPublicBind || !publicOptIn)) ||
                 (listener.TryGetPropertyValue("BalancingPolicy", out var balancing) &&
-                 (!Str(balancing, out var policy) || policy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections" or "PrimaryBackup") ||
+                 (!Str(balancing, out var policy) || policy is not ("RoundRobin" or "WeightedRoundRobin" or "WeightedRandom" or "SourceIpHash" or "WeightedLeastConnections" or "PrimaryBackup" or "FastestResponse" or "Adaptive") ||
                   (ReferenceEquals(section, udp) && policy == "WeightedLeastConnections"))) ||
                 (listener.TryGetPropertyValue("TcpMaxConnections", out var tcpLimit) &&
                  !Num(tcpLimit,1,4096)) ||
@@ -226,9 +226,18 @@ public static class EngineConfigContract
                 return false;
             var hashEndpoints = new HashSet<IPEndPoint>();
             Str(listener["BalancingPolicy"], out var selectedPolicy);
+            var sharedRequired = false;
+            if (listener.TryGetPropertyValue("RequireSharedPersistence",out var sharedValue) &&
+                (sharedValue is not JsonValue sharedFlag || !sharedFlag.TryGetValue<bool>(out sharedRequired)))
+                return false;
+            if (sharedRequired && selectedPolicy != "SourceIpHash") return false;
             var primaryBackup = selectedPolicy == "PrimaryBackup";
-            var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup";
-            if (primaryBackup && ReferenceEquals(section, udp) &&
+            var latencyPolicy = selectedPolicy is "FastestResponse" or "Adaptive";
+            var distinctEndpoints = selectedPolicy is "SourceIpHash" or "PrimaryBackup" or "FastestResponse" or "Adaptive" ||
+                backends.Any(b=>b is JsonObject backendRow && Num(backendRow["MaxActiveFlows"],1,4096));
+            if (listener.TryGetPropertyValue("SlowStartSeconds", out var slowStart) &&
+                !Num(slowStart,0,latencyPolicy ? 600 : 0)) return false;
+            if ((primaryBackup || latencyPolicy || sharedRequired) && ReferenceEquals(section, udp) &&
                 (!Str(listener["UdpProbePayload"], out var request) ||
                  !Str(listener["UdpProbeExpectedResponse"], out var response) ||
                  System.Text.Encoding.UTF8.GetByteCount(request) > 512 ||
@@ -240,6 +249,7 @@ public static class EngineConfigContract
                 if (b is not JsonObject backend || !Ip(backend["Host"],out var backendIp) ||
                     !Num(backend["Port"],1,65535) ||
                     (backend.TryGetPropertyValue("Weight", out var weight) && !Num(weight,1,100)) ||
+                    (backend.TryGetPropertyValue("MaxActiveFlows",out var maxFlows) && !Num(maxFlows,0,4096)) ||
                     (backend["DrainNewConnections"] is not null &&
                      !Bool(backend["DrainNewConnections"]))) return false;
                 if (backend.TryGetPropertyValue("Priority", out var priority) &&
