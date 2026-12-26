@@ -1,0 +1,35 @@
+name: Windows Redis TLS source-build feasibility
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/adc-windows-redis-build-probe.yml'
+      - 'tests/WindowsRedisBuild/**'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  source-build:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Pinned setup action; pacman verifies signed packages. The installed
+      # package versions and resulting binary digests are recorded for review,
+      # not claimed reproducible or approved for public redistribution.
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
+        with:
+          msystem: MSYS
+          update: true
+          install: gcc make pkg-config libopenssl openssl-devel openssl curl tar gzip binutils
+      - name: Build pinned Redis source and exercise real TLS locally
+        shell: msys2 {0}
+        run: bash tests/WindowsRedisBuild/probe.sh
+      - name: Publish text-only build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-redis-source-build-evidence
+          path: windows-redis-build-evidence/
+          if-no-files-found: error
+          retention-days: 7
