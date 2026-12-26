@@ -1,8 +1,10 @@
 import {test, expect} from '@playwright/test';
+import {get as httpGet} from 'node:http';
 
 // Real Chromium against the real, separate GatewayCore Kestrel process.
 // No HTML mocks, no page.route(), no mocked /admin/api responses.
 test('browser: bootstrap, navigation, onboarding, websites, route edit, users and reset', async ({page}) => {
+  test.setTimeout(150000);
   const pageErrors=[];
   async function openNav(view) {
     const nav = page.locator('button.nav[data-view="'+view+'"]');
@@ -36,6 +38,9 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
   await page.locator('#privacy-accept').click();
   await expect(page.locator('#app-shell')).toBeVisible();
   await expect(page.locator('#user-badge')).toContainText('browseradmin');
+  // The isolated browser harness starts this real loopback origin before Kestrel.
+  const browserFixtureOrigin=await page.evaluate(async()=> (await (await fetch('/admin/api/state')).json()).clusters.fixture.Destinations.origin.Address);
+  expect(browserFixtureOrigin).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/);
   // Legacy dashboard fixture has no isolated unified listener plan.
   expect(await page.evaluate(async()=> (await fetch('/admin/api/adc-deployment-readiness')).status)).toBe(503);
   const accepted=await page.evaluate(async()=>await (await fetch('/admin/api/session')).json());
@@ -471,6 +476,23 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await page.locator('[data-action="monitor-edit"][data-id="browser-template-pool"]').click();
     await expect(page.locator('#f-path')).toHaveValue('/health/original');
     await page.locator('#editor button[value="cancel"]').click();
+    await openNav('routes');
+    await page.locator('[data-action="application-from-template"]').click();
+    await page.locator('#f-id').fill('browser-app');
+    await page.locator('#f-template').selectOption('browser-template');
+    await page.locator('#f-hostname').fill('app.example.invalid');
+    await page.locator('#f-path').fill('/admin/{**catch-all}');
+    await page.locator('#confirm').click();
+    await expect(page.locator('#modal')).toBeVisible();
+    await page.locator('#f-path').fill('/app/{**catch-all}');
+    await page.locator('#confirm').click();
+    await expect(page.locator('[data-action="route-edit"][data-id="browser-app-route"]')).toBeVisible();
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('[data-action="route-delete"][data-id="browser-app-route"]').click();
+    await openNav('clusters');
+    await expect(page.locator('[data-action="group-sync"][data-id="browser-app-pool"]')).toBeVisible();
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('[data-action="cluster-delete"][data-id="browser-app-pool"]').click();
     await page.locator('[data-action="service-group-delete"][data-id="browser-template"]').click();
     await expect(page.locator('#notice')).toContainText('Unlink dependent runtime groups first');
     await page.locator('[data-action="service-group-members"][data-id="browser-template"]').click();
@@ -866,6 +888,77 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await openNav('adcmap');
     await expect(page.locator('#adc-service-map')).toContainText('Approved configuration snapshot');
     await expect(page.locator('#adc-service-map')).toContainText('employee-site-route');
+    // Exercise the generated template through the real two-person approval
+    // flow and the live YARP listener, using only the disposable loopback origin.
+    await page.locator('#logout').click();
+    await expect(page.locator('#auth-screen')).toBeVisible();
+    await page.locator('#auth-username').fill('browseradmin');
+    await page.locator('#auth-password').fill('Browser-secret-long-4096!');
+    await page.locator('#auth-submit').click();
+    await expect(page.locator('#privacy-screen')).toBeVisible();
+    await page.locator('#privacy-accept').click();
+    await expect(page.locator('#app-shell')).toBeVisible();
+    await openNav('backends');
+    await page.locator('[data-action="real-server-add"]').click();
+    await page.locator('#f-id').fill('approved-origin');
+    await page.locator('#f-address').fill(browserFixtureOrigin);
+    await page.locator('#f-description').fill('Disposable browser origin');
+    await page.locator('#confirm').click();
+    await openNav('clusters');
+    await page.locator('[data-action="service-group-add"]').click();
+    await page.locator('#f-id').fill('approved-template');
+    await page.locator('#f-server').selectOption('approved-origin');
+    await page.locator('#f-monitor').selectOption('(none)');
+    await page.locator('#confirm').click();
+    await openNav('routes');
+    await page.locator('[data-action="application-from-template"]').click();
+    await page.locator('#f-id').fill('approved-app');
+    await page.locator('#f-template').selectOption('approved-template');
+    await page.locator('#f-hostname').fill('app.template.example.invalid');
+    await page.locator('#f-path').fill('/template-test/{**catch-all}');
+    await page.locator('#confirm').click();
+    await page.locator('#save').click();
+    await page.locator('#f-reason').fill('Approve disposable template application');
+    await page.locator('#confirm').click();
+    await expect(page.locator('#modal')).toBeHidden();
+    expect(await page.evaluate(async()=> (await (await fetch('/admin/api/state')).json()).routes['approved-app-route'])).toBeUndefined();
+    await page.locator('#logout').click();
+    await expect(page.locator('#auth-screen')).toBeVisible();
+    await page.locator('#auth-username').fill('browser_reviewer');
+    await page.locator('#auth-password').fill('Browser-reviewer-long-pass!');
+    await page.locator('#auth-submit').click();
+    await expect(page.locator('#privacy-screen')).toBeVisible();
+    await page.locator('#privacy-accept').click();
+    await expect(page.locator('#app-shell')).toBeVisible();
+    await openNav('approvals');
+    const pendingRow=page.locator('tr').filter({hasText:'Approve disposable template application'});
+    await expect(pendingRow).toContainText('Pending');
+    await pendingRow.locator('[data-action="approval-review"]').click();
+    await page.locator('[data-action="approval-approve"]').click();
+    await page.locator('#f-reason').fill('Reviewed generated route and linked group');
+    await page.locator('#confirm').click();
+    await expect(page.locator('#content')).toContainText('Approved');
+    await page.reload();
+    await expect(page.locator('#app-shell')).toBeVisible();
+    const reloaded=await page.evaluate(async()=>await (await fetch('/admin/api/state')).json());
+    expect(reloaded.routes['approved-app-route'].ClusterId).toBe('approved-app-pool');
+    expect(reloaded.clusters['approved-app-pool'].Metadata['ADC.ServiceGroupTemplate']).toBe('approved-template');
+    expect(reloaded.clusters['approved-app-pool'].Destinations['approved-origin'].Address).toBe(browserFixtureOrigin);
+    // Use node:http so the selected route sees the explicit application Host.
+    // WHATWG fetch may replace a caller-supplied Host with the loopback address.
+    const requestTemplateRoute=()=>new Promise((resolve,reject)=>{
+      const req=httpGet({hostname:'127.0.0.1',port:18889,path:'/template-test/proof',
+        headers:{Host:'app.template.example.invalid'},timeout:3000},res=>{
+        let body='';
+        res.setEncoding('utf8');
+        res.on('data',chunk=>{body+=chunk;});
+        res.on('end',()=>resolve({status:res.statusCode,body}));
+        res.on('error',reject);
+      });
+      req.on('timeout',()=>req.destroy(new Error('Template route request timed out')));
+      req.on('error',reject);
+    });
+    await expect.poll(requestTemplateRoute,{timeout:10000}).toEqual({status:200,body:'e2e-origin:/template-test/proof'});
     await page.locator('#logout').click();
     await expect(page.locator('#auth-screen')).toBeVisible();
     await page.locator('#auth-username').fill('browser_viewer');
