@@ -4330,6 +4330,17 @@ app.MapReverseProxy(proxyPipeline =>
     {
         foreach(var key in context.Request.Headers.Keys.Where(SecureAffinityDraft.ReservedHeader).ToArray())
             context.Request.Headers.Remove(key);
+        // Affinity has already selected the destination. The query routing
+        // key is a gateway control value and must not reach the origin.
+        var selected = context.GetReverseProxyFeature().Cluster.Config;
+        if (selected.Metadata?.TryGetValue(SecureAffinityDraft.Marker, out var mode) == true &&
+            mode == SecureAffinityDraft.QueryKey)
+        {
+            var raw = context.Request.QueryString.Value;
+            var filtered = SecureAffinityDraft.StripRoutingQuery(raw);
+            if (!string.Equals(raw, filtered, StringComparison.Ordinal))
+                context.Request.QueryString = new QueryString(filtered);
+        }
         await next();
     });
     proxyPipeline.UseLoadBalancing();
