@@ -31,6 +31,13 @@ internal static class CompoundDiagnosticsTests
             var origin = new Uri("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + "/");
             using var client = new HttpClient(new TestHandler(origin));
             Check(!CompoundProbeSettings.TryTarget(origin, "//other.invalid/", out _), "same-origin guard");
+            var basePath = new Uri("https://trusted.invalid/base/");
+            Check(CompoundProbeSettings.TryDiagnosticTarget(basePath, "/ready", out var resolved) &&
+                resolved!.AbsoluteUri == "https://trusted.invalid/base/ready", "preserve diagnostic base path");
+            Check(!CompoundProbeSettings.TryDiagnosticTarget(basePath, "/https://other.invalid/", out _) &&
+                !CompoundProbeSettings.TryDiagnosticTarget(basePath, "//other.invalid/", out _) &&
+                !CompoundProbeSettings.TryDiagnosticTarget(basePath, "/\\\\other.invalid/", out _),
+                "reject cross-origin diagnostic targets");
             var and = await CompoundDiagnostics.EvaluateAsync(client, origin, "/ready", new("AND", "/other"), CancellationToken.None);
             Check(!and.Passed && and.Checks.Count == 3 && and.Checks[0].Passed &&
                 and.Checks[1].Passed && !and.Checks[2].Passed && and.Checks[2].HttpStatus == 503, "AND rejects failed check");

@@ -33,6 +33,21 @@ public sealed record CompoundProbeSettings(string Mode, string? SecondaryPath)
         !path.StartsWith("//", StringComparison.Ordinal) && !path.Contains('\\') &&
         !path.Contains('#') && !path.Any(char.IsControl);
 
+    // Preserve the existing destination base-path behavior for ordinary HTTP
+    // diagnostics, while preventing an absolute URI from replacing its origin.
+    public static bool TryDiagnosticTarget(Uri origin, string? path, out Uri? target)
+    {
+        target = null;
+        if (!origin.IsAbsoluteUri || origin.Scheme is not ("http" or "https") ||
+            origin.UserInfo.Length != 0 || !ValidPath(path)) return false;
+        if (!Uri.TryCreate(origin, path!.TrimStart('/'), out var candidate) ||
+            candidate.Scheme != origin.Scheme || candidate.Port != origin.Port ||
+            !string.Equals(candidate.IdnHost, origin.IdnHost, StringComparison.OrdinalIgnoreCase) ||
+            candidate.UserInfo.Length != 0) return false;
+        target = candidate;
+        return true;
+    }
+
     public static bool TryTarget(Uri origin, string? path, out Uri? target)
     {
         target = null;
