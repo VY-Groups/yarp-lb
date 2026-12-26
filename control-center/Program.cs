@@ -3107,13 +3107,13 @@ app.MapPost("/admin/api/probe", async (IHttpClientFactory factory, HttpContext c
             var status = "unreachable"; int? code = null;
             try
             {
-                if (Uri.TryCreate(addr, UriKind.Absolute, out var baseUri) && (baseUri.Scheme == "https" || baseUri.Scheme == "http"))
+                if (Uri.TryCreate(addr, UriKind.Absolute, out var baseUri) &&
+                    CompoundProbeSettings.TryDiagnosticTarget(baseUri, path, out var target))
                 {
                     using var client = factory.CreateClient("probe");
                     using var cts = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted);
                     cts.CancelAfter(TimeSpan.FromSeconds(3));
-                    var target = new Uri(baseUri, path.TrimStart('/'));
-                    using var response = await client.GetAsync(target, cts.Token);
+                    using var response = await client.GetAsync(target!, cts.Token);
                     code = (int)response.StatusCode;
                     status = response.IsSuccessStatusCode ? "reachable" : "http-error";
                 }

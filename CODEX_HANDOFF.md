@@ -1,5 +1,12 @@
 # GatewayCore — Codex handoff, verified repository snapshot
 
+## Current continuation — 2026-12-26
+
+- The independently approved health-diagnostics PR #677 merged into `main` at `fc5682956beffbcefae541678bb2acc2f182b9eb` after 31/31 pre-merge workflows passed. Fresh post-merge workflows are required; no production release is implied.
+- Phase 3 integration is draft PR #675; Phase 4 increments #676 and #678 are stacked on it. Reconcile the stack to the #677 change without rewriting branch history. Require fresh exact-head CI and independent approval before integrating into main. Historical Phase 3 branches are not separate merge candidates when their changes are already covered by #675.
+- The manual licensed Windows Redis TLS artifact and independently reviewed manifest pin remain required for activation, rotation/interruption recovery, rollback, and two-version HTTPS/TCP/UDP acceptance. Linux hosted acceptance does not establish Windows acceptance or physical reboot/HA/capacity acceptance under #36. Production remains NO-GO.
+
+
 ## Verified continuation — frozen software candidate (2026-11-24)
 
 - Frozen test pre-release: [`v0.1.0-test.13`](https://github.com/VY%2DGroups/yarp-lb/releases/tag/v0.1.0-test.13), built from source commit `b6f9fe749f7419ecc8b97e51680dca79b14c0cea`. It contains Windows x64 and Linux x64 candidate archives, `SHA256SUMS.txt`, frozen evidence, and offline install/upgrade/rollback instructions.
