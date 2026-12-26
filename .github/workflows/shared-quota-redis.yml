@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - "control-center/SharedPeerRateLimiter.cs"
+      - "control-center/BoundedDistributedPersistence.cs"
       - "control-center/GatewayCoreYarp.csproj"
       - "control-center/Program.cs"
       - "tests/SharedQuota/**"
