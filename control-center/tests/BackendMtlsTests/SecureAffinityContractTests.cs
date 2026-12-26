@@ -8,6 +8,12 @@ internal static class SecureAffinityContractTests
             if (!ok) throw new Exception("Secure affinity: " + label);
             Console.WriteLine("PASS: " + label);
         }
+        Check(SecureAffinityDraft.StripRoutingQuery("?keep=a%2Bb&gc%5Froute_key=alpha&z=two") ==
+            "?keep=a%2Bb&z=two", "routing query consumed without changing other encoding");
+        Check(SecureAffinityDraft.StripRoutingQuery("?GC_ROUTE_KEY=a&gc_route_key=b") is null,
+            "all routing query spellings removed");
+        Check(SecureAffinityDraft.StripRoutingQuery("?other=gc_route_key%3Da") == "?other=gc_route_key%3Da" &&
+            SecureAffinityDraft.StripRoutingQuery(null) is null, "unrelated query unchanged");
         var admission = new HttpPersistenceAdmission();
         var hold = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var active = Enumerable.Range(0, 64).Select(_ =>

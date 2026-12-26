@@ -889,6 +889,10 @@ def verify_advanced_affinity(base, https_base, admin, operator, reviewer, origin
                           name+" stable real origin selection; routing control header is consumed")
             check(client.get(https_base+"/advanced-affinity-test/advanced-key",headers={"X-GatewayCore-Route-Key":"bad key"}).status_code==503,
                   "malformed header route key refused")
+            forwarded=client.get(https_base+"/advanced-affinity-test/advanced-query?keep=a%2Bb&gc%5Froute_key=alpha&z=two")
+            check(forwarded.status_code==200 and forwarded.text==
+                  "e2e-origin:/advanced-affinity-test/advanced-query?keep=a%2Bb&z=two",
+                  "query routing key consumed before real origin without changing other query values")
             check(client.get(https_base+"/advanced-affinity-test/advanced-query?gc_route_key=a&gc_route_key=b").status_code==503,
                   "duplicate URL route key refused")
             # Force the initially pinned backend to drain; existing credentials
