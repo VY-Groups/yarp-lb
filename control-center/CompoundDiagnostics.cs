@@ -73,7 +73,12 @@ public static class CompoundDiagnostics
         }
         var results = await Task.WhenAll(tasks);
         cancellationToken.ThrowIfCancellationRequested();
-        return new(settings.Mode == "AND" ? results.All(r => r.Passed) : results.Any(r => r.Passed), results);
+        // TCP connectivity is mandatory. AND/OR combines only HTTP readiness
+        // outcomes, matching the active compound health contract.
+        var httpReady = settings.Mode == "AND"
+            ? results.Skip(1).All(r => r.Passed)
+            : results.Skip(1).Any(r => r.Passed);
+        return new(results[0].Passed && httpReady, results);
     }
 
     private static async Task<CompoundProbeObservation> TcpAsync(Uri origin, CancellationToken token)

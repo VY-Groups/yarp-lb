@@ -35,9 +35,22 @@ internal static class CompoundDiagnosticsTests
             Check(!and.Passed && and.Checks.Count == 3 && and.Checks[0].Passed &&
                 and.Checks[1].Passed && !and.Checks[2].Passed && and.Checks[2].HttpStatus == 503, "AND rejects failed check");
             var or = await CompoundDiagnostics.EvaluateAsync(client, origin, "/ready", new("OR", "/other"), CancellationToken.None);
-            Check(or.Passed, "OR allows at least one passing check");
+            Check(or.Passed, "OR allows one passing HTTP check with TCP connected");
+            var neither = await CompoundDiagnostics.EvaluateAsync(client, origin, "/unready", new("OR", "/other"), CancellationToken.None);
+            Check(!neither.Passed && neither.Checks[0].Passed &&
+                !neither.Checks[1].Passed && !neither.Checks[2].Passed, "OR rejects both failed HTTP checks despite TCP success");
+            var secondary = await CompoundDiagnostics.EvaluateAsync(client, origin, "/unready", new("OR", "/ready"), CancellationToken.None);
+            Check(secondary.Passed && !secondary.Checks[1].Passed && secondary.Checks[2].Passed,
+                "OR permits secondary HTTP readiness");
+            var primaryOnly = await CompoundDiagnostics.EvaluateAsync(client, origin, "/unready", new("OR", null), CancellationToken.None);
+            Check(!primaryOnly.Passed, "OR without secondary still requires HTTP readiness");
             var all = await CompoundDiagnostics.EvaluateAsync(client, origin, "/ready", new("AND", null), CancellationToken.None);
             Check(all.Passed && all.Checks.Count == 2, "AND succeeds on TCP and HTTP");
+            // The HTTP test handler returns success independently of the socket.
+            listener.Stop();
+            var noTcp = await CompoundDiagnostics.EvaluateAsync(client, origin, "/ready", new("OR", "/other"), CancellationToken.None);
+            Check(!noTcp.Passed && !noTcp.Checks[0].Passed && noTcp.Checks[1].Passed,
+                "OR rejects failed TCP even when HTTP reports success");
             using var canceled = new CancellationTokenSource();
             canceled.Cancel();
             try
