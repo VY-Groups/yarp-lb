@@ -60,9 +60,26 @@ internal static class L4LatencyAcceptance
         Console.WriteLine("ADC_L4_LATENCY_SCORE_CONTRACT_PASS");
     }
 
+    // Winsock may deliver ICMP port-unreachable for a reply sent to a
+    // retired ephemeral UDP probe/relay as WSAECONNRESET on the next receive.
+    // Only this fixture receive error is recoverable; do not mask send errors
+    // or other socket failures, and bound consecutive resets.
+    private static bool RetiredUdpPeerReset(bool windows,SocketError error,int consecutive) =>
+        windows&&error==SocketError.ConnectionReset&&consecutive<8;
+
+    private static void UdpResetContracts()
+    {
+        Must(RetiredUdpPeerReset(true,SocketError.ConnectionReset,0),"Windows retired UDP peer reset can resume receive");
+        Must(!RetiredUdpPeerReset(false,SocketError.ConnectionReset,0),"non-Windows reset remains a failure");
+        Must(!RetiredUdpPeerReset(true,SocketError.ConnectionRefused,0),"unrelated receive error remains a failure");
+        Must(!RetiredUdpPeerReset(true,SocketError.AddressNotAvailable,0),"invalid local socket remains a failure");
+        Must(!RetiredUdpPeerReset(true,SocketError.ConnectionReset,8),"repeated reset budget is bounded");
+    }
+
     internal static async Task RunAsync(string dll,string scratch,CancellationToken outer)
     {
         ScoreContracts();
+        UdpResetContracts();
         const int tcpFast=19042,tcpAdaptive=19043,udpFast=19044,udpAdaptive=19045;
         const int tcpBase=19161,udpBase=19171;
         using var lifetime=CancellationTokenSource.CreateLinkedTokenSource(outer);
@@ -124,25 +141,68 @@ internal static class L4LatencyAcceptance
         }
         async Task ServeUdp(UdpClient backend,int i)
         {
+            int consecutiveResets=0;
+            // A delayed health reply must not block the same backend's receive
+            // loop, application echo, or the other listener's probe. Otherwise
+            // two concurrent probes can queue and artificially fail the engine's
+            // real 500 ms health deadline on a busy hosted runner.
+            var delayedProbes=new List<Task>();
+            async Task ReplyLater(IPEndPoint peer)
+            {
+                await Task.Delay(140,token);
+                await backend.Client.SendToAsync(Encoding.UTF8.GetBytes("latency-ok"),
+                    SocketFlags.None,peer,token);
+            }
             try
             {
                 while(!token.IsCancellationRequested)
                 {
-                    var packet=await backend.ReceiveAsync(token);
+                    for(var pending=delayedProbes.Count-1;pending>=0;pending--)
+                    {
+                        if(!delayedProbes[pending].IsCompleted)continue;
+                        await delayedProbes[pending];delayedProbes.RemoveAt(pending);
+                    }
+                    UdpReceiveResult packet;
+                    try
+                    {
+                        packet=await backend.ReceiveAsync(token);
+                        consecutiveResets=0;
+                    }
+                    catch(SocketException ex) when(RetiredUdpPeerReset(OperatingSystem.IsWindows(),
+                        ex.SocketErrorCode,consecutiveResets))
+                    {
+                        if(token.IsCancellationRequested)break;
+                        consecutiveResets++;
+                        Console.WriteLine("ADC_L4_LATENCY_RETIRED_UDP_PEER_RESET "+i);
+                        continue;
+                    }
                     var message=Encoding.UTF8.GetString(packet.Buffer);
                     if(message=="latency-check")
                     {
                         if(Volatile.Read(ref udpHealthy[i])==0)continue;
-                        if(i==1)await Task.Delay(140,token);
-                        await backend.SendAsync(Encoding.UTF8.GetBytes("latency-ok"),packet.RemoteEndPoint,token);
+                        if(i==1)
+                        {
+                            Must(delayedProbes.Count<16,"bounded delayed probe fixture");
+                            delayedProbes.Add(ReplyLater(packet.RemoteEndPoint));
+                        }
+                        else await backend.Client.SendToAsync(Encoding.UTF8.GetBytes("latency-ok"),
+                            SocketFlags.None,packet.RemoteEndPoint,token);
                         continue;
                     }
                     Interlocked.Increment(ref udpDelivered[i]);
-                    await backend.SendAsync(Encoding.UTF8.GetBytes(((char)('A'+i))+"|"+message),packet.RemoteEndPoint,token);
+                    await backend.Client.SendToAsync(Encoding.UTF8.GetBytes(((char)('A'+i))+"|"+message),
+                        SocketFlags.None,packet.RemoteEndPoint,token);
                 }
             }
             catch(Exception ex) when(token.IsCancellationRequested &&
-                ex is OperationCanceledException or SocketException or ObjectDisposedException){}
+                (ex is OperationCanceledException or ObjectDisposedException ||
+                 ex is SocketException socket &&
+                    socket.SocketErrorCode is SocketError.OperationAborted or SocketError.Interrupted)){}
+            finally
+            {
+                try { await Task.WhenAll(delayedProbes); }
+                catch(OperationCanceledException) when(token.IsCancellationRequested){}
+            }
         }
         object Listener(string name,int port,int backendBase,string policy) =>new
         {
@@ -274,7 +334,8 @@ internal static class L4LatencyAcceptance
             Must((await Tcp(tcpFast,"tcp")) is "A|tcp" or "B|tcp","TCP connect-latency policy forwards actual stream");
             Must((await Tcp(tcpAdaptive,"tcp")) is "A|tcp" or "B|tcp","adaptive TCP forwards actual stream");
             Must((await Udp(NewUdp(udpAdaptive),"udp")) is "A|udp" or "B|udp","adaptive UDP forwards actual datagram");
-            await StopTcp(0);Volatile.Write(ref udpHealthy[0],0);await Health(0,false);
+            await StopTcp(0);Volatile.Write(ref udpHealthy[0],0);await Health(0,false);await Health(1,true);
+            Console.WriteLine("ADC_L4_LATENCY_FALLBACK_READY");
             var pinnedFast=NewUdp(udpFast);var pinnedAdaptive=NewUdp(udpAdaptive);
             Must(await Tcp(tcpFast,"fallback")=="B|fallback"&&await Tcp(tcpAdaptive,"fallback")=="B|fallback",
                 "both TCP latency policies exclude failed probe");
@@ -285,7 +346,8 @@ internal static class L4LatencyAcceptance
             Must(await Udp(NewUdp(udpFast),"restored")=="A|restored","faster UDP backend restored by successful probes");
             Must(await Udp(pinnedFast,"pinned")=="B|pinned"&&await Udp(pinnedAdaptive,"pinned")=="B|pinned",
                 "existing relays remain pinned after recovery");
-            await StopTcp(1);Volatile.Write(ref udpHealthy[1],0);await Health(1,false);
+            await StopTcp(1);Volatile.Write(ref udpHealthy[1],0);await Health(1,false);await Health(0,true);
+            Console.WriteLine("ADC_L4_LATENCY_SOLE_BACKEND_READY");
             Must(await Tcp(tcpFast,"only")=="A|only"&&await Tcp(tcpAdaptive,"only")=="A|only"&&
                  await Udp(NewUdp(udpFast),"only")=="A|only"&&await Udp(NewUdp(udpAdaptive),"only")=="A|only",
                  "sole fresh backend accepts traffic including adaptive ramp");
@@ -293,6 +355,7 @@ internal static class L4LatencyAcceptance
             await RefusedTcp(tcpFast);await RefusedTcp(tcpAdaptive);
             await RefusedUdp(udpFast);await RefusedUdp(udpAdaptive);
             StartTcp(1);Volatile.Write(ref udpHealthy[1],1);await Health(1,true);
+            Console.WriteLine("ADC_L4_LATENCY_RECOVERY_READY");
             Must(await Tcp(tcpFast,"recovery")=="B|recovery"&&await Tcp(tcpAdaptive,"recovery")=="B|recovery"&&
                  await Udp(NewUdp(udpFast),"recovery")=="B|recovery"&&await Udp(NewUdp(udpAdaptive),"recovery")=="B|recovery",
                 "both latency policies recover all-down pool without restart");
