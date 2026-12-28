@@ -1,0 +1,69 @@
+name: Dispatch independently authorized Windows acceptance for PR 675
+on:
+  push:
+    branches:
+      - codex/dispatch-675-reviewed-windows-11752cdf
+    paths:
+      - '.github/workflows/dispatch-675-reviewed-windows.yml'
+permissions: {}
+concurrency:
+  group: adc-reviewed-windows-675-11752cdf
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    if: github.repository == 'VY-Groups/yarp-lb' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Verify exact independent review and dispatch only the authorized candidate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: VY-Groups/yarp-lb
+          TARGET_REF: codex/adc-phase3-managed-redis-split-preflight
+          CANDIDATE: 11752cdfa07dc2e34f5514e6a52216dc520b03f5
+          RECIPE: B64F1A108CD0F5D8BA34E4928F8273BFB884351AC4DE14CFE54B1F88E42DFD6E
+          TOOLCHAIN: AAF70C1753252BDF522BC3513BFD002B38F25A9A20CF1EF528BAF1157E8358D7
+          PREVIOUS: dd57db74a17338b6f08963fb83be46a8db0a0545
+          WORKFLOW: adc-windows-redis-build-probe.yml
+        run: |
+          set -euo pipefail
+          # No checkout or third-party action. All parameters are fixed,
+          # reviewed public values. This token remains within this job.
+          gh api "repos/$REPO/pulls/675" |
+            jq -e --arg repo "$REPO" --arg ref "$TARGET_REF" --arg sha "$CANDIDATE" \
+              '.state == "open" and .head.repo.full_name == $repo and .head.ref == $ref and .head.sha == $sha and .base.ref == "main"' >/dev/null
+          gh api "repos/$REPO/pulls/675/reviews/6530696331" |
+            jq -e --arg sha "$CANDIDATE" --arg recipe "$RECIPE" --arg toolchain "$TOOLCHAIN" --arg previous "$PREVIOUS" --arg ref "$TARGET_REF" --arg workflow "$WORKFLOW" \
+              '.user.login == "yashkumardubey" and .user.id == 80275104 and .state == "COMMENTED" and .commit_id == $sha and
+              (.body | contains("source-build execution authorized, merge approval withheld.") and
+              contains("for disposable licensed acceptance execution only") and
+              contains("workflow: " + $workflow) and contains("ref: " + $ref) and
+              contains("run_licensed=true") and contains("approved_candidate_sha=" + $sha) and
+              contains("approved_recipe_sha256=" + $recipe) and contains("approved_toolchain_sha256=" + $toolchain) and
+              contains("approved_previous_source=" + $previous))' >/dev/null
+          endpoint="repos/$REPO/actions/workflows/$WORKFLOW"
+          filter="event=workflow_dispatch&head_sha=$CANDIDATE&per_page=10"
+          existing="$(gh api "$endpoint/runs?$filter" --jq '.total_count')"
+          if [[ "$existing" != "0" ]]; then
+            echo "Existing exact-head dispatch found. No duplicate execution."
+            gh api "$endpoint/runs?$filter" --jq '.workflow_runs[] | .html_url'
+            exit 0
+          fi
+          jq -n --arg ref "$TARGET_REF" --arg candidate "$CANDIDATE" --arg recipe "$RECIPE" --arg toolchain "$TOOLCHAIN" --arg previous "$PREVIOUS" \
+            '{ref:$ref,inputs:{run_licensed:"true",approved_candidate_sha:$candidate,approved_recipe_sha256:$recipe,approved_toolchain_sha256:$toolchain,approved_previous_source:$previous}}' |
+            gh api --method POST "$endpoint/dispatches" --input -
+          for attempt in {1..12}; do
+            urls="$(gh api "$endpoint/runs?$filter" --jq '.workflow_runs[] | .html_url')"
+            if [[ -n "$urls" ]]; then
+              printf '%s\n' "$urls"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Dispatch API accepted; exact-head run not yet visible. Verify before attempting another dispatch."
+          exit 1
