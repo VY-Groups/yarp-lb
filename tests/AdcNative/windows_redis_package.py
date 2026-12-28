@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import zipfile
 
@@ -161,6 +162,63 @@ def prepare_archive(archive, expected_archive, destination):
             except BaseException:
                 shutil.rmtree(destination)
                 raise
+
+
+# Source-built mode is not an independently pinned binary archive. Its trust
+# inputs are the independently reviewed exact candidate, recipe and verified
+# toolchain inventory. The freshly generated manifest binds the in-run bytes.
+def prepare_local_build(source, destination):
+    if not stat.S_ISDIR(no_reparse(source).st_mode):
+        raise RuntimeError("Source-built Redis directory required")
+    names = checked_names(path.name for path in source.iterdir())
+    total = sum(regular_file(source / name, MAX_MEMBER_BYTES).st_size for name in names)
+    if total > MAX_TOTAL_BYTES:
+        raise RuntimeError("Source-built Redis inventory too large")
+    destination.mkdir(mode=0o700)
+    try:
+        inventory = {}
+        for name in sorted(names):
+            pin = sha(source / name)
+            with (source / name).open("rb") as src, (destination / name).open("xb") as out:
+                shutil.copyfileobj(src, out)
+            if sha(destination / name) != pin:
+                raise RuntimeError("Source-built Redis member changed during staging")
+            inventory[name] = pin
+        raw = (json.dumps(inventory, sort_keys=True, indent=2) + "\n").encode("ascii")
+        with (destination / MANIFEST_NAME).open("xb") as out:
+            out.write(raw)
+        pin = hashlib.sha256(raw).hexdigest().upper()
+        validate_inventory(destination, pin)
+        return pin
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+RECIPE_FILES = (
+    ".github/workflows/adc-windows-redis-build-probe.yml",
+    "tests/WindowsRedisBuild/probe.sh",
+    "tests/WindowsRedisBuild/smoke.ps1",
+    "tests/AdcNative/windows_redis_package.py",
+    "tests/AdcNative/windows_redis_fixture.py",
+    "tests/AdcNative/windows_redis_runtime_smoke.py",
+    "tests/AdcNative/test_windows_redis_package.py",
+    "tests/AdcNative/Assert-WindowsScriptSyntax.ps1",
+    "tests/AdcNative/dual_engine.py",
+    "tests/AdcNative/windows_role_license.ps1",
+)
+
+
+def recipe_sha(root, revision):
+    # Canonical Git blob bytes make the same review pin on Windows and Linux,
+    # regardless of checkout line-ending conversion.
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RuntimeError("Exact recipe source revision required")
+    digest = hashlib.sha256()
+    for name in sorted(RECIPE_FILES):
+        raw = subprocess.check_output(["git", "-C", str(root), "show", f"{revision}:{name}"])
+        digest.update(f"{name} {hashlib.sha256(raw).hexdigest()}\n".encode("ascii"))
+    return digest.hexdigest().upper()
 
 
 def main():

@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import ssl
 import shutil
+import subprocess
 
 from windows_redis_package import ARTIFACT_NAME, sha, validate_inventory
 
@@ -12,12 +13,51 @@ def stage_redis(destination):
         raise RuntimeError("Explicit hosted Windows Redis acceptance required")
     expected=os.environ.get("GC_ADC_WINDOWS_REDIS_MANIFEST_SHA256","")
     source=Path(os.environ["RUNNER_TEMP"])/ARTIFACT_NAME
+    return stage_verified_inventory(source, expected, destination)
+
+
+def stage_verified_inventory(source, expected, destination):
     items=validate_inventory(source, expected)
-    destination.mkdir()
-    for name,pin in items.items():
-        with (source/name).open("rb") as src,(destination/name).open("xb") as dst:shutil.copyfileobj(src,dst)
-        if sha(destination/name)!=pin:raise RuntimeError("Staged Redis member digest differs")
-    return destination/"redis-server.exe",destination/"redis-cli.exe"
+    # The reviewed MSYS build locates its runtime from portable/usr/bin.
+    # Preserve that layout rather than placing the executable at the root.
+    destination.mkdir(mode=0o700)
+    try:
+        binaries=destination/"usr"/"bin"
+        binaries.mkdir(parents=True)
+        for name,pin in items.items():
+            with (source/name).open("rb") as src,(binaries/name).open("xb") as dst:
+                shutil.copyfileobj(src,dst)
+            if sha(binaries/name)!=pin:
+                raise RuntimeError("Staged Redis member digest differs")
+        return binaries/"redis-server.exe",binaries/"redis-cli.exe"
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+def runtime_environment(executable, credential=None):
+    # A native Windows parent and an isolated DLL/executable lookup path.
+    system=Path(os.environ["SystemRoot"])
+    env=dict(os.environ)
+    for key in ("REDISCLI_AUTH", "MSYSTEM", "MSYS", "MSYS2_PATH_TYPE", "MSYS2_ARG_CONV_EXCL"):
+        env.pop(key, None)
+    env["PATH"]=os.pathsep.join(map(str,(executable.parent,system/"System32",system)))
+    if credential is not None:
+        env["REDISCLI_AUTH"]=credential
+    return env
+
+
+def start_redis(server, work):
+    return subprocess.Popen([str(server),"redis.conf"],cwd=work,
+        env=runtime_environment(server),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
+def run_redis_cli(client, work, port, credential, *args, tls=True):
+    options=["--tls","--cacert","ca.crt"] if tls else []
+    return subprocess.run([str(client),*options,"-h","127.0.0.1","-p",str(port),"--raw",*args],
+        cwd=work,env=runtime_environment(client,credential),
+        capture_output=True,text=True,timeout=5)
+
 
 def trust_disposable_ca(ca,root,resources,run):
     # The newly generated fixture CA alone is placed in local machine trust

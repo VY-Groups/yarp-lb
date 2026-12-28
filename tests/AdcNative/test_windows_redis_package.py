@@ -11,6 +11,7 @@ import zipfile
 from unittest.mock import patch
 
 import windows_redis_package as package
+from windows_redis_fixture import stage_redis, stage_verified_inventory
 
 
 class WindowsRedisPackageTests(unittest.TestCase):
@@ -125,6 +126,54 @@ class WindowsRedisPackageTests(unittest.TestCase):
         manifest.write_text(raw, encoding="ascii")
         with self.assertRaises(RuntimeError):
             package.validate_inventory(self.destination, package.sha(manifest))
+
+    def local_source(self):
+        source = self.root / "source-built"
+        source.mkdir()
+        for name, content in self.members:
+            (source / name).write_bytes(content)
+        return source
+
+    def test_source_build_and_conventional_msys_layout(self):
+        source = self.local_source()
+        pin = package.prepare_local_build(source, self.destination)
+        self.assertEqual(pin, package.sha(self.destination / package.MANIFEST_NAME))
+        portable = self.root / "portable"
+        server, client = stage_verified_inventory(self.destination, pin, portable)
+        self.assertEqual(server, portable / "usr" / "bin" / "redis-server.exe")
+        self.assertEqual(client, portable / "usr" / "bin" / "redis-cli.exe")
+        self.assertEqual({p.name for p in server.parent.iterdir()}, {name for name, _ in self.members})
+        for name, content in self.members:
+            self.assertEqual((server.parent / name).read_bytes(), content)
+        with self.assertRaises(FileExistsError):
+            stage_verified_inventory(self.destination, pin, portable)
+
+    def test_source_build_refuses_extra_and_hard_link(self):
+        source = self.local_source()
+        extra = source / "extra.exe"
+        extra.write_bytes(b"x")
+        with self.assertRaises(RuntimeError):
+            package.prepare_local_build(source, self.destination)
+        self.assertFalse(self.destination.exists())
+        extra.unlink()
+        os.link(source / "libcrypto.dll", self.root / "alias")
+        with self.assertRaises(RuntimeError):
+            package.prepare_local_build(source, self.destination)
+        self.assertFalse(self.destination.exists())
+
+    def test_source_build_manifest_rejected_after_tampering(self):
+        pin = package.prepare_local_build(self.local_source(), self.destination)
+        (self.destination / "redis-cli.exe").write_bytes(b"different")
+        portable = self.root / "portable"
+        with self.assertRaises(RuntimeError):
+            stage_verified_inventory(self.destination, pin, portable)
+        self.assertFalse(portable.exists())
+
+    def test_licensed_gate_does_not_accept_pull_request_event(self):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_ENVIRONMENT": "github-hosted",
+                                    "GITHUB_EVENT_NAME": "pull_request"}):
+            with self.assertRaisesRegex(RuntimeError, "Explicit hosted Windows Redis acceptance"):
+                stage_redis(self.root / "refused")
 
 
 if __name__ == "__main__":
