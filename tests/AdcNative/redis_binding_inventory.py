@@ -97,6 +97,7 @@ def _reply(stream, stage):
 
 def atomic_inventory(port, ca, credential):
     context = ssl.create_default_context(cafile=str(ca))
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     # Connect only to the local disposable server; verify its certificate
     # and hostname. The observer secret never appears in process arguments.
     with socket.create_connection(("127.0.0.1", port), timeout=5) as plain:
