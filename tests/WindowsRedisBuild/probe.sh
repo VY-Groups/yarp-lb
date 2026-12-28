@@ -9,6 +9,16 @@ umask 077
 workspace="$(pwd)"
 evidence="$workspace/windows-redis-build-evidence"
 mkdir "$evidence"
+# Fail closed before downloading or compiling if the reviewed inventory drifted.
+pacman -Q > "$evidence/msys2-package-versions.txt"
+if [[ "${GC_ADC_REDIS_TOOLCHAIN_SHA256:-}" != "" ]]; then
+  [[ "$GC_ADC_REDIS_TOOLCHAIN_SHA256" =~ ^[0-9A-F]{64}$ ]]
+  actual_toolchain="$(sha256sum "$evidence/msys2-package-versions.txt" | cut -d' ' -f1)"
+  [[ "${actual_toolchain^^}" == "$GC_ADC_REDIS_TOOLCHAIN_SHA256" ]] || {
+    echo "Independently reviewed toolchain inventory differs" >&2
+    exit 1
+  }
+fi
 work="$(mktemp -d /tmp/adc-redis.XXXXXXXX)"
 cleanup() {
   rm -rf -- "$work"
@@ -30,7 +40,12 @@ src="$work/redis-$version"
 build_flags="-D_GNU_SOURCE -Wno-char-subscripts -O0"
 printf '%s\n' '#include <dlfcn.h>' 'int main(void) { Dl_info info; return dladdr((void *)0, &info); }' |
   gcc -D_GNU_SOURCE -x c -fsyntax-only -
-make -C "$src" -j2 BUILD_TLS=yes MALLOC=libc CFLAGS="$build_flags" redis-server redis-cli
+# Redis's Makefile defaults OPTIMIZATION to -O3 and adds -flto even
+# when CFLAGS ends in -O0. An actual MSYS GCC 16.2 LTO link failed with
+# an internal compiler resolution error. Select the intended non-LTO
+# debug optimization explicitly for both the server and CLI; retain the
+# same source, TLS settings, dependency inventory and smoke requirements.
+make -C "$src" -j2 BUILD_TLS=yes MALLOC=libc OPTIMIZATION=-O0 CFLAGS="$build_flags" redis-server redis-cli
 # Keep the relocated MSYS runtime in its conventional usr/bin layout.
 # Start it from a native Windows parent, not a Bash fork using a different
 # copy of msys-2.0.dll. Redis opens fixture files relative to its work directory.
@@ -102,14 +117,21 @@ unset credential
   printf 'Source SHA256: %s\n' "$source_sha"
   printf 'Workflow source: %s\n' "$GITHUB_SHA"
   printf 'Toolchain: MSYS2 POSIX compatibility runtime on Windows Server 2022\n'
+  printf 'Build optimization: -O0 (no LTO)\n'
   printf 'Build CFLAGS: %s\n' "$build_flags"
   cat "$work/version.txt"
   printf 'TLS authenticated PING, SET, GET and refusal: PASS\n'
   printf 'Scope: disposable build feasibility only; no binary upload or licensed ADC acceptance.\n'
 } > "$evidence/provenance.txt"
-pacman -Q > "$evidence/msys2-package-versions.txt"
 (
   cd "$stage"
   sha256sum -- *.exe *.dll
 ) > "$evidence/native-file-sha256.txt"
 echo "WINDOWS_REDIS_TLS_SOURCE_BUILD_PROBE_PASS"
+
+# Export only within this disposable runner, never to the artifact service.
+if [[ "${GC_ADC_REDIS_EXPORT_LOCAL:-}" == true ]]; then
+  local_stage="$(cygpath -u "$RUNNER_TEMP")/adc-redis-source-staging"
+  mkdir "$local_stage"
+  cp -- "$stage/"*.exe "$stage/"*.dll "$local_stage/"
+fi

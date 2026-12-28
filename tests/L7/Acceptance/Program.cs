@@ -371,18 +371,49 @@ try
     Configure("FastestResponse", 1, 1);
     await Task.Delay(2500);
     var fastResponses = 0;
+    var fastestWarmup = new Dictionary<string, int>();
+    var fastestMeasured = new Dictionary<string, int>();
     for (var i = 0; i < 160; i++)
     {
         using var reply = await client.GetAsync(proxy + "/api/latency");
         Require(reply.IsSuccessStatusCode, "fastest response real HTTP request");
         using var result = JsonDocument.Parse(await reply.Content.ReadAsStringAsync());
-        if (result.RootElement.GetProperty("node").GetString() == "B" && i >= 80) fastResponses++;
+        var node = result.RootElement.GetProperty("node").GetString()!;
+        var counts = i < 80 ? fastestWarmup : fastestMeasured;
+        counts[node] = counts.GetValueOrDefault(node) + 1;
+        if (node == "B" && i >= 80) fastResponses++;
     }
+    Record("fastest-response-distribution", new { fastestWarmup, fastestMeasured, fastResponses });
+    Require(fastestWarmup.ContainsKey("A") && fastestWarmup.ContainsKey("B"),
+        "fastest response explores both healthy origins during warmup");
     Require(fastResponses >= 60, "fastest response favors measured faster backend after warmup");
     Configure("FastestResponse", 1, 1, drainA: true);
     await Task.Delay(1600);
     Require(await RoutesOnly("B"), "fastest response excludes drained backend");
     Record("fastest-response", new { fastResponses, measuredRequests = 80 });
+    Configure("Adaptive", 1, 1);
+    await Task.Delay(2500);
+    var adaptiveFastResponses=0;
+    var adaptiveWarmup = new Dictionary<string, int>();
+    var adaptiveMeasured = new Dictionary<string, int>();
+    for(var i=0;i<160;i++)
+    {
+        using var reply=await client.GetAsync(proxy+"/api/latency");
+        Require(reply.IsSuccessStatusCode,"adaptive real HTTP request");
+        using var result=JsonDocument.Parse(await reply.Content.ReadAsStringAsync());
+        var node=result.RootElement.GetProperty("node").GetString()!;
+        var counts=i<80 ? adaptiveWarmup : adaptiveMeasured;
+        counts[node]=counts.GetValueOrDefault(node)+1;
+        if(i>=80&&node=="B")adaptiveFastResponses++;
+    }
+    Record("adaptive-http-distribution", new { adaptiveWarmup, adaptiveMeasured, adaptiveFastResponses });
+    Require(adaptiveWarmup.ContainsKey("A") && adaptiveWarmup.ContainsKey("B"),
+        "adaptive HTTP explores both healthy origins during warmup");
+    Require(adaptiveFastResponses>=60,"adaptive HTTP favors measured faster backend at equal capacity");
+    Configure("Adaptive", 1, 1, drainA:true);
+    await Task.Delay(1600);
+    Require(await RoutesOnly("B"),"adaptive HTTP excludes drained backend");
+    Record("adaptive-http",new { adaptiveFastResponses, measuredRequests=80 });
     Configure("WeightedLeastRequests", 1, 1);
     await Task.Delay(2500);
     var heldWeightedRequest = client.GetAsync(proxy + "/api/hold");

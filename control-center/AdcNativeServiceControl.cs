@@ -333,8 +333,32 @@ internal sealed class AdcNativeServiceControl
     private static bool Running(Status s)=>s.Pid>0 &&
         (Windows?s.State=="Running":s.State=="active/running");
 
+    [DllImport("kernel32.dll",CharSet=CharSet.Unicode,SetLastError=true,ExactSpelling=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process,uint flags,StringBuilder path,ref uint size);
+    [DllImport("kernel32.dll",SetLastError=true,ExactSpelling=true)]
+    [return:MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetProcessTimes(SafeProcessHandle process,out long creation,out long exit,out long kernel,out long user);
+    private static ProcessIdentity IdentifyWindows(int pid)
+    {
+        if(pid<=0)throw new InvalidOperationException("Native service process identity unavailable.");
+        // One limited-information handle binds image and creation time to
+        // the same process. Avoid cross-account module enumeration/VM_READ.
+        using var process=OpenProcess(0x1000,false,pid);
+        if(process.IsInvalid)throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        var path=new StringBuilder(32768);
+        uint size=(uint)path.Capacity;
+        if(!QueryFullProcessImageNameW(process,0,path,ref size)||
+           !GetProcessTimes(process,out long creation,out long exit,out _,out _))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        var image=path.ToString();
+        if(exit!=0||creation<=0||size==0||!Path.IsPathFullyQualified(image))
+            throw new InvalidOperationException("Native service process identity unavailable.");
+        return new(pid,DateTime.FromFileTimeUtc(creation).Ticks,Path.GetFullPath(image));
+    }
     internal static ProcessIdentity Identify(int pid)
     {
+        if(Windows)return IdentifyWindows(pid);
         using var process=Process.GetProcessById(pid);
         var path=process.MainModule?.FileName;
         if(string.IsNullOrEmpty(path)||!Path.IsPathFullyQualified(path)||process.HasExited)

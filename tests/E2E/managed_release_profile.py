@@ -3,6 +3,7 @@
 
 Disposable signing keys only. Never executes or installs any candidate engine.
 """
+import argparse
 import hashlib
 import os
 from pathlib import Path
@@ -13,8 +14,13 @@ import tempfile
 if os.environ.get("CI") != "true" or os.environ.get("GITHUB_ACTIONS") != "true":
     raise SystemExit("Disposable CI fixture required.")
 
+parser = argparse.ArgumentParser()
+parser.add_argument("--paired-baseline", action="store_true",
+                    help="Exercise the exact split-capable historical CI source used by paired Redis upgrades.")
+args = parser.parse_args()
 source = os.environ["GITHUB_SHA"]
-previous = ("8e9f69c6cc3cde29053d33f75a6baf34d4778b3c" if os.name == "nt"
+previous = ("dd57db74a17338b6f08963fb83be46a8db0a0545" if args.paired_baseline
+            else "8e9f69c6cc3cde29053d33f75a6baf34d4778b3c" if os.name == "nt"
             else "3d2adcd1fef1a046064c3797b147e19a63f48487")
 assert source != previous
 repo = Path.cwd()

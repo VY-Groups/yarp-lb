@@ -4,8 +4,9 @@ using GatewayCore.Gslb.Contracts;
 
 // Immutable, separately prepared customer configuration archive. License,
 // DPAPI, administrator and quorum identities are never regenerated or
-// copied across accounts. This format covers the four managed config files,
-// not arbitrary application databases or operating-system state.
+// copied across accounts. The explicit authority-bound upgrade variant
+// archives the four managed config files plus exact paired persistence
+// settings; no arbitrary application databases or OS state.
 internal sealed class AdcCustomerMigrationPreparation
 {
     private sealed record Receipt(int Schema,string Transaction,long Sequence,
@@ -15,19 +16,21 @@ internal sealed class AdcCustomerMigrationPreparation
     {UnmappedMemberHandling=JsonUnmappedMemberHandling.Disallow};
     private readonly string parent,directory,path;
     private readonly Receipt expected;
-    internal AdcCustomerMigrationPreparation(string parent,string policyPin,string scope,AdcHostApproval approval)
+    internal AdcCustomerMigrationPreparation(string parent,string policyPin,string scope,AdcHostApproval approval,
+        bool allowPersistenceUpgrade=false)
     {
         if(!FleetRolloutJournal.IsDigest(policyPin)||!FleetRolloutJournal.IsDigest(scope))
             throw new InvalidDataException("Independent migration policy and licensed scope required.");
         var a=approval.Read();
-        if(a.Schema!=3||!FleetRolloutJournal.IsTransaction(a.Transaction)||a.Sequence<=0||
+        if(a.Schema!=(allowPersistenceUpgrade?4:3)||!FleetRolloutJournal.IsTransaction(a.Transaction)||a.Sequence<=0||
             !AdcDeploymentJournal.IsReversibleChange(a.Before,a.After))
-            throw new InvalidDataException("Reversible four-file migration approval required.");
+            throw new InvalidDataException("Exact reversible migration or authority-bound upgrade approval required.");
+        if(allowPersistenceUpgrade)AdcUpgradeCoordinator.RequireStablePersistence(a.Before,a.After);
         this.parent=parent;
         AdcHostApproval.PrivateDirectory(parent);
         directory=Path.Combine(parent,"adc-migration-"+a.Transaction);
         path=Path.Combine(directory,"prepared.json");
-        expected=new(1,a.Transaction,a.Sequence,policyPin,approval.Digest,scope,a.Before,a.After);
+        expected=new(allowPersistenceUpgrade?2:1,a.Transaction,a.Sequence,policyPin,approval.Digest,scope,a.Before,a.After);
     }
     private void Check()
     {

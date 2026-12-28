@@ -93,6 +93,7 @@ internal static class FakeReleaseEngine {
     if ($LASTEXITCODE -ne 0) { throw 'Shipping bootstrap import acceptance failed' }
     & dotnet control-center/tests/FleetConfigSignatureTests/bin/Release/net10.0/FleetConfigSignatureTests.dll --disposable-provisioned-active-storage
     if ($LASTEXITCODE -ne 0) { throw 'Shipping active storage acceptance failed' }
+    & .\tests\AdcNative\persistence_import_windows.ps1
     Write-Output 'PASS: real Windows virtual service registration, protected DACL separation, existing-install refusal'
 } finally {
     foreach ($n in $names) {

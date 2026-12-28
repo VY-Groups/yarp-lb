@@ -43,13 +43,13 @@ internal static class GatewayChangeValidation
             if (string.Equals(c["SessionAffinity"]?["Enabled"]?.ToString(), "true", StringComparison.OrdinalIgnoreCase))
             {
                 var affinityPolicy = c["SessionAffinity"]?["Policy"]?.ToString() ?? "HashCookie";
-                if (affinityPolicy is not ("HashCookie" or "Cookie" or "ArrCookie" or "CustomHeader" or ExpiringCookieAffinityPolicy.PolicyName))
+                if (affinityPolicy is not ("HashCookie" or "Cookie" or "ArrCookie" or "CustomHeader" or ExpiringCookieAffinityPolicy.PolicyName or SecureAffinityDraft.HeaderPolicy or SecureAffinityDraft.KeyPolicy))
                     return "Unsupported session-affinity policy";
             }
             if (c["HttpRequest"]?["Version"] is JsonNode version && version.ToString() is not ("1.0" or "1.1" or "2" or "3"))
                 return "Unsupported outbound HTTP version";
             var policy = c["LoadBalancingPolicy"]?.ToString() ?? "RoundRobin";
-            if (policy is not ("RoundRobin" or "PowerOfTwoChoices" or "LeastRequests" or "Random" or "FirstAlphabetical" or "WeightedRandom" or "WeightedLeastRequests" or "WeightedRoundRobin" or "FastestResponse" or "SourceIpHash" or "PrimaryBackup")) return "Unsupported load-balancing policy";
+            if (policy is not ("RoundRobin" or "PowerOfTwoChoices" or "LeastRequests" or "Random" or "FirstAlphabetical" or "WeightedRandom" or "WeightedLeastRequests" or "WeightedRoundRobin" or "FastestResponse" or "Adaptive" or "SourceIpHash" or "PrimaryBackup")) return "Unsupported load-balancing policy";
             if (policy == "PrimaryBackup" && c["HealthCheck"]?["Active"]?["Enabled"]?.ToString()?.ToLowerInvariant() != "true")
                 return $"Cluster {key}: PrimaryBackup requires enabled active health checks for safe fallback";
             if (c["Destinations"] is not JsonObject dests || dests.Count > 40) return "Invalid destinations";
