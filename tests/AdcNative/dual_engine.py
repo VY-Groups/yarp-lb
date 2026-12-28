@@ -914,7 +914,9 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                            for account in role_accounts
                            for name in ("persistence.json","persistence.sha256")):
                         raise RuntimeError("Combined rollback left provisioned authority files")
-                    if binding_snapshot():raise RuntimeError("Refused activation unexpectedly created Redis bindings")
+                    from redis_binding_inventory import assert_empty_inventory
+                    assert_empty_inventory(redis_port,sec/"ca.crt",observer_secret)
+                    print("ADC_LICENSED_PRISTINE_REDIS_EMPTY_INVENTORY_PASS",flush=True)
                     print("ADC_LICENSED_PRISTINE_PAIRED_ACTIVATION_ROLLBACK_PASS",flush=True)
                     raise SystemExit(0)
                 activate("paired-activation-commit",105,approved_input)

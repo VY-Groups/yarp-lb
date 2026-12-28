@@ -110,6 +110,27 @@ def atomic_inventory(port, ca, credential):
                 return _reply(stream, "snapshot")
 
 
+def _snapshot_envelope(reply):
+    if (not isinstance(reply, list) or len(reply) != 4 or
+            any(type(count) is not int or count < 0 for count in reply[:3])
+            or not isinstance(reply[3], list)):
+        raise RuntimeError("Redis inventory malformed snapshot envelope")
+    return reply
+
+
+def assert_empty_inventory(port, ca, credential):
+    """Pristine refusal requires a successful atomic read of an empty namespace.
+
+    Missing, orphaned or unrecognized namespace keys are not empty; transport,
+    authentication and RESP errors propagate and cannot satisfy the assertion.
+    This deliberately does not call (or weaken) the populated-state validator.
+    """
+    total, hashes, indexes, rows = _snapshot_envelope(atomic_inventory(port, ca, credential))
+    if (total, hashes, indexes, len(rows)) != (0, 0, 0, 0):
+        raise RuntimeError(f"Redis rollback inventory not empty: total={total}, bindings={hashes}, "
+                           f"expiry={indexes}, paired={len(rows)}")
+
+
 def validate_inventory(reply, expected):
     """Return the exact immutable comparison inventory; never log values.
 
@@ -117,10 +138,7 @@ def validate_inventory(reply, expected):
     known revision). Each actual scope must belong to the expected loopback
     traffic, not just be one of three arbitrary hashes.
     """
-    if (not isinstance(reply, list) or len(reply) != 4 or
-            any(type(count) is not int for count in reply[:3]) or not isinstance(reply[3], list)):
-        raise RuntimeError("Redis inventory malformed snapshot envelope")
-    total, hashes, indexes, rows = reply
+    total, hashes, indexes, rows = _snapshot_envelope(reply)
     if (total, hashes, indexes, len(rows)) != (6, 3, 3, 3):
         raise RuntimeError(f"Redis inventory key categories differ: total={total}, bindings={hashes}, "
                            f"expiry={indexes}, paired={len(rows)}")
