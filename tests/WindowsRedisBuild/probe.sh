@@ -10,12 +10,7 @@ workspace="$(pwd)"
 evidence="$workspace/windows-redis-build-evidence"
 mkdir "$evidence"
 work="$(mktemp -d /tmp/adc-redis.XXXXXXXX)"
-redis_pid=""
 cleanup() {
-  if [[ -n "$redis_pid" ]]; then
-    kill "$redis_pid" 2>/dev/null || true
-    wait "$redis_pid" 2>/dev/null || true
-  fi
   rm -rf -- "$work"
 }
 trap cleanup EXIT
@@ -36,8 +31,11 @@ build_flags="-D_GNU_SOURCE -Wno-char-subscripts -O0"
 printf '%s\n' '#include <dlfcn.h>' 'int main(void) { Dl_info info; return dladdr((void *)0, &info); }' |
   gcc -D_GNU_SOURCE -x c -fsyntax-only -
 make -C "$src" -j2 BUILD_TLS=yes MALLOC=libc CFLAGS="$build_flags" redis-server redis-cli
-stage="$work/stage"
-mkdir "$stage"
+# Keep the relocated MSYS runtime in its conventional usr/bin layout.
+# Start it from a native Windows parent, not a Bash fork using a different
+# copy of msys-2.0.dll. Use native absolute paths for its TLS files.
+stage="$work/portable/usr/bin"
+mkdir -p "$stage"
 cp -- "$src/src/redis-server.exe" "$src/src/redis-cli.exe" "$stage/"
 # Enumerate transitive MSYS DLLs from the actual PE import tables. Only
 # copy dependency files from the installed signed toolchain; do not add
@@ -74,60 +72,29 @@ openssl req -nodes -newkey rsa:2048 -keyout server.key -out server.csr -subj /CN
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > tls.ext
 openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile tls.ext >/dev/null 2>&1
 credential="$(openssl rand -hex 24)"
-# Report only bounded startup diagnostics, with the disposable ACL secret redacted.
-report_startup_failure() {
-  if [[ -f "$work/redis.log" ]]; then
-    tail -n 30 "$work/redis.log" | sed "s/$credential/[REDACTED]/g" >&2
-  fi
-}
+native_work="$(cygpath -am "$work")"
 cat > redis.conf <<EOF
 bind 127.0.0.1
 protected-mode yes
 port 0
 tls-port 16379
-tls-cert-file $work/server.crt
-tls-key-file $work/server.key
-tls-ca-cert-file $work/ca.crt
+tls-cert-file "$native_work/server.crt"
+tls-key-file "$native_work/server.key"
+tls-ca-cert-file "$native_work/ca.crt"
 tls-auth-clients no
 save ""
 appendonly no
 user default off
 user fixture on >$credential ~* +ping +get +set
 EOF
-"$stage/redis-server.exe" "$work/redis.conf" > "$work/redis.log" 2>&1 &
-redis_pid=$!
-tls=(--tls --cacert "$work/ca.crt" -h 127.0.0.1 -p 16379 --user fixture --raw)
-ready=false
-for ((i=0;i<40;i++)); do
-  if ! kill -0 "$redis_pid" 2>/dev/null; then
-    status=0
-    wait "$redis_pid" || status=$?
-    redis_pid=""
-    echo "Redis exited before TLS readiness (status=$status)" >&2
-    report_startup_failure
-    exit 1
-  fi
-  if result="$(REDISCLI_AUTH="$credential" "$stage/redis-cli.exe" "${tls[@]}" PING 2>/dev/null)" && [[ "${result//$'\r'/}" == PONG ]]; then
-    ready=true
-    break
-  fi
-  sleep 1
-done
-if [[ "$ready" != true ]]; then
-  echo "Redis TLS readiness timed out" >&2
-  report_startup_failure
-  exit 1
-fi
-[[ "$(REDISCLI_AUTH="$credential" "$stage/redis-cli.exe" "${tls[@]}" SET build-probe verified | tr -d '\r')" == OK ]]
-[[ "$(REDISCLI_AUTH="$credential" "$stage/redis-cli.exe" "${tls[@]}" GET build-probe | tr -d '\r')" == verified ]]
-wrong="$(REDISCLI_AUTH=wrong-fixture-password "$stage/redis-cli.exe" "${tls[@]}" PING 2>&1 || true)"
-if [[ "$wrong" != *WRONGPASS* && "$wrong" != *NOAUTH* ]]; then
-  echo "Missing authenticated refusal evidence" >&2
-  exit 1
-fi
-plain="$(timeout 5s "$stage/redis-cli.exe" -h 127.0.0.1 -p 16379 --raw PING 2>/dev/null || true)"
-[[ "${plain//$'\r'/}" != PONG ]]
-unset credential wrong plain
+# The Windows parent checks the actual freshly built staged executables,
+# retains native exit codes and owns cleanup of all child processes.
+REDIS_BUILD_PROBE_CREDENTIAL="$credential" MSYS2_ARG_CONV_EXCL='*' \
+  /c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe -NoLogo -NoProfile -NonInteractive -File \
+  "$(cygpath -aw "$workspace/tests/WindowsRedisBuild/smoke.ps1")" \
+  -Stage "$(cygpath -aw "$stage")" -Work "$(cygpath -aw "$work")" \
+  -VersionEvidence "$(cygpath -aw "$work/version.txt")"
+unset credential
 # The repository is public. Upload only text, not executable/DLL bytes,
 # fixture secrets, TLS material, or the upstream source archive. Separate
 # review of source and runtime licenses/provenance precedes redistribution.
@@ -137,7 +104,7 @@ unset credential wrong plain
   printf 'Workflow source: %s\n' "$GITHUB_SHA"
   printf 'Toolchain: MSYS2 POSIX compatibility runtime on Windows Server 2022\n'
   printf 'Build CFLAGS: %s\n' "$build_flags"
-  "$stage/redis-server.exe" --version
+  cat "$work/version.txt"
   printf 'TLS authenticated PING, SET, GET and refusal: PASS\n'
   printf 'Scope: disposable build feasibility only; no binary upload or licensed ADC acceptance.\n'
 } > "$evidence/provenance.txt"
