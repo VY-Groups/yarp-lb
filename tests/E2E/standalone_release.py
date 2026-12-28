@@ -113,7 +113,7 @@ with tempfile.TemporaryDirectory(prefix="gc-standalone-release-") as td:
         assert dotnet(app,"--verify-release")=="STANDALONE_RELEASE_INTEGRITY_PASS "+source
         print("PASS: signed standalone profile, tamper refusal, and no managed downgrade:",role,flush=True)
     # The cryptographically valid standalone pair is not a managed ADC release.
-    dotnet(verifier,"verify-adc",payload,source,trust,hashlib.sha256(trust.read_bytes()).hexdigest(),status=78)
+    dotnet(verifier,"verify-adc",payload,source,trust,hashlib.sha256(trust.read_bytes()).hexdigest(),status=78,marker="ADC_RELEASE_PROFILE_REFUSED standalone-marker")
     # Simulate an operator stripping the marker and then signing again.
     # The immutable compiled metadata must still block managed publication.
     markers={}
@@ -123,7 +123,7 @@ with tempfile.TemporaryDirectory(prefix="gc-standalone-release-") as td:
         markers[role]=marker.read_bytes()
         marker.unlink();(output/"gatewaycore.integrity").unlink()
         dotnet(fixture,"--ci-release-manifest",release,output,source)
-    dotnet(verifier,"verify-adc",payload,source,trust,hashlib.sha256(trust.read_bytes()).hexdigest(),status=78)
+    dotnet(verifier,"verify-adc",payload,source,trust,hashlib.sha256(trust.read_bytes()).hexdigest(),status=78,marker="ADC_RELEASE_PROFILE_REFUSED not-managed")
     for role in ("gateway","l4"):
         output=published[role].parent
         (output/"gatewaycore.standalone").write_bytes(markers[role])

@@ -56,6 +56,26 @@ The standalone marker is signed and the managed ADC package verifier rejects
 it; managed runtime/quorum options and licensing/commissioning commands are
 refused when using signed standalone packages.
 
+The managed verifier also requires exactly one explicit
+`GatewayCoreReleaseProfile=commercial-managed-v1` metadata attribute per
+engine. Ordinary unprofiled builds, unknown/duplicate profiles and mixed
+profiles are refused even if the package is correctly signed. Historical
+pre-profile compatibility is disabled by default. An independent reviewer
+may approve a specific historical *pair* by reviewing its exact source and
+both signed inventories, building the separate verifier with
+`GatewayCoreLegacyManagedSourceCommit`,
+`GatewayCoreLegacyManagedGatewayManifestSha256` and
+`GatewayCoreLegacyManagedL4ManifestSha256`, then independently pinning the
+resulting verifier executable. The hashes are of the complete
+`gatewaycore.integrity` signed envelopes, including their signature and
+inventory, not just the application DLL. Historical role assembly names,
+embedded release source and historical trust resources must also match.
+No candidate metadata, runtime
+flag, environment setting or signing key alone grants this exception.
+A changed inventory or a re-signed envelope needs fresh independent approval.
+CI uses only the already pinned historical source revisions and disposable
+signatures; those fixture pins are never production approvals.
+
 Required follow-on implementation:
 
 1. Commission a unique deployment scope through a protected, independently

@@ -32,6 +32,11 @@ public sealed class ReleaseIntegrityVerifier
     }
 
     public string Verify(string packageRoot, string expectedSourceCommit)
+        => Verify(packageRoot, expectedSourceCommit, out _);
+
+    // Return the digest of the exact authenticated envelope, not a second read
+    // of the manifest path. Historical approvals bind the complete inventory.
+    public string Verify(string packageRoot, string expectedSourceCommit, out string manifestSha256)
     {
         var root = Path.GetFullPath(packageRoot);
         CheckRegular(root, directory: true);
@@ -109,6 +114,7 @@ public sealed class ReleaseIntegrityVerifier
             }
         }
         if (expected.Count != 0) throw new CryptographicException("Package file missing.");
+        manifestSha256 = Convert.ToHexString(SHA256.HashData(bytes));
         return expectedSourceCommit;
     }
 

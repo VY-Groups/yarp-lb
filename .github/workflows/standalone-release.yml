@@ -9,6 +9,7 @@ on:
       - 'tools/GatewayCore.ReleasePackageVerifier/**'
       - 'tests/OfflineLicensing/**'
       - 'tests/E2E/standalone_release.py'
+      - 'tests/E2E/managed_release_profile.py'
       - 'tests/E2E/real_control_center.py'
       - '.github/workflows/standalone-release.yml'
   push:
@@ -21,6 +22,7 @@ on:
       - 'tools/GatewayCore.ReleasePackageVerifier/**'
       - 'tests/OfflineLicensing/**'
       - 'tests/E2E/standalone_release.py'
+      - 'tests/E2E/managed_release_profile.py'
       - 'tests/E2E/real_control_center.py'
       - '.github/workflows/standalone-release.yml'
 permissions:
@@ -45,3 +47,23 @@ jobs:
           python-version: '3.12'
       - name: Verify signed license-free packages and real forwarding
         run: python tests/E2E/standalone_release.py
+  managed-profile-regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify strict managed and exact historical profiles
+        run: python tests/E2E/managed_release_profile.py
