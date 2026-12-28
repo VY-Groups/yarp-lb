@@ -304,7 +304,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             # old/new credentials for each independently licensed role.
             issue("redis","DNS:localhost,IP:127.0.0.1","serverAuth")
             if windows:
-                from windows_redis_fixture import stage_redis, trust_disposable_ca
+                from windows_redis_fixture import stage_redis, trust_disposable_ca, start_redis, run_redis_cli
                 redis_server,redis_client=stage_redis(root/"redis-runtime")
                 trust_disposable_ca(sec/"ca.crt",root,resources,run)
             else:
@@ -338,16 +338,25 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 value=path.as_posix()
                 if any(c in value for c in ('"', '\n', '\r')):raise RuntimeError("Invalid disposable Redis path")
                 return '"'+value+'"'
-            lines=["bind 127.0.0.1","port 0",f"tls-port {redis_port}",
-                f"tls-cert-file {redis_path(sec/'redis.crt')}",f"tls-key-file {redis_path(sec/'redis.key')}",
-                f"tls-ca-cert-file {redis_path(sec/'ca.crt')}","tls-auth-clients no",
+            # The MSYS Redis process resolves POSIX paths, not native drive
+            # paths. Copy only the fixture TLS files into the protected work
+            # directory, then use relative configuration and CLI paths.
+            if windows:
+                for name in ("redis.crt","redis.key","ca.crt"):
+                    private_create(redis_work/name,(sec/name).read_bytes())
+                cert,key,ca,directory,logfile="redis.crt","redis.key","ca.crt",".","redis.log"
+            else:
+                cert,key,ca,directory,logfile=map(redis_path,(sec/"redis.crt",sec/"redis.key",sec/"ca.crt",redis_work,redis_work/"redis.log"))
+            lines=["bind 127.0.0.1","protected-mode yes","port 0",f"tls-port {redis_port}",
+                f"tls-cert-file {cert}",f"tls-key-file {key}",
+                f"tls-ca-cert-file {ca}","tls-auth-clients no",
                 "appendonly yes","appendfsync always","maxmemory-policy noeviction",
-                f"dir {redis_path(redis_work)}",'save ""',f"logfile {redis_path(redis_work/'redis.log')}",
+                f"dir {directory}",'save ""',f"logfile {logfile}",
                 "user default on >"+observer_secret+" ~* &* +@all"]
             for role,values in passwords.items():
                 lines.append("user "+role+" on >"+values["old"]+" >"+values["new"]+" ~* &* +@all")
             private_create(redis_config,("\n".join(lines)+"\n").encode())
-            redis_proc=subprocess.Popen([str(redis_server),str(redis_config)],cwd=redis_work,
+            redis_proc=start_redis(redis_server,redis_work) if windows else subprocess.Popen([str(redis_server),str(redis_config)],cwd=redis_work,
                 stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             def stop_redis():
                 if redis_proc.poll() is None:
@@ -356,9 +365,12 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     except subprocess.TimeoutExpired:redis_proc.kill();redis_proc.wait(timeout=5)
             resources.callback(stop_redis)
             def redis_cli(*args):
-                r=subprocess.run([str(redis_client),"--tls","--cacert",str(sec/"ca.crt"),"-h","127.0.0.1",
-                    "-p",str(redis_port),"--raw",*args],env=dict(os.environ,REDISCLI_AUTH=observer_secret),
-                    capture_output=True,text=True,timeout=5)
+                try:
+                    r=run_redis_cli(redis_client,redis_work,redis_port,observer_secret,*args) if windows else subprocess.run([str(redis_client),"--tls","--cacert",str(sec/"ca.crt"),"-h","127.0.0.1",
+                        "-p",str(redis_port),"--raw",*args],env=dict(os.environ,REDISCLI_AUTH=observer_secret),
+                        capture_output=True,text=True,timeout=5)
+                except subprocess.TimeoutExpired:
+                    raise TimeoutError("Disposable Redis observer timed out") from None
                 if r.returncode:raise OSError("Disposable Redis observer refused")
                 return r.stdout.strip()
             wait(lambda:redis_cli("PING")=="PONG","authenticated TLS Redis startup")
@@ -1214,6 +1226,21 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             baseline=binding_snapshot()
             if len(baseline)!=3 or any(not value for value in baseline.values()):
                 raise RuntimeError("Expected actual Redis bindings for all three protocols")
+            if windows:
+                # Recover the actual licensed bindings from the durable AOF,
+                # not just a disposable key from the separate runtime smoke.
+                # The existing live routes must reconnect to the same Redis.
+                global redis_proc
+                redis_proc.kill()
+                redis_proc.wait(timeout=10)
+                redis_proc=start_redis(redis_server,redis_work)
+                wait(lambda:redis_cli("PING")=="PONG","Windows Redis AOF restart",seconds=60)
+                if binding_snapshot()!=baseline:
+                    raise RuntimeError("Windows Redis AOF lost actual licensed bindings")
+                wait(all_traffic,"licensed traffic after Windows Redis AOF restart",seconds=60)
+                if binding_snapshot()!=baseline:
+                    raise RuntimeError("Windows Redis reconnect changed licensed bindings")
+                print("ADC_WINDOWS_LICENSED_REDIS_AOF_BINDING_RECOVERY_PASS",flush=True)
             role_dirs={role:commissioned/account/"config" for role,account in zip(("gateway","l4"),role_accounts)}
             def exact_authorities():
                 return {role:tuple((directory/name).read_bytes() for name in (("persistence.json","persistence.sha256","persistence.json.redis-credential") if split_credentials else ("persistence.json","persistence.sha256")))
