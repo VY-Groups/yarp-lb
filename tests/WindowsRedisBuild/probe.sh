@@ -74,6 +74,12 @@ openssl req -nodes -newkey rsa:2048 -keyout server.key -out server.csr -subj /CN
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > tls.ext
 openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile tls.ext >/dev/null 2>&1
 credential="$(openssl rand -hex 24)"
+# Report only bounded startup diagnostics, with the disposable ACL secret redacted.
+report_startup_failure() {
+  if [[ -f "$work/redis.log" ]]; then
+    tail -n 30 "$work/redis.log" | sed "s/$credential/[REDACTED]/g" >&2
+  fi
+}
 cat > redis.conf <<EOF
 bind 127.0.0.1
 protected-mode yes
@@ -93,14 +99,25 @@ redis_pid=$!
 tls=(--tls --cacert "$work/ca.crt" -h 127.0.0.1 -p 16379 --user fixture --raw)
 ready=false
 for ((i=0;i<40;i++)); do
-  kill -0 "$redis_pid" 2>/dev/null || { echo "Redis exited before TLS readiness" >&2; exit 1; }
+  if ! kill -0 "$redis_pid" 2>/dev/null; then
+    status=0
+    wait "$redis_pid" || status=$?
+    redis_pid=""
+    echo "Redis exited before TLS readiness (status=$status)" >&2
+    report_startup_failure
+    exit 1
+  fi
   if result="$(REDISCLI_AUTH="$credential" "$stage/redis-cli.exe" "${tls[@]}" PING 2>/dev/null)" && [[ "${result//$'\r'/}" == PONG ]]; then
     ready=true
     break
   fi
   sleep 1
 done
-[[ "$ready" == true ]]
+if [[ "$ready" != true ]]; then
+  echo "Redis TLS readiness timed out" >&2
+  report_startup_failure
+  exit 1
+fi
 [[ "$(REDISCLI_AUTH="$credential" "$stage/redis-cli.exe" "${tls[@]}" SET build-probe verified | tr -d '\r')" == OK ]]
 [[ "$(REDISCLI_AUTH="$credential" "$stage/redis-cli.exe" "${tls[@]}" GET build-probe | tr -d '\r')" == verified ]]
 wrong="$(REDISCLI_AUTH=wrong-fixture-password "$stage/redis-cli.exe" "${tls[@]}" PING 2>&1 || true)"
