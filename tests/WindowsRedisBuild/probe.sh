@@ -29,7 +29,13 @@ printf '%s  %s\n' "$source_sha" "$archive" | sha256sum --check --strict
 tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$work"
 src="$work/redis-$version"
 # Build from verified upstream bytes; no prebuilt Redis executable is fetched.
-make -C "$src" -j2 BUILD_TLS=yes MALLOC=libc CFLAGS="-Wno-char-subscripts -O0" redis-server redis-cli
+# Redis enables GNU extensions in fmacros.h only on Linux. MSYS2's
+# dlfcn.h declares Dl_info/dladdr only with GNU feature visibility.
+# Enable the compiler feature macro instead of editing installed headers.
+build_flags="-D_GNU_SOURCE -Wno-char-subscripts -O0"
+printf '%s\n' '#include <dlfcn.h>' 'int main(void) { Dl_info info; return dladdr((void *)0, &info); }' |
+  gcc -D_GNU_SOURCE -x c -fsyntax-only -
+make -C "$src" -j2 BUILD_TLS=yes MALLOC=libc CFLAGS="$build_flags" redis-server redis-cli
 stage="$work/stage"
 mkdir "$stage"
 cp -- "$src/src/redis-server.exe" "$src/src/redis-cli.exe" "$stage/"
@@ -113,6 +119,7 @@ unset credential wrong plain
   printf 'Source SHA256: %s\n' "$source_sha"
   printf 'Workflow source: %s\n' "$GITHUB_SHA"
   printf 'Toolchain: MSYS2 POSIX compatibility runtime on Windows Server 2022\n'
+  printf 'Build CFLAGS: %s\n' "$build_flags"
   "$stage/redis-server.exe" --version
   printf 'TLS authenticated PING, SET, GET and refusal: PASS\n'
   printf 'Scope: disposable build feasibility only; no binary upload or licensed ADC acceptance.\n'
