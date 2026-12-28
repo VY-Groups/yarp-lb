@@ -8,6 +8,7 @@ on:
       - 'control-center/tests/FleetConfigSignatureTests/AdcNativeDualEngineAcceptance.cs'
       - 'tests/AdcNative/dual_engine.py'
       - 'tests/AdcNative/redis_binding_inventory.py'
+      - 'tests/AdcNative/windows_redis_upgrade_evidence.py'
       - '.github/workflows/adc-paired-two-version.yml'
   workflow_dispatch:
     inputs:

@@ -6,6 +6,7 @@ on:
       - 'tests/AdcNative/test_windows_redis_package.py'
       - 'tests/AdcNative/windows_redis_fixture.py'
       - 'tests/AdcNative/redis_binding_inventory.py'
+      - 'tests/AdcNative/windows_redis_upgrade_evidence.py'
       - '.github/workflows/adc-windows-redis-artifact.yml'
   workflow_dispatch:
     inputs:

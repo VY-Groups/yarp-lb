@@ -49,6 +49,27 @@ internal static class AdcNativeDualEngineAcceptance
         if(!ok)throw new InvalidOperationException("FAIL: "+label);
         Console.WriteLine("PASS: "+label);
     }
+    // A Windows current-mode pin is not the manual-mode pin required by
+    // BootState. Derive only the manual projection from the exact observed
+    // definition, then require the independently re-read current pin to equal
+    // the live pin that will be signed into the upgrade policy.
+    internal static bool ObserveUpgradeBoot(AdcNativeServiceControl.Pin approved,
+        AdcNativeServiceControl.Status observed,bool windows,
+        Func<AdcNativeServiceControl.Pin,(AdcNativeServiceControl.Pin Current,bool Enabled)> readBoot)
+    {
+        if(observed.DefinitionSha256!=approved.DefinitionSha256)
+            throw new InvalidOperationException("Live upgrade service definition changed.");
+        var manualDigest=windows?observed.ManualDefinition:approved.DefinitionSha256;
+        if(!FleetRolloutJournal.IsDigest(manualDigest))
+            throw new InvalidOperationException("Missing native manual service projection.");
+        var boot=readBoot(approved with{DefinitionSha256=manualDigest!});
+        if(boot.Current!=approved)
+            throw new InvalidOperationException("Upgrade service pin changed during boot observation.");
+        return boot.Enabled;
+    }
+    internal static bool ReadUpgradeBoot(Engine engine,AdcNativeServiceControl.Pin approved,TimeSpan timeout)=>
+        ObserveUpgradeBoot(approved,AdcNativeServiceControl.Inspect(engine,timeout),OperatingSystem.IsWindows(),
+            manual=>AdcNativeServiceControl.BootState(engine,manual,timeout));
     // Hosted-only crash fixture. The parent kills this process after the
     // durable Applying record and a partial protected write have reached disk.
     internal static void SplitCrashChild(string state,string sequenceText)
@@ -181,6 +202,8 @@ internal static class AdcNativeDualEngineAcceptance
             operation=operation["paired-".Length..];
         }
         var pairedUpgrade=operation is "paired-upgrade-rollback" or "paired-upgrade-commit";
+        void Stage(string label){if(pairedUpgrade)Console.Error.WriteLine("ADC_UPGRADE_STAGE fixture-"+label);}
+        Stage("entry");
         if(pairedUpgrade)
         {
             if((!OperatingSystem.IsLinux()&&!OperatingSystem.IsWindows())||
@@ -292,6 +315,7 @@ internal static class AdcNativeDualEngineAcceptance
             Console.WriteLine("ADC_INITIAL_MANAGEMENT_NATIVE_"+argument+"_PASS");
             return;
         }
+        Stage("read-bundles");
         var before=Read(config);var after=Read(candidate);
         if(pairedUpgrade)
             Must(before.Identity.HasPersistence&&after.Identity.HasPersistence&&
@@ -300,6 +324,7 @@ internal static class AdcNativeDualEngineAcceptance
                 before.Identity.GatewayCredentialSha256==after.Identity.GatewayCredentialSha256&&
                 before.Identity.L4CredentialSha256==after.Identity.L4CredentialSha256,
                 "paired binary upgrade requires unchanged exact commissioned authorities");
+        Stage("authority-pins");
         var timeout=TimeSpan.FromSeconds(30);
         AdcNativeServiceControl.ProcessIdentity Identity(Engine engine)
         {
@@ -331,6 +356,7 @@ internal static class AdcNativeDualEngineAcceptance
             var ids=AdcNativeServiceControl.VerifyIndependentConfigured(gatewayPin,l4Pin,timeout);
             provisioned=new(activePaths[0],activePaths[1],activePaths[2],activePaths[3],ids.Gateway,ids.L4);
         }
+        Stage("service-pins");
         using var root=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"ca.crt"));
         using var traffic=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"traffic.crt"));
         using var admin=X509CertificateLoader.LoadCertificateFromFile(Path.Combine(secrets,"management.crt"));
@@ -355,6 +381,7 @@ internal static class AdcNativeDualEngineAcceptance
         var pub=signing.ExportSubjectPublicKeyInfoPem();
         var keys=new Dictionary<string,string>{{FleetConfigSignature.KeyIdFromPublicKey(pub),pub}};
         var tx="rollout_"+Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+        Stage("sign-grant");
         var grant=AdcDeploymentAuthorization.Sign(signing.ExportPkcs8PrivateKeyPem(),tx,node,before,after,sequence,
             DateTimeOffset.UtcNow.ToUnixTimeSeconds()+300);
         if(commercial is not null)
@@ -370,6 +397,7 @@ internal static class AdcNativeDualEngineAcceptance
                 using var stream=new FileStream(path,options);
                 JsonSerializer.Serialize(stream,value,json);stream.Flush(true);
             }
+            Stage("write-approval");
             var approvalPath=Path.Combine(secrets,"approval-"+sequence+".json");
             Write(approvalPath,new AdcHostApproval.Document(authorityBound?4:3,node,tx,sequence,0,revision,before.Identity,after.Identity,["vip-http"]));
             var grantPath=Path.Combine(secrets,"grant-"+sequence+".json");
@@ -415,6 +443,7 @@ internal static class AdcNativeDualEngineAcceptance
             if(upgrade)
             {
                 if(!separate||(!OperatingSystem.IsLinux()&&Environment.GetEnvironmentVariable("GC_ADC_WINDOWS_TWO_VERSION")!="true"))throw new InvalidOperationException("Licensed disposable two-version fixture required.");
+                Stage("release-pins");
                 previousSource=File.ReadAllText(Path.Combine(commercial,"source.commit")).Trim();
                 targetSource=RequireUpgradeEnv("GC_ADC_UPGRADE_TARGET_SOURCE");
                 worker=RequireUpgradeEnv("GC_ADC_UPGRADE_WORKER");
@@ -426,8 +455,11 @@ internal static class AdcNativeDualEngineAcceptance
                     Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(verifierPath)))==File.ReadAllText(Path.Combine(commercial,"verifier.sha256")).Trim().ToUpperInvariant()&&
                     Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(trustPath)))==trustPin,
                     "two distinct sources and independent verifier/trust pins");
-                var gatewayBoot=AdcNativeServiceControl.BootState(Engine.Gateway,gatewayPin,timeout).Enabled;
-                var l4Boot=AdcNativeServiceControl.BootState(Engine.L4,l4Pin,timeout).Enabled;
+                Stage("gateway-boot");
+                var gatewayBoot=ReadUpgradeBoot(Engine.Gateway,gatewayPin,timeout);
+                Stage("layer-four-boot");
+                var l4Boot=ReadUpgradeBoot(Engine.L4,l4Pin,timeout);
+                Stage("boot-verified");
                 if(pairedUpgrade)
                     Must(gatewayBoot&&l4Boot&&previousSource==RequireUpgradeEnv("GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE"),
                         "paired upgrade retains signed automatic startup and independently selected previous source");
@@ -451,6 +483,7 @@ internal static class AdcNativeDualEngineAcceptance
                 persistence["l4Credential"]=Path.Combine(candidate,"l4-credential");
             }
             Write(policyPath,policyDocument);
+            Stage("policy-ready");
             string? healthJson=null;
             int Operator(string command)
             {
@@ -802,6 +835,10 @@ internal static class AdcNativeDualEngineAcceptance
                 var pin=Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(policyPath)));
                 int InvokeUpgrade(string action,string? marker=null)
                 {
+                    Stage(action switch {
+                        "prepare-upgrade"=>"prepare", "upgrade"=>"dispatch", "recover-upgrade"=>"recover",
+                        "verify-upgrade-reboot"=>"verify-reboot","recover-upgrade-after-reboot"=>"recover-reboot",
+                        _=>throw new InvalidOperationException("Unexpected native upgrade action.")});
                     var windows=OperatingSystem.IsWindows();
                     var setup=windows?RequireUpgradeEnv("GC_ADC_UPGRADE_SETUP"):null;
                     if(windows)Must(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(setup!)))==RequireUpgradeEnv("GC_ADC_UPGRADE_SETUP_SHA256"),"exact Authenticode-verified target Setup");
@@ -825,8 +862,13 @@ internal static class AdcNativeDualEngineAcceptance
                     foreach(var line in diagnostics.Split('\n').Select(x=>x.Trim()))
                         if(System.Text.RegularExpressions.Regex.IsMatch(line,@"\AADC_UPGRADE_STAGE [a-z-]{1,48}\z"))
                             Console.Error.WriteLine(line);
-                    if(child.ExitCode!=0)Console.Error.WriteLine("ADC_UPGRADE_COMMAND_EXIT "+child.ExitCode);
-                    if(marker is not null)Must(observed.Trim()==marker+" "+targetSource,"exact independent upgrade marker");
+                    if(pairedUpgrade||child.ExitCode!=0)Console.Error.WriteLine("ADC_UPGRADE_COMMAND_EXIT "+child.ExitCode);
+                    if(marker is not null)
+                    {
+                        var exact=observed.Trim()==marker+" "+targetSource;
+                        if(pairedUpgrade)Console.Error.WriteLine("ADC_UPGRADE_COMMAND_MARKER "+(exact?"1":"0"));
+                        Must(exact,"exact independent upgrade marker");
+                    }
                     return child.ExitCode;
                 }
                 var upgradeReceipt=Path.Combine(journalDir,"adc-upgrade-"+tx+".json");
@@ -835,6 +877,7 @@ internal static class AdcNativeDualEngineAcceptance
                     "preparation preserves live services and configuration");
                 Must(InvokeUpgrade("upgrade",rollback?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED")== (rollback?78:0),
                     "native upgrade returns exact terminal result");
+                Stage("terminal-receipt");
                 var selected=rollback?before:after;
                 using var evidence=JsonDocument.Parse(File.ReadAllBytes(upgradeReceipt));
                 Must(evidence.RootElement.GetProperty("phase").GetInt32()==(int)(rollback?AdcUpgradeCoordinator.Phase.RolledBack:AdcUpgradeCoordinator.Phase.Committed)&&
@@ -853,6 +896,7 @@ internal static class AdcNativeDualEngineAcceptance
                 Must(InvokeUpgrade("recover-upgrade",rollback?"ADC_TWO_VERSION_UPGRADE_ROLLEDBACK":"ADC_TWO_VERSION_UPGRADE_COMMITTED")==0&&
                     Identity(Engine.Gateway)==gatewayTerminalIdentity&&Identity(Engine.L4)==l4TerminalIdentity&&File.ReadAllBytes(upgradeReceipt).SequenceEqual(bytes),
                     "native upgrade terminal recovery is read-only and idempotent");
+                Stage("same-boot");
                 var initialBoot=evidence.RootElement.GetProperty("dispatchBootIdentity").GetString();
                 Must(initialBoot==AdcBootConfiguration.CurrentBootIdentity(),"native dispatch records actual OS boot identity");
                 Must(InvokeUpgrade("verify-upgrade-reboot")==78&&InvokeUpgrade("recover-upgrade-after-reboot")==78&&
@@ -866,6 +910,7 @@ internal static class AdcNativeDualEngineAcceptance
                         Read(config).Identity.GatewayCredentialSha256==before.Identity.GatewayCredentialSha256&&
                         Read(config).Identity.L4CredentialSha256==before.Identity.L4CredentialSha256,
                         "paired terminal upgrade preserves both authority pins and schema-4 history");
+                    Stage("terminal-verified");
                     Console.WriteLine("ADC_NATIVE_PAIRED_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
                     if(split)Console.WriteLine("ADC_NATIVE_SPLIT_TWO_VERSION_"+(rollback?"ROLLBACK":"COMMIT")+"_PASS");
                 }

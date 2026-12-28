@@ -197,6 +197,8 @@ def prepare_local_build(source, destination):
 
 RECIPE_FILES = (
     ".github/workflows/adc-windows-redis-build-probe.yml",
+    ".github/workflows/adc-windows-redis-artifact.yml",
+    ".github/workflows/adc-paired-two-version.yml",
     "tests/WindowsRedisBuild/probe.sh",
     "tests/WindowsRedisBuild/smoke.ps1",
     "tests/AdcNative/windows_redis_package.py",
@@ -207,6 +209,10 @@ RECIPE_FILES = (
     "tests/AdcNative/dual_engine.py",
     "tests/AdcNative/redis_binding_inventory.py",
     "tests/AdcNative/windows_role_license.ps1",
+    "tests/AdcNative/windows_redis_upgrade_evidence.py",
+    "control-center/tests/FleetConfigSignatureTests/AdcNativeDualEngineAcceptance.cs",
+    "control-center/tests/FleetConfigSignatureTests/AdcNativeServiceControlTests.cs",
+    "control-center/tests/FleetConfigSignatureTests/Program.cs",
 )
 
 

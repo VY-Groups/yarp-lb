@@ -1337,18 +1337,8 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     # Avoid dumping arbitrary worker output from authority-bearing tests.
                     result=run([dotnet,controller,"--disposable-dual-engine","paired-"+operation,state,str(sequence)],
                                False,timeout=2100,env=upgrade_env)
-                    outcome="ROLLBACK" if operation=="upgrade-rollback" else "COMMIT"
-                    required={"ADC_NATIVE_PAIRED_TWO_VERSION_"+outcome+"_PASS",
-                              "ADC_NATIVE_TWO_VERSION_"+outcome+"_PASS",
-                              "ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS"}
-                    if split_credentials:required.add("ADC_NATIVE_SPLIT_TWO_VERSION_"+outcome+"_PASS")
-                    observed=set(result.stdout.splitlines())
-                    for line in result.stderr.splitlines():
-                        if re.fullmatch(r"ADC_UPGRADE_STAGE [a-z-]{1,48}|ADC_UPGRADE_COMMAND_EXIT -?[0-9]{1,10}",line):
-                            print(line,flush=True)
-                    if result.returncode or not required.issubset(observed):
-                        raise RuntimeError("Paired native signed two-source terminal evidence missing")
-                    for line in sorted(required):print(line,flush=True)
+                    from windows_redis_upgrade_evidence import require_paired_terminal
+                    require_paired_terminal(result,operation,split_credentials)
                 else:
                     result=run([dotnet,controller,"--disposable-dual-engine",operation,state,str(sequence)],timeout=2100,env=upgrade_env)
                     print(result.stdout,flush=True)
@@ -1754,7 +1744,7 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 raise RuntimeError("Interrupted native boot policy recovery was not proven")
             wait(readiness,"authenticated readiness after boot-policy recovery")
             r=run([dotnet,controller,"--disposable-native-boot-recovery","enable",state/"journal"/"boot-enabled"],timeout=180)
-            if "ADC_NATIVE_BOOT_TRANSACTION_PASS" not in r.stdout:
+            if not {"ADC_NATIVE_BOOT_TRANSACTION_PASS","ADC_NATIVE_LIVE_UPGRADE_BOOT_PIN_PASS"}.issubset(r.stdout.splitlines()):
                 raise RuntimeError("Native boot transaction not proven")
             wait(readiness,"authenticated readiness after automatic startup transaction")
             print("ADC_NATIVE_BOOT_INTERRUPTION_AND_TRANSACTION_PASS",flush=True)
