@@ -33,7 +33,7 @@ printf '%s\n' '#include <dlfcn.h>' 'int main(void) { Dl_info info; return dladdr
 make -C "$src" -j2 BUILD_TLS=yes MALLOC=libc CFLAGS="$build_flags" redis-server redis-cli
 # Keep the relocated MSYS runtime in its conventional usr/bin layout.
 # Start it from a native Windows parent, not a Bash fork using a different
-# copy of msys-2.0.dll. Use native absolute paths for its TLS files.
+# copy of msys-2.0.dll. Redis opens fixture files relative to its work directory.
 stage="$work/portable/usr/bin"
 mkdir -p "$stage"
 cp -- "$src/src/redis-server.exe" "$src/src/redis-cli.exe" "$stage/"
@@ -72,15 +72,14 @@ openssl req -nodes -newkey rsa:2048 -keyout server.key -out server.csr -subj /CN
 printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' > tls.ext
 openssl x509 -req -in server.csr -CA ca.crt -CAkey ca.key -CAcreateserial -out server.crt -days 1 -extfile tls.ext >/dev/null 2>&1
 credential="$(openssl rand -hex 24)"
-native_work="$(cygpath -am "$work")"
 cat > redis.conf <<EOF
 bind 127.0.0.1
 protected-mode yes
 port 0
 tls-port 16379
-tls-cert-file "$native_work/server.crt"
-tls-key-file "$native_work/server.key"
-tls-ca-cert-file "$native_work/ca.crt"
+tls-cert-file server.crt
+tls-key-file server.key
+tls-ca-cert-file ca.crt
 tls-auth-clients no
 save ""
 appendonly no

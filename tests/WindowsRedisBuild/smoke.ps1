@@ -84,10 +84,13 @@ try {
         throw "Staged redis-cli version probe failed (native exit code $($clientVersion.Code), timeout $($clientVersion.TimedOut))"
     }
     Set-Content -LiteralPath $VersionEvidence -Value $version.Out -Encoding ASCII
-    $server = Start-ProbeProcess -Executable 'redis-server.exe' -Arguments @((Join-Path $Work 'redis.conf'))
+    # The process starts in $Work. Redis is an MSYS/POSIX binary: a native
+    # drive path is not recognized by its absolute-path resolver. Relative
+    # paths also avoid reliance on the relocated runtime's mount table.
+    $server = Start-ProbeProcess -Executable 'redis-server.exe' -Arguments @('redis.conf')
     $serverOut = $server.StandardOutput.ReadToEndAsync()
     $serverErr = $server.StandardError.ReadToEndAsync()
-    $tls = @('--tls', '--cacert', (Join-Path $Work 'ca.crt'), '-h', '127.0.0.1', '-p', '16379', '--user', 'fixture', '--raw')
+    $tls = @('--tls', '--cacert', 'ca.crt', '-h', '127.0.0.1', '-p', '16379', '--user', 'fixture', '--raw')
     $ready = $false
     $deadline = [DateTime]::UtcNow.AddSeconds(40)
     while ([DateTime]::UtcNow -lt $deadline) {
