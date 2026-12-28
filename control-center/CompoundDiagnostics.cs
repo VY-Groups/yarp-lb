@@ -33,6 +33,21 @@ public sealed record CompoundProbeSettings(string Mode, string? SecondaryPath)
         !path.StartsWith("//", StringComparison.Ordinal) && !path.Contains('\\') &&
         !path.Contains('#') && !path.Any(char.IsControl);
 
+    // Preserve the existing destination base-path behavior for ordinary HTTP
+    // diagnostics, while preventing an absolute URI from replacing its origin.
+    public static bool TryDiagnosticTarget(Uri origin, string? path, out Uri? target)
+    {
+        target = null;
+        if (!origin.IsAbsoluteUri || origin.Scheme is not ("http" or "https") ||
+            origin.UserInfo.Length != 0 || !ValidPath(path)) return false;
+        if (!Uri.TryCreate(origin, path!.TrimStart('/'), out var candidate) ||
+            candidate.Scheme != origin.Scheme || candidate.Port != origin.Port ||
+            !string.Equals(candidate.IdnHost, origin.IdnHost, StringComparison.OrdinalIgnoreCase) ||
+            candidate.UserInfo.Length != 0) return false;
+        target = candidate;
+        return true;
+    }
+
     public static bool TryTarget(Uri origin, string? path, out Uri? target)
     {
         target = null;
@@ -73,7 +88,12 @@ public static class CompoundDiagnostics
         }
         var results = await Task.WhenAll(tasks);
         cancellationToken.ThrowIfCancellationRequested();
-        return new(settings.Mode == "AND" ? results.All(r => r.Passed) : results.Any(r => r.Passed), results);
+        // TCP connectivity is mandatory. AND/OR combines only HTTP readiness
+        // outcomes, matching the active compound health contract.
+        var httpReady = settings.Mode == "AND"
+            ? results.Skip(1).All(r => r.Passed)
+            : results.Skip(1).Any(r => r.Passed);
+        return new(results[0].Passed && httpReady, results);
     }
 
     private static async Task<CompoundProbeObservation> TcpAsync(Uri origin, CancellationToken token)

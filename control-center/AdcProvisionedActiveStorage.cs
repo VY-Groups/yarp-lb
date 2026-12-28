@@ -126,5 +126,151 @@ internal sealed class AdcProvisionedActiveStorage
         if(stream.ReadByte()!=-1)throw new InvalidDataException("ADC config changed while reading.");
         return bytes;
     }
+
+    // Only an already fenced/stopped native upgrade may call this adapter.
+    // Keep commissioned inode ownership and ACLs; a durable archive covers
+    // an interruption between writes or a partial write of one file.
+    internal void ReplaceForUpgrade(string path,byte[] bytes,int max,Action requireStopped)
+    {
+        if(bytes.Length<1||bytes.Length>max)throw new InvalidDataException("Upgrade configuration size invalid.");
+        requireStopped();Check(path);
+        using(var stream=new FileStream(path,FileMode.Open,FileAccess.Write,FileShare.None))
+        {
+            requireStopped();
+            stream.Position=0;stream.Write(bytes);stream.SetLength(bytes.Length);stream.Flush(true);
+        }
+        requireStopped();
+        if(!Read(path,max).AsSpan().SequenceEqual(bytes))
+            throw new InvalidDataException("Upgrade configuration readback differs.");
+    }
+
+    // Dedicated sanitized health export; never relax the engine-private
+    // configuration or licensing directory permissions to share a report.
+    private static string SharedHealthPath=>Path.Combine(AdcCommissioningImport.Root,"shared","controller-health.json");
+    private static string[] SharedReaders()=>new[]{"GatewayCoreYarp","GatewayCoreL4"}.Select(name=>
+        new NTAccount("NT SERVICE",name).Translate(typeof(SecurityIdentifier)).Value).ToArray();
+    private static uint SharedGroup()
+    {
+        var fields=AdcNativeServiceControl.Run("/usr/bin/getent",["group","gateway-adc-read"],TimeSpan.FromSeconds(5)).Trim().Split(':');
+        if(fields.Length!=4||!uint.TryParse(fields[2],out var gid)||gid==0)
+            throw new InvalidDataException("Missing approved shared read group.");
+        return gid;
+    }
+    private static void CheckSharedWindows(string file)
+    {
+        var directory=Path.GetDirectoryName(file)!;
+        var root=Path.GetDirectoryName(directory)!;
+        for(string? current=directory;current is not null;current=Path.GetDirectoryName(current))
+            if((File.GetAttributes(current)&FileAttributes.ReparsePoint)!=0)
+                throw new InvalidDataException("Linked shared health directory.");
+        var allowed=SharedReaders();
+        CheckAcl(new DirectoryInfo(root).GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner),allowed,true,true);
+        CheckAcl(new DirectoryInfo(directory).GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner),allowed,true,true);
+    }
+    internal static byte[] ReadSharedHealth()
+    {
+        var path=SharedHealthPath;
+        FileStream stream;
+        if(OperatingSystem.IsWindows())
+        {
+            CheckSharedWindows(path);
+            stream=PrivateKeyFileSecurity.OpenPrivateFileRead(path,"ADC sanitized controller health",requireSingleLink:true);
+            try{CheckAcl(stream.GetAccessControl(),SharedReaders(),false,false);}
+            catch{stream.Dispose();throw;}
+        }
+        else stream=PrivateKeyFileSecurity.OpenLinuxManagedConfiguration(path,SharedGroup());
+        using(stream)
+        {
+            if(stream.Length is <1 or >196608)throw new InvalidDataException("Invalid shared health size.");
+            var bytes=new byte[(int)stream.Length];
+            stream.ReadExactly(bytes);
+            if(stream.ReadByte()!=-1)throw new InvalidDataException("Shared health changed during read.");
+            return bytes;
+        }
+    }
+    internal void PublishSharedHealth(byte[] bytes)
+    {
+        if(bytes.Length is <1 or >196608)throw new InvalidDataException("Invalid shared health size.");
+        var path=SharedHealthPath;
+        var directory=Path.GetDirectoryName(path)!;
+        Check(Path.Combine(directory,"manifest.json"));
+        uint group=0;
+        if(OperatingSystem.IsWindows())CheckSharedWindows(path);
+        else
+        {
+            group=SharedGroup();
+            PrivateKeyFileSecurity.ValidateLinuxControllerConfigurationDirectory(directory,group);
+        }
+        // Private random temporary inode in the protected same directory.
+        // Never open or mutate a pre-existing report in place.
+        var temporary=Path.Combine(directory,".controller-health-"+Guid.NewGuid().ToString("N"));
+        try
+        {
+            var options=new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,Share=FileShare.None};
+            if(OperatingSystem.IsLinux())options.UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite;
+            using(var output=new FileStream(temporary,options))
+            {
+                output.Write(bytes);output.Flush(true);
+            }
+            if(OperatingSystem.IsWindows())
+            {
+                // The parent allows no engine writes. Set the explicit DACL
+                // by protected path, not a stream opened without WRITE_DAC.
+                var acl=new FileSecurity();
+                acl.SetAccessRuleProtection(true,false);
+                acl.SetOwner(new SecurityIdentifier("S-1-5-32-544"));
+                foreach(var sid in Administrators)
+                    acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),FileSystemRights.FullControl,AccessControlType.Allow));
+                foreach(var sid in SharedReaders())
+                    acl.AddAccessRule(new FileSystemAccessRule(new SecurityIdentifier(sid),FileSystemRights.ReadAndExecute,AccessControlType.Allow));
+                new FileInfo(temporary).SetAccessControl(acl);
+                using var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(temporary,"ADC sanitized health publication",requireSingleLink:true);
+                CheckAcl(verified.GetAccessControl(),SharedReaders(),false,true);
+            }
+            if(OperatingSystem.IsLinux())
+            {
+                _=AdcNativeServiceControl.Run("/usr/bin/chown",["0:"+group.ToString(System.Globalization.CultureInfo.InvariantCulture),"--",temporary],TimeSpan.FromSeconds(5));
+                File.SetUnixFileMode(temporary,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.GroupRead);
+                using var verified=PrivateKeyFileSecurity.OpenLinuxControllerConfiguration(temporary,group);
+            }
+            File.Move(temporary,path,true);
+        }
+        finally{File.Delete(temporary);}
+    }
+    internal static byte[] ReadWindowsRoleHealth()
+    {
+        if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
+        var path=Path.Combine(AdcCommissioningImport.Root,"l4","state","l4-health.json");
+        var directory=Path.GetDirectoryName(path)!;
+        var sid=SharedReaders()[1];
+        void CheckRole(FileSystemSecurity acl,bool isDirectory)
+        {
+            if(isDirectory&&!acl.AreAccessRulesProtected)throw new InvalidDataException("Unprotected L4 health directory.");
+            if(acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner||
+                (!Administrators.Contains(owner.Value)&&owner.Value!=sid))
+                throw new InvalidDataException("Unexpected L4 evidence owner.");
+            bool found=false;
+            foreach(FileSystemAccessRule rule in acl.GetAccessRules(true,true,typeof(SecurityIdentifier)))
+            {
+                if(rule.AccessControlType!=AccessControlType.Allow)
+                    throw new InvalidDataException("Unexpected L4 evidence ACL.");
+                if(Administrators.Contains(rule.IdentityReference.Value))continue;
+                if(rule.IdentityReference.Value!=sid)throw new InvalidDataException("Unexpected L4 evidence reader.");
+                if((rule.PropagationFlags&PropagationFlags.InheritOnly)==0)found=true;
+            }
+            if(!found)throw new InvalidDataException("L4 evidence role permission missing.");
+        }
+        for(string? current=directory;current is not null;current=Path.GetDirectoryName(current))
+            if((File.GetAttributes(current)&FileAttributes.ReparsePoint)!=0)
+                throw new InvalidDataException("Linked L4 evidence path.");
+        CheckRole(new DirectoryInfo(directory).GetAccessControl(AccessControlSections.Access|AccessControlSections.Owner),true);
+        using var stream=PrivateKeyFileSecurity.OpenPrivateFileRead(path,"ADC role-private Windows evidence",requireSingleLink:true);
+        CheckRole(stream.GetAccessControl(),false);
+        if(stream.Length is <1 or >196608)throw new InvalidDataException("Invalid L4 evidence size.");
+        var bytes=new byte[(int)stream.Length];
+        stream.ReadExactly(bytes);
+        if(stream.ReadByte()!=-1)throw new InvalidDataException("L4 evidence changed during read.");
+        return bytes;
+    }
     internal void Check(string path){using var file=Open(path);}
 }

@@ -110,6 +110,35 @@ public static class PrivateKeyFileSecurity
         finally { handle?.Dispose(); }
     }
 
+    // Separate executable-inventory validator. Never use this for keys,
+    // credentials or general private files: those retain the original checks.
+    public static void VerifyRootOwnedLinuxPackageFile(string path, bool executable)
+    {
+        using var verified = OpenRootOwnedLinuxPackageFile(path, executable);
+    }
+
+    // Package-only reader for copying verified installed release inventories.
+    // Transfer the inspected handle; do not reopen a pathname after validation.
+    public static FileStream OpenRootOwnedLinuxPackageFile(string path, bool executable)
+    {
+        if (!OperatingSystem.IsLinux() || GetEffectiveUid() != 0)
+            throw new UnauthorizedAccessException("Root Linux package verification required.");
+        SafeFileHandle? handle = OpenLinuxNoFollow(path, "Installed ADC package");
+        try
+        {
+            var metadata = ValidateLinuxOpenedObject(handle, "Installed ADC package",
+                isDirectory: false, allowGroupOrOtherRead: true, requireSingleLink: true,
+                allowGroupOrOtherExecute: executable);
+            var mode = executable ? 0x1ed : 0x1a4; // exactly 0755 or 0644
+            if (metadata.OwnerUid != 0 || (metadata.Mode & 0xfff) != mode)
+                throw new InvalidDataException("Unexpected installed package ownership or mode.");
+            var stream = new FileStream(handle, FileAccess.Read);
+            handle = null;
+            return stream;
+        }
+        finally { handle?.Dispose(); }
+    }
+
     /// <summary>Read bounded bytes from one validated, no-follow handle.</summary>
     public static byte[] ReadPrivateFileBytes(string? path, string purpose, int maximumBytes,
         bool allowGroupOrOtherRead = false, bool requireSingleLink = false)
@@ -502,7 +531,8 @@ public static class PrivateKeyFileSecurity
     }
 
     private static LinuxStatx ValidateLinuxOpenedObject(SafeFileHandle handle, string purpose,
-        bool isDirectory, bool allowGroupOrOtherRead = false, bool requireSingleLink = false)
+        bool isDirectory, bool allowGroupOrOtherRead = false, bool requireSingleLink = false,
+        bool allowGroupOrOtherExecute = false)
     {
         var requiredMask = LinuxStatxMode | LinuxStatxUid |
             (requireSingleLink ? LinuxStatxNlink : 0u);
@@ -516,7 +546,7 @@ public static class PrivateKeyFileSecurity
         if ((metadata.Mode & 0xF000) != (isDirectory ? 0x4000 : 0x8000))
             throw new InvalidDataException($"{purpose} must be a regular file or expected directory");
         ValidateLinuxPathObject(metadata.OwnerUid, metadata.Mode, GetEffectiveUid(), isDirectory,
-            purpose, allowGroupOrOtherRead);
+            purpose, allowGroupOrOtherRead, allowGroupOrOtherExecute);
         // An external-looking recovery manifest or trust key may be the
         // *same inode* as a file inside a restored backup via a hard link.
         // Symlink/realpath checks cannot detect that alias. Only require
@@ -528,7 +558,7 @@ public static class PrivateKeyFileSecurity
     }
 
     internal static void ValidateLinuxPathObject(uint ownerUid, uint mode, uint effectiveUid,
-        bool isDirectory, string purpose, bool allowGroupOrOtherRead = false)
+        bool isDirectory, string purpose, bool allowGroupOrOtherRead = false, bool allowGroupOrOtherExecute = false)
     {
         if (ownerUid != 0 && ownerUid != effectiveUid)
             throw new InvalidDataException($"{purpose} owner must be root or the service identity");
@@ -539,6 +569,8 @@ public static class PrivateKeyFileSecurity
             var forbiddenPermissions = ForbiddenUnixPermissions;
             if (allowGroupOrOtherRead)
                 forbiddenPermissions &= ~(UnixFileMode.GroupRead | UnixFileMode.OtherRead);
+            if (allowGroupOrOtherExecute)
+                forbiddenPermissions &= ~(UnixFileMode.GroupExecute | UnixFileMode.OtherExecute);
             if ((unixMode & UnixFileMode.UserRead) == 0 ||
                 (unixMode & forbiddenPermissions) != 0)
                 throw new InvalidDataException(allowGroupOrOtherRead
