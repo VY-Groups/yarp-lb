@@ -397,15 +397,16 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                     value.update(configurationSha256=digest,listenerNames=["tcp","udp"],lifetimeSeconds=3600)
                 return json.dumps(value,separators=(",",":")).encode()
             def binding_snapshot():
-                names=redis_cli("KEYS","gatewaycore:persistence:v1:*:bindings").splitlines()
-                result={}
-                for name in sorted(names):
-                    values=redis_cli("HGETALL",name).splitlines()
-                    expiry=redis_cli("ZRANGE",name.removesuffix("bindings")+"expiry","0","-1","WITHSCORES").splitlines()
-                    if len(values)<4 or len(values)%2 or len(expiry)!=len(values)-2:
-                        raise RuntimeError("Redis binding or expiration inventory differs")
-                    result[name]=(sorted(zip(values[::2],values[1::2])),sorted(zip(expiry[::2],expiry[1::2])))
-                return result
+                from redis_binding_inventory import binding_snapshot as atomic_binding_snapshot
+                https_scope=hashlib.sha256(("licensed-rotation-ci\nshared\n"+fingerprint+"\n32\n60").encode()).hexdigest().upper().encode("ascii")
+                def endpoint_id(listener):
+                    return hashlib.sha256(("127.0.0.1:"+str(listener.getsockname()[1])).encode()).hexdigest().upper().encode("ascii")
+                expected={
+                    "HTTPS":(b"a",base64.b64decode(persistence_hmac_keys["gateway"]),https_scope),
+                    "TCP":(endpoint_id(tcp_backend),base64.b64decode(persistence_hmac_keys["l4"]),None),
+                    "UDP":(endpoint_id(udp_backend),base64.b64decode(persistence_hmac_keys["l4"]),None),
+                }
+                return atomic_binding_snapshot(redis_port,sec/"ca.crt",observer_secret,expected)
         def files(directory,t,v,marker):
             manifest=[{"id":i,"ip":ip,"port":port,"protocol":proto} for i,ip,port,proto in [
                 ("gateway-http","127.0.0.1",http_port,"HTTP"),("gateway-https","127.0.0.1",https_port,"HTTPS3"),
@@ -1226,7 +1227,10 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
             baseline=binding_snapshot()
             if len(baseline)!=3 or any(not value for value in baseline.values()):
                 raise RuntimeError("Expected actual Redis bindings for all three protocols")
+            print("ADC_LICENSED_REDIS_ATOMIC_INVENTORY_PASS protocols=3",flush=True)
             if windows:
+                from redis_binding_inventory import legacy_raw_diagnostic
+                legacy_raw_diagnostic(redis_cli,baseline)
                 # Recover the actual licensed bindings from the durable AOF,
                 # not just a disposable key from the separate runtime smoke.
                 # The existing live routes must reconnect to the same Redis.
