@@ -205,6 +205,7 @@ RECIPE_FILES = (
     "tests/AdcNative/test_windows_redis_package.py",
     "tests/AdcNative/Assert-WindowsScriptSyntax.ps1",
     "tests/AdcNative/dual_engine.py",
+    "tests/AdcNative/redis_binding_inventory.py",
     "tests/AdcNative/windows_role_license.ps1",
 )
 
