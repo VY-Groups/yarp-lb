@@ -40,7 +40,12 @@ src="$work/redis-$version"
 build_flags="-D_GNU_SOURCE -Wno-char-subscripts -O0"
 printf '%s\n' '#include <dlfcn.h>' 'int main(void) { Dl_info info; return dladdr((void *)0, &info); }' |
   gcc -D_GNU_SOURCE -x c -fsyntax-only -
-make -C "$src" -j2 BUILD_TLS=yes MALLOC=libc CFLAGS="$build_flags" redis-server redis-cli
+# Redis's Makefile defaults OPTIMIZATION to -O3 and adds -flto even
+# when CFLAGS ends in -O0. An actual MSYS GCC 16.2 LTO link failed with
+# an internal compiler resolution error. Select the intended non-LTO
+# debug optimization explicitly for both the server and CLI; retain the
+# same source, TLS settings, dependency inventory and smoke requirements.
+make -C "$src" -j2 BUILD_TLS=yes MALLOC=libc OPTIMIZATION=-O0 CFLAGS="$build_flags" redis-server redis-cli
 # Keep the relocated MSYS runtime in its conventional usr/bin layout.
 # Start it from a native Windows parent, not a Bash fork using a different
 # copy of msys-2.0.dll. Redis opens fixture files relative to its work directory.
@@ -112,6 +117,7 @@ unset credential
   printf 'Source SHA256: %s\n' "$source_sha"
   printf 'Workflow source: %s\n' "$GITHUB_SHA"
   printf 'Toolchain: MSYS2 POSIX compatibility runtime on Windows Server 2022\n'
+  printf 'Build optimization: -O0 (no LTO)\n'
   printf 'Build CFLAGS: %s\n' "$build_flags"
   cat "$work/version.txt"
   printf 'TLS authenticated PING, SET, GET and refusal: PASS\n'
