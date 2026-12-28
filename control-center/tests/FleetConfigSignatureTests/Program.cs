@@ -22,6 +22,21 @@ if(args.Length==2 && args[0]=="--disposable-native-l4")
     AdcNativeServiceControlTests.RunDisposableL4(args[1]);
     return;
 }
+if(args.Length==3 && args[0]=="--disposable-native-boot-recovery")
+{
+    Environment.ExitCode=AdcNativeServiceControlTests.RunDisposableBootRecovery(args[1],args[2]);
+    return;
+}
+if(args.Length==1 && args[0]=="--disposable-native-boot")
+{
+    AdcNativeServiceControlTests.RunDisposableBootMode();
+    return;
+}
+if(args.Length==4 && args[0]=="--disposable-real-adc-activation")
+{
+    Environment.ExitCode=AdcInitialActivationTests.RunLive(args[1],args[2],args[3]);
+    return;
+}
 if(args.Length==4 && args[0]=="--disposable-real-adc-fence")
 {
     AdcRealFenceAcceptance.Run(args[1],args[2],args[3]);
@@ -38,6 +53,7 @@ if(args.Length==2&&args[0]=="--adc-import-bootstrap")
 AdcListenerPlanTests.Run();
 AdcDeploymentJournalTests.Run();
 AdcDeploymentCoordinatorTests.Run();
+AdcUpgradeCoordinatorTests.Run();
 AdcDeploymentBackupStoreTests.Run();
 AdcFileDeploymentRuntimeTests.Run();
 AdcProtocolReadinessTests.Run();
@@ -53,6 +69,7 @@ if(args.Length==1&&args[0]=="--disposable-provisioned-active-storage")
 AdcHostPathLayoutTests.Run();
 AdcNativeServiceControlTests.PrincipalContract();
 AdcFenceLifecycleTests.Run();
+AdcInitialActivationTests.Run();
 using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
 var privatePem = key.ExportPkcs8PrivateKeyPem();
 var publicPem = key.ExportSubjectPublicKeyInfoPem();
