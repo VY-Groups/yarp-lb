@@ -8,6 +8,9 @@ on:
       - 'tests/AdcNative/redis_binding_inventory.py'
       - 'tests/AdcNative/dual_engine.py'
       - 'tests/AdcNative/windows_role_license.ps1'
+      - 'control-center/tests/FleetConfigSignatureTests/AdcNativeDualEngineAcceptance.cs'
+      - 'control-center/tests/FleetConfigSignatureTests/AdcNativeServiceControlTests.cs'
+      - 'control-center/tests/FleetConfigSignatureTests/Program.cs'
   workflow_dispatch:
     inputs:
       run_licensed:

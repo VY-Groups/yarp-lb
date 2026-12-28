@@ -10,11 +10,65 @@ import tempfile
 import unittest
 import warnings
 import zipfile
+from contextlib import redirect_stdout
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import windows_redis_package as package
 from windows_redis_fixture import stage_redis, stage_verified_inventory
 from redis_binding_inventory import _reply, assert_empty_inventory, validate_inventory
+from windows_redis_upgrade_evidence import require_paired_terminal
+
+
+class PairedUpgradeEvidenceTests(unittest.TestCase):
+    def result(self, outcome="ROLLBACK", split=True):
+        lines = ["ADC_NATIVE_PAIRED_TWO_VERSION_" + outcome + "_PASS",
+                 "ADC_NATIVE_TWO_VERSION_" + outcome + "_PASS",
+                 "ADC_NATIVE_UPGRADE_SAME_BOOT_REFUSAL_PASS"]
+        if split:
+            lines.append("ADC_NATIVE_SPLIT_TWO_VERSION_" + outcome + "_PASS")
+        return SimpleNamespace(returncode=0, stdout="\n".join(lines),
+                               stderr="ADC_UPGRADE_STAGE fixture-gateway-boot\n"
+                                      "ADC_UPGRADE_STAGE fixture-layer-four-boot\n"
+                                      "ADC_UPGRADE_COMMAND_EXIT 78\nADC_UPGRADE_COMMAND_MARKER 1\n"
+                                      "ADC_UPGRADE_STAGE secret-material\nraw-private-output")
+
+    def test_exact_paired_and_split_evidence(self):
+        for outcome, op in (("ROLLBACK", "upgrade-rollback"), ("COMMIT", "upgrade-commit")):
+            for split in (False, True):
+                with self.subTest(outcome=outcome, split=split), redirect_stdout(io.StringIO()) as capture:
+                    require_paired_terminal(self.result(outcome, split), op, split)
+                output = capture.getvalue()
+                self.assertIn("ADC_UPGRADE_STAGE fixture-layer-four-boot", output)
+                self.assertIn("ADC_UPGRADE_COMMAND_EXIT 78", output)
+                self.assertIn("ADC_UPGRADE_COMMAND_MARKER 1", output)
+                self.assertIn("same_boot=1", output)
+                self.assertNotIn("secret-material", output)
+                self.assertNotIn("raw-private-output", output)
+
+    def test_each_required_marker_and_nonzero_exit_fail_closed(self):
+        for marker in self.result().stdout.splitlines():
+            with self.subTest(marker=marker), redirect_stdout(io.StringIO()) as capture:
+                result = self.result()
+                result.stdout = result.stdout.replace(marker, "not-exact " + marker)
+                with self.assertRaisesRegex(RuntimeError, "terminal evidence missing"):
+                    require_paired_terminal(result, "upgrade-rollback", True)
+                self.assertIn("=0", capture.getvalue())
+                self.assertNotIn("not-exact", capture.getvalue())
+        result = self.result()
+        result.returncode = 78
+        with redirect_stdout(io.StringIO()) as capture:
+            with self.assertRaisesRegex(RuntimeError, "terminal evidence missing"):
+                require_paired_terminal(result, "upgrade-rollback", True)
+        self.assertIn("exit=78", capture.getvalue())
+
+    def test_pre_command_failure_reports_exit_and_missing_markers_only(self):
+        result = SimpleNamespace(returncode=-6, stdout="private authority", stderr="private exception")
+        with redirect_stdout(io.StringIO()) as capture:
+            with self.assertRaisesRegex(RuntimeError, "terminal evidence missing"):
+                require_paired_terminal(result, "upgrade-rollback", True)
+        self.assertEqual(capture.getvalue().strip(),
+                         "ADC_PAIRED_UPGRADE_RESULT ROLLBACK exit=-6 paired=0 generic=0 same_boot=0 split=0")
 
 
 class WindowsRedisPackageTests(unittest.TestCase):
