@@ -7,6 +7,7 @@ on:
       - 'control-center/AdcUpgradeCoordinator.cs'
       - 'control-center/tests/FleetConfigSignatureTests/AdcNativeDualEngineAcceptance.cs'
       - 'tests/AdcNative/dual_engine.py'
+      - 'tests/AdcNative/redis_binding_inventory.py'
       - '.github/workflows/adc-paired-two-version.yml'
   workflow_dispatch:
     inputs:

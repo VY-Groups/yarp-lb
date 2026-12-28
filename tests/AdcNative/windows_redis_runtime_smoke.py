@@ -1,5 +1,9 @@
 """Real hosted Windows staging/TLS/AOF regression, not licensed ADC acceptance."""
 import os
+import hashlib
+import hmac
+import re
+import ssl
 from pathlib import Path
 import secrets
 import shutil
@@ -10,6 +14,7 @@ import time
 
 from windows_redis_fixture import stage_verified_inventory, start_redis, run_redis_cli
 from windows_redis_package import ARTIFACT_NAME
+from redis_binding_inventory import _command, _reply, binding_snapshot, legacy_raw_diagnostic
 
 
 def main():
@@ -67,12 +72,44 @@ def main():
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=10)
+        # Exercise the same Lua schema and RESP observer as the licensed
+        # harness, using disposable synthetic peers/destinations only.
+        source=Path(__file__).resolve().parents[2]/"control-center/BoundedDistributedPersistence.cs"
+        script=re.search(r'ResolveScript\s*=\s*"""(.*?)""";',source.read_text(encoding="utf-8"),re.S).group(1).encode("utf-8")
+        expected={}
+        context=ssl.create_default_context(cafile=str(work/"ca.crt"))
+        def seed_bindings():
+            with socket.create_connection(("127.0.0.1",port),timeout=5) as plain:
+                with context.wrap_socket(plain,server_hostname="localhost") as connection:
+                    with connection.makefile("rb") as stream:
+                        connection.sendall(_command(b"AUTH",credential.encode("ascii")))
+                        if _reply(stream,"smoke-auth")!=b"OK":
+                            raise RuntimeError("Redis smoke authentication refused")
+                        for protocol,scope,dest in (("HTTPS",b"A"*64,b"a"),("TCP",b"B"*64,b"B"*64),("UDP",b"C"*64,b"C"*64)):
+                            secret=secrets.token_bytes(32)
+                            expected[protocol]=(dest,secret,scope if protocol=="HTTPS" else None)
+                            key=hmac.new(secret,scope+b"\n::ffff:127.0.0.1",hashlib.sha256).hexdigest().upper().encode("ascii")
+                            prefix=b"gatewaycore:persistence:v1:{"+scope+b"}:"
+                            connection.sendall(_command(b"EVAL",script,b"2",prefix+b"bindings",
+                                prefix+b"expiry",key,dest,b"32",b"3600000"))
+                            if _reply(stream,"smoke-seed")!=b"C:"+dest:
+                                raise RuntimeError("Redis smoke persistence assignment refused")
+        def exact_snapshot():
+            return binding_snapshot(port,work/"ca.crt",credential,expected)
+        def raw_cli(*args):
+            result=cli(*args)
+            if result.returncode:
+                raise OSError("Redis smoke raw-observer refused")
+            return result.stdout.strip()
         value = secrets.token_hex(16)
         process = start_redis(server, work)
         try:
             wait_ready(process)
             expect(cli("SET", "fixture:recover", value), "OK")
             expect(cli("GET", "fixture:recover"), value)
+            seed_bindings()
+            baseline=exact_snapshot()
+            legacy_raw_diagnostic(raw_cli,baseline)
             denied = cli("PING", password=secrets.token_hex(32))
             if "PONG" in denied.stdout or not any(marker in denied.stdout + denied.stderr
                     for marker in ("NOAUTH", "WRONGPASS")):
@@ -92,8 +129,11 @@ def main():
         try:
             wait_ready(process)
             expect(cli("GET", "fixture:recover"), value)
+            if exact_snapshot()!=baseline:
+                raise RuntimeError("Redis runtime smoke persistence changed after AOF restart")
         finally:
             stop(process)
+    print("WINDOWS_REDIS_ATOMIC_PERSISTENCE_INVENTORY_SMOKE_PASS")
     print("WINDOWS_REDIS_STAGED_TLS_AUTH_AOF_RECOVERY_PASS")
 
 

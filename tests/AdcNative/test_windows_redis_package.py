@@ -1,5 +1,7 @@
 """Synthetic byte fixtures only: no Redis binaries or credentials executed."""
 import hashlib
+import hmac
+import io
 import json
 import os
 from pathlib import Path
@@ -12,6 +14,7 @@ from unittest.mock import patch
 
 import windows_redis_package as package
 from windows_redis_fixture import stage_redis, stage_verified_inventory
+from redis_binding_inventory import _reply, validate_inventory
 
 
 class WindowsRedisPackageTests(unittest.TestCase):
@@ -174,6 +177,62 @@ class WindowsRedisPackageTests(unittest.TestCase):
                                     "GITHUB_EVENT_NAME": "pull_request"}):
             with self.assertRaisesRegex(RuntimeError, "Explicit hosted Windows Redis acceptance"):
                 stage_redis(self.root / "refused")
+
+
+class AtomicRedisInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.expected = {}
+        rows = []
+        for protocol, scope, dest in (("HTTPS", b"A"*64, b"a"),
+                                      ("TCP", b"B"*64, b"B"*64),
+                                      ("UDP", b"C"*64, b"C"*64)):
+            secret = protocol.encode() * 8
+            self.expected[protocol] = dest, secret, scope if protocol == "HTTPS" else None
+            member = hmac.new(secret, scope+b"\n::ffff:127.0.0.1", hashlib.sha256).hexdigest().upper().encode()
+            rows.append([b"gatewaycore:persistence:v1:{"+scope+b"}:bindings", 2, 1,
+                         [b"__policy", b"32:3600000", member, dest], [member, b"1800000000000"]])
+        self.reply = [6, 3, 3, rows]
+
+    def test_exact_inventory_and_order_independence(self):
+        first = validate_inventory(self.reply, self.expected)
+        self.assertEqual(len(first), 3)
+        self.reply[3].reverse()
+        for row in self.reply[3]:
+            row[3] = row[3][2:] + row[3][:2]
+        self.assertEqual(first, validate_inventory(self.reply, self.expected))
+        # Real expiry changes must remain observable, not normalized away.
+        self.reply[3][0][4][1] = b"1800000000001"
+        self.assertNotEqual(first, validate_inventory(self.reply, self.expected))
+
+    def test_missing_orphan_duplicate_and_mismatched_indexes_refuse(self):
+        import copy
+        for change in (
+            lambda r: r.__setitem__(0, 7),
+            lambda r: r[3].pop(),
+            lambda r: r[3][0].__setitem__(2, 0),
+            lambda r: r[3][0][4].__setitem__(0, b"D"*64),
+            lambda r: r[3][0][3].__setitem__(1, b"bad-policy"),
+            lambda r: r[3][0][3].__setitem__(3, b"wrong-dest"),
+            lambda r: r[3][0][3].__setitem__(2, b"D"*64),
+            lambda r: r[3][0][4].__setitem__(1, b"inf"),
+            lambda r: r[3].__setitem__(1, r[3][0]),
+            lambda r: r[3][0].__setitem__(3, [b"__policy", b"32:3600000", b"__policy", b"32:3600000"]),
+            lambda r: r[3][0].__setitem__(1, 34),
+        ):
+            altered = copy.deepcopy(self.reply)
+            change(altered)
+            with self.assertRaises(RuntimeError):
+                validate_inventory(altered, self.expected)
+
+    def test_length_framing_preserves_embedded_line_endings(self):
+        self.assertEqual(_reply(io.BytesIO(b"*2\r\n$4\r\na\r\nb\r\n:2\r\n"), "test"), [b"a\r\nb", 2])
+
+    def test_malformed_truncated_and_error_responses_are_redacted(self):
+        for wire in (b"$5\r\nabc", b"$1025\r\n", b"*129\r\n", b"+OK\n",
+                     b"-ERR private-fixture-secret\r\n", b"$-1\r\n"):
+            with self.subTest(wire=wire), self.assertRaises(RuntimeError) as error:
+                _reply(io.BytesIO(wire), "test")
+            self.assertNotIn("private-fixture-secret", str(error.exception))
 
 
 if __name__ == "__main__":

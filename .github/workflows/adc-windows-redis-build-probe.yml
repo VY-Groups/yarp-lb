@@ -5,6 +5,7 @@ on:
       - '.github/workflows/adc-windows-redis-build-probe.yml'
       - 'tests/WindowsRedisBuild/**'
       - 'tests/AdcNative/windows_redis*.py'
+      - 'tests/AdcNative/redis_binding_inventory.py'
       - 'tests/AdcNative/dual_engine.py'
       - 'tests/AdcNative/windows_role_license.ps1'
   workflow_dispatch:
