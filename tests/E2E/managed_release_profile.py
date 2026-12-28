@@ -99,12 +99,12 @@ with tempfile.TemporaryDirectory(prefix="gc-managed-profile-") as directory:
     # either candidate or requiring a modification of the real engine projects.
     for profile_name, values, reason in (
         ("unknown", ["unknown-v9"], "not-managed"),
-        ("duplicate", ["commercial-managed-v1", "commercial-managed-v1"], "ambiguous-profile"),
+        ("duplicate", ["commercial-managed-v1", "commercial-managed-v2"], "ambiguous-profile"),
     ):
         project_dir = root / ("project-" + profile_name)
         project_dir.mkdir()
-        # The SDK deduplicates identical AssemblyMetadata items. Use explicit
-        # C# attributes to ensure the duplicate genuinely exists in the PE.
+        # The SDK and C# compiler deduplicate identical attributes. Emit two
+        # distinct values to ensure both genuinely exist in the PE.
         metadata = "\n".join(f'[assembly: System.Reflection.AssemblyMetadata("GatewayCoreReleaseProfile", "{v}")]' for v in values)
         (project_dir / "fixture.csproj").write_text(
             '<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType>'
@@ -117,6 +117,18 @@ with tempfile.TemporaryDirectory(prefix="gc-managed-profile-") as directory:
         sign(pair / "gateway", source)
         verify(strict, pair, source, "ADC_RELEASE_PROFILE_REFUSED " + reason)
         print("PASS: " + profile_name + " profile refused", flush=True)
+        if profile_name == "duplicate":
+            # Simulate a PE containing identical duplicate attribute rows, not
+            # a deduplicated C# source declaration. The fixture is unsigned
+            # until its complete modified inventory is signed again.
+            assembly = pair / "gateway/GatewayCoreYarp.dll"
+            raw = assembly.read_bytes()
+            old, new = b"commercial-managed-v2", b"commercial-managed-v1"
+            assert raw.count(old) == 1
+            assembly.write_bytes(raw.replace(old, new))
+            sign(pair / "gateway", source)
+            verify(strict, pair, source, "ADC_RELEASE_PROFILE_REFUSED ambiguous-profile")
+            print("PASS: identical duplicate profile metadata rows refused", flush=True)
 
     # The same exact checked-out historical source used by the two-version
     # acceptance. Pin the signed pair only after its disposable fixture build.
