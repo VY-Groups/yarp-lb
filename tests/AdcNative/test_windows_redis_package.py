@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import windows_redis_package as package
 from windows_redis_fixture import stage_redis, stage_verified_inventory
-from redis_binding_inventory import _reply, validate_inventory
+from redis_binding_inventory import _reply, assert_empty_inventory, validate_inventory
 
 
 class WindowsRedisPackageTests(unittest.TestCase):
@@ -223,6 +223,35 @@ class AtomicRedisInventoryTests(unittest.TestCase):
             change(altered)
             with self.assertRaises(RuntimeError):
                 validate_inventory(altered, self.expected)
+
+    def test_pristine_refusal_accepts_only_atomic_empty_namespace(self):
+        # Exercise the exact public assertion invoked by the licensed paired
+        # and split refusal branch, not a separate test-only implementation.
+        with patch("redis_binding_inventory.atomic_inventory", return_value=[0, 0, 0, []]) as observe:
+            self.assertIsNone(assert_empty_inventory(1234, "fixture-ca", "fixture-secret"))
+            observe.assert_called_once_with(1234, "fixture-ca", "fixture-secret")
+        with self.assertRaisesRegex(RuntimeError, "key categories differ"):
+            validate_inventory([0, 0, 0, []], self.expected)
+
+    def test_pristine_refusal_rejects_orphan_unknown_and_populated_namespace(self):
+        for reply in ([1, 1, 0, []], [1, 0, 1, []], [1, 0, 0, []],
+                      [2, 1, 1, []], [0, 0, 0, [b"unexpected"]], self.reply):
+            with self.subTest(counts=reply[:3]), patch("redis_binding_inventory.atomic_inventory",
+                    return_value=reply), self.assertRaisesRegex(RuntimeError, "rollback inventory not empty"):
+                assert_empty_inventory(1234, "fixture-ca", "fixture-secret")
+
+    def test_pristine_refusal_rejects_malformed_or_failed_read(self):
+        for reply in (None, [], [0, 0, 0], [0, 0, 0, None], [0, 0, 0, ()],
+                      [False, 0, 0, []], [0, "0", 0, []], [-1, 0, 0, []]):
+            with self.subTest(reply=reply), patch("redis_binding_inventory.atomic_inventory",
+                    return_value=reply), self.assertRaisesRegex(RuntimeError, "malformed snapshot envelope"):
+                assert_empty_inventory(1234, "fixture-ca", "fixture-secret")
+        for error in (OSError("transport refused"), TimeoutError("read timed out"),
+                      RuntimeError("Redis inventory RESP command refused (authentication)"),
+                      RuntimeError("Redis inventory RESP malformed or out of bounds (snapshot)")):
+            with self.subTest(error=type(error)), patch("redis_binding_inventory.atomic_inventory",
+                    side_effect=error), self.assertRaises(type(error)):
+                assert_empty_inventory(1234, "fixture-ca", "fixture-secret")
 
     def test_length_framing_preserves_embedded_line_endings(self):
         self.assertEqual(_reply(io.BytesIO(b"*2\r\n$4\r\na\r\nb\r\n:2\r\n"), "test"), [b"a\r\nb", 2])

@@ -14,7 +14,7 @@ import time
 
 from windows_redis_fixture import stage_verified_inventory, start_redis, run_redis_cli
 from windows_redis_package import ARTIFACT_NAME
-from redis_binding_inventory import _command, _reply, binding_snapshot, legacy_raw_diagnostic
+from redis_binding_inventory import _command, _reply, assert_empty_inventory, binding_snapshot, legacy_raw_diagnostic
 
 
 def main():
@@ -79,6 +79,47 @@ def main():
         expected={}
         context=ssl.create_default_context(cafile=str(work/"ca.crt"))
         context.minimum_version=ssl.TLSVersion.TLSv1_2
+        def verify_empty_namespace():
+            # The same assertion is used by both licensed pristine refusals.
+            # Use raw RESP for the disposable seed/cleanup so the known MSYS
+            # CLI key-argument discrepancy cannot hide an orphan here.
+            assert_empty_inventory(port,work/"ca.crt",credential)
+            prefix=b"gatewaycore:persistence:v1:{"+b"D"*64+b"}:"
+            with socket.create_connection(("127.0.0.1",port),timeout=5) as plain:
+                with context.wrap_socket(plain,server_hostname="localhost") as connection:
+                    with connection.makefile("rb") as stream:
+                        connection.sendall(_command(b"AUTH",credential.encode("ascii")))
+                        if _reply(stream,"smoke-auth")!=b"OK":
+                            raise RuntimeError("Redis smoke authentication refused")
+                        for key,command,answer in (
+                            (prefix+b"bindings",(b"HSET",prefix+b"bindings",b"__policy",b"32:3600000"),1),
+                            (prefix+b"expiry",(b"ZADD",prefix+b"expiry",b"1800000000000",b"D"*64),1),
+                            (prefix+b"unexpected",(b"SET",prefix+b"unexpected",b"fixture"),b"OK"),
+                        ):
+                            connection.sendall(_command(*command))
+                            if _reply(stream,"smoke-orphan-seed")!=answer:
+                                raise RuntimeError("Redis smoke orphan seed failed")
+                            try:
+                                assert_empty_inventory(port,work/"ca.crt",credential)
+                            except RuntimeError as exc:
+                                if not str(exc).startswith("Redis rollback inventory not empty:"):
+                                    raise
+                            else:
+                                raise RuntimeError("Redis empty assertion accepted an orphan")
+                            finally:
+                                connection.sendall(_command(b"DEL",key))
+                                if _reply(stream,"smoke-orphan-cleanup")!=1:
+                                    raise RuntimeError("Redis smoke orphan cleanup failed")
+                            assert_empty_inventory(port,work/"ca.crt",credential)
+            # Valid empty data must still never be accepted without authentication.
+            try:
+                assert_empty_inventory(port,work/"ca.crt",secrets.token_hex(32))
+            except RuntimeError as exc:
+                if str(exc)!="Redis inventory RESP command refused (authentication)":
+                    raise
+            else:
+                raise RuntimeError("Redis empty assertion accepted invalid credentials")
+            print("WINDOWS_REDIS_EMPTY_NAMESPACE_REFUSAL_SMOKE_PASS",flush=True)
         def seed_bindings():
             with socket.create_connection(("127.0.0.1",port),timeout=5) as plain:
                 with context.wrap_socket(plain,server_hostname="localhost") as connection:
@@ -108,6 +149,7 @@ def main():
             wait_ready(process)
             expect(cli("SET", "fixture:recover", value), "OK")
             expect(cli("GET", "fixture:recover"), value)
+            verify_empty_namespace()
             seed_bindings()
             baseline=exact_snapshot()
             legacy_raw_diagnostic(raw_cli,baseline)
