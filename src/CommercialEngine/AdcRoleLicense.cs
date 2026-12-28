@@ -210,6 +210,22 @@ internal static class AdcRoleLicense
                 license.LicenseId+"\n"+license.CustomerId+"\n"+license.DeploymentId)))!=scope)
             throw new CryptographicException("Role entitlement or licensed deployment scope differs.");
     }
+    // Read the single fixed, role-private health snapshot as the actual
+    // non-root role. No arbitrary filename, elevated file read or SCM restart.
+    internal static int ReadL4Health(string scope)
+    {
+        if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
+        RequireRole("l4");
+        var directory=DirectoryFor("l4");
+        PrivateDirectory(directory,"l4");
+        var store=new OfflineLicenseStore(directory,Verifier());
+        RequireEntitlement(store.Inspect(DateTimeOffset.UtcNow),"l4",scope);
+        var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(State("l4"),"l4-health.json"),
+            "ADC L4 probe evidence",196608,requireSingleLink:true);
+        // The controller independently validates the exact report schema.
+        Console.WriteLine(new UTF8Encoding(false,true).GetString(bytes));
+        return 0;
+    }
     internal static int Run(string[] args,string role)
     {
         if(OperatingSystem.IsWindows())throw new InvalidOperationException("Windows licensing requires an SCM job.");
