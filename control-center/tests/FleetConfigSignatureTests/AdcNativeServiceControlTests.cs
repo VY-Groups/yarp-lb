@@ -30,6 +30,41 @@ internal static class AdcNativeServiceControlTests
         Console.WriteLine("PASS: canonical distinct non-shared native principal contract");
     }
 
+    internal static void UpgradeBootPinContract()
+    {
+        var manual=new AdcNativeServiceControl.Pin(new string('A',64),"fixture-service.exe");
+        var automatic=manual with{DefinitionSha256=new string('B',64)};
+        var status=new AdcNativeServiceControl.Status(automatic.DefinitionSha256,"Running",42,
+            automatic.ExecutablePath,"fixture-role","Auto",manual.DefinitionSha256,automatic.DefinitionSha256);
+        var readCalled=false;
+        (AdcNativeServiceControl.Pin Current,bool Enabled) Read(AdcNativeServiceControl.Pin pin)
+        {
+            readCalled=true;
+            if(pin!=manual)throw new Exception("FAIL: boot reader did not receive the manual projection");
+            return(automatic,true);
+        }
+        if(!AdcNativeDualEngineAcceptance.ObserveUpgradeBoot(automatic,status,true,Read)||!readCalled)
+            throw new Exception("FAIL: valid automatic Windows upgrade baseline refused");
+        static void Reject(Action action)
+        {
+            try{action();}catch(InvalidOperationException){return;}
+            throw new Exception("FAIL: changed upgrade boot pin accepted");
+        }
+        readCalled=false;
+        Reject(()=>AdcNativeDualEngineAcceptance.ObserveUpgradeBoot(manual,status,true,Read));
+        if(readCalled)throw new Exception("FAIL: changed definition reached boot reader");
+        Reject(()=>AdcNativeDualEngineAcceptance.ObserveUpgradeBoot(automatic,status with{ManualDefinition=null},true,Read));
+        Reject(()=>AdcNativeDualEngineAcceptance.ObserveUpgradeBoot(automatic,status,true,_=>(manual,false)));
+        Reject(()=>AdcNativeDualEngineAcceptance.ObserveUpgradeBoot(automatic,status,true,_=>
+            (automatic with{ExecutablePath="different-service.exe"},true)));
+        var disabled=status with{DefinitionSha256=manual.DefinitionSha256,StartupMode="Manual"};
+        if(AdcNativeDualEngineAcceptance.ObserveUpgradeBoot(manual,disabled,true,pin=>(pin,false)))
+            throw new Exception("FAIL: manual Windows startup reported automatic");
+        if(!AdcNativeDualEngineAcceptance.ObserveUpgradeBoot(manual,disabled,false,pin=>(pin,true)))
+            throw new Exception("FAIL: unchanged Linux service pin refused");
+        Console.WriteLine("ADC_UPGRADE_BOOT_PIN_PROJECTION_REGRESSION_PASS");
+    }
+
     internal static void QuiesceDisposableL4(string pinJson)
     {
         if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
@@ -226,13 +261,17 @@ internal static class AdcNativeServiceControlTests
                 file.Write(entry.Item2);file.Flush(true);
             }
         }
-        (bool Gateway,bool L4) Verify(bool expectedGateway,bool expectedL4)
+        (bool Gateway,bool L4) Verify(bool expectedGateway,bool expectedL4,bool verifyUpgradePin=false)
         {
             var gb=AdcNativeServiceControl.BootState(g,baseline.Gateway,timeout);
             var lb=AdcNativeServiceControl.BootState(l,baseline.L4,timeout);
             AdcNativeServiceControl.VerifyIndependentRunning(gb.Current,lb.Current,timeout);
             if(gb.Enabled!=expectedGateway||lb.Enabled!=expectedL4)
                 throw new InvalidOperationException("Boot policy differs from expected native startup mode.");
+            if(verifyUpgradePin&&
+                (AdcNativeDualEngineAcceptance.ReadUpgradeBoot(g,gb.Current,timeout)!=gb.Enabled||
+                 AdcNativeDualEngineAcceptance.ReadUpgradeBoot(l,lb.Current,timeout)!=lb.Enabled))
+                throw new InvalidOperationException("Live upgrade boot projection differs from signed startup mode.");
             if(Capture(g).Process!=baseline.GatewayProcess)
                 throw new InvalidOperationException("Gateway kernel process identity changed.");
             if(Capture(l).Process!=baseline.L4Process)
@@ -277,7 +316,8 @@ internal static class AdcNativeServiceControlTests
             if(boot.Run(false)!=0)throw new InvalidOperationException("Boot enable failed.");
             _=Verify(true,true);
             if(boot.Run(true)!=0)throw new InvalidOperationException("Enabled receipt replay differs.");
-            _=Verify(true,true);
+            _=Verify(true,true,verifyUpgradePin:true);
+            Console.WriteLine("ADC_NATIVE_LIVE_UPGRADE_BOOT_PIN_PASS");
             Console.WriteLine("ADC_NATIVE_BOOT_TRANSACTION_PASS");
             return 0;
         }
