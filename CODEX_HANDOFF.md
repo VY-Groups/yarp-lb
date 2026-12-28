@@ -1,5 +1,14 @@
 # GatewayCore — Codex handoff, verified repository snapshot
 
+## 2026-12-28 development reconciliation (not release approval)
+
+- Latest `main` inspected: `fc5682956beffbcefae541678bb2acc2f182b9eb` (#677); 24/24 post-merge workflows passed. All 40 open PR heads were verified by an actual local Git three-way merge against this exact `main`: 40/40 clean after non-force updates to #632, #638, #655/#669 and 26 historical heads. #638's line-ending normalization was compiled using TypeScript 5.9.3; all seven resulting native L4 source variants built on .NET 10 with zero warnings/errors. Fresh Actions and independent exact-head review remain required. Do not treat conflict-free merge trees as CI/acceptance success.
+- The 36 historical Phase 3 PRs have no unique non-merge patch in a `git log --right-only --cherry-pick --no-merges` comparison with the consolidated #675 candidate. Their original feature changes are represented in #675; the reconciliation commits retain current main and the existing latency/health/persistence behavior. Keep their review history until independent reviewer disposition. Do not merge duplicate historical feature stacks into main separately; use #675, then #676 and #678 in dependency order.
+- Previous #675 head `5875421214c8a5a68fa460ccc56c02dd83d3f47b` passed 44/44 triggered workflows. #676 previously passed 23/23; #678 had an intermittent live HTTP forwarding failure. Three local disposable reproductions of #678 with actual gateway and TLS Redis passed all original admission assertions. The new test diagnostic reports bounded classifications of forwarding failures without logging raw data or changing the assertions. Local checks are not hosted acceptance.
+- Updated the gateway's OpenID Connect dependency to 10.0.16 and pinned Microsoft.Bcl.Cryptography 10.0.16 for GHSA-jhxf-6qff-p2jg. The local gateway build succeeded and NuGet's transitive vulnerability audit reported no vulnerable packages. The disposable Linux HTTP persistence test also passed with the upgraded package, including all 64-slot saturation and recovery assertions. Fresh exact-head hosted CI is required.
+- #679 remains a separate Windows Redis source-build feasibility draft. The GNU feature macro fix resolved compilation; startup/TLS evidence is still pending. This is not an approved licensed Windows Redis artifact. The independently reviewed source/package and manifest pins, mandatory licensed Windows activation/rotation/recovery/two-version acceptance, independent reviewer sign-off and physical #36 remain open. No production deployment, branch-protection bypass, or main merge performed by this development pass.
+
+
 ## Current continuation — 2026-12-26
 
 - The independently approved health-diagnostics PR #677 merged into `main` at `fc5682956beffbcefae541678bb2acc2f182b9eb` after 31/31 pre-merge workflows passed. Fresh post-merge workflows are required; no production release is implied.
