@@ -92,12 +92,36 @@ class PersistenceOrigin(ThreadingHTTPServer):
     # consume the client deadline; it is not the admission limit under test.
     request_queue_size=128
 
+def report_forwarder_failure(log, start):
+    # The hosted fixture uses disposable credentials. Never print raw logs
+    # (connection strings and request metadata may appear in other records).
+    # Preserve a bounded, classified forwarding-error summary on failure.
+    try:
+        with log.open("rb") as stream:
+            end=stream.seek(0,os.SEEK_END)
+            stream.seek(max(start,end-131072))
+            recent=stream.read(131072).decode("utf-8",errors="replace")
+        records=[line for line in recent.splitlines() if "Yarp.ReverseProxy.Forwarder" in line]
+        labels=("HttpRequestException","SocketException","IOException","Connection reset",
+                "Connection refused","Response ended prematurely","ResponseEnded",
+                "TaskCanceledException","OperationCanceledException","TimeoutException")
+        counts={label:sum(label.lower() in line.lower() for line in records) for label in labels}
+        print("ADC_HTTP_ADMISSION_FORWARDER_FAILURES",len(records),
+              json.dumps({key:value for key,value in counts.items() if value}),flush=True)
+    except OSError:
+        print("ADC_HTTP_ADMISSION_FORWARDER_DIAGNOSTICS_UNAVAILABLE",flush=True)
+
 def live_admission(node,redis,selected,peer):
     # Establish trusted TLS sessions before the short authority stall. No
     # production timeout, test hook or admission configuration is changed.
     ctx=ssl.create_default_context(cafile=node.tls[1])
     clients=[]
     paused=False
+    diagnostic_log=node.root.parent/(node.root.name+"-startup.log")
+    try:
+        diagnostic_start=diagnostic_log.stat().st_size
+    except OSError:
+        diagnostic_start=0
     try:
         for _ in range(65):
             conn=http.client.HTTPSConnection("127.0.0.1",node.tls_port,timeout=8,
@@ -155,6 +179,9 @@ def live_admission(node,redis,selected,peer):
         check(final["rejected_total"]==before["rejected_total"]+1,"Unexpected additional saturation")
         check(traffic(node,peer)==selected,"Recovered slot failed existing binding")
         print("ADC_HTTP_SHARED_PERSISTENCE_LIVE_ADMISSION_SATURATION_CANCEL_RECOVERY_PASS")
+    except BaseException:
+        report_forwarder_failure(diagnostic_log,diagnostic_start)
+        raise
     finally:
         if paused: redis.send_signal(signal.SIGCONT)
         for conn in clients: conn.close()
