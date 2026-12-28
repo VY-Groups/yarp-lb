@@ -78,6 +78,7 @@ def main():
         script=re.search(r'ResolveScript\s*=\s*"""(.*?)""";',source.read_text(encoding="utf-8"),re.S).group(1).encode("utf-8")
         expected={}
         context=ssl.create_default_context(cafile=str(work/"ca.crt"))
+        context.minimum_version=ssl.TLSVersion.TLSv1_2
         def seed_bindings():
             with socket.create_connection(("127.0.0.1",port),timeout=5) as plain:
                 with context.wrap_socket(plain,server_hostname="localhost") as connection:
