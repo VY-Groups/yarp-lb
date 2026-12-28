@@ -1,23 +1,77 @@
-name: Windows Redis TLS source-build feasibility
+name: Windows Redis TLS source-build and licensed acceptance
 on:
   pull_request:
     paths:
       - '.github/workflows/adc-windows-redis-build-probe.yml'
       - 'tests/WindowsRedisBuild/**'
+      - 'tests/AdcNative/windows_redis*.py'
+      - 'tests/AdcNative/redis_binding_inventory.py'
+      - 'tests/AdcNative/dual_engine.py'
+      - 'tests/AdcNative/windows_role_license.ps1'
+      - 'control-center/tests/FleetConfigSignatureTests/AdcNativeDualEngineAcceptance.cs'
+      - 'control-center/tests/FleetConfigSignatureTests/AdcNativeServiceControlTests.cs'
+      - 'control-center/tests/FleetConfigSignatureTests/Program.cs'
   workflow_dispatch:
+    inputs:
+      run_licensed:
+        description: 'Run all independently reviewed licensed Windows scenarios'
+        type: boolean
+        default: false
+      approved_candidate_sha:
+        description: 'Independently reviewed exact candidate commit (40 lowercase hex)'
+        type: string
+      approved_recipe_sha256:
+        description: 'Independently reviewed exact recipe SHA256 (uppercase)'
+        type: string
+      approved_toolchain_sha256:
+        description: 'Independently reviewed pacman -Q inventory SHA256 (uppercase)'
+        type: string
+      approved_previous_source:
+        description: 'Independently reviewed exact split-capable previous source'
+        type: string
 permissions:
   contents: read
 jobs:
   source-build:
     runs-on: windows-2022
-    timeout-minutes: 35
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.run_licensed && '["paired-commit-and-rotation","paired-refusal","split-commit-and-rotation","split-refusal","paired-two-version","split-two-version"]' || '["runtime-smoke"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      # Pinned setup action; pacman verifies signed packages. The installed
-      # package versions and resulting binary digests are recorded for review,
-      # not claimed reproducible or approved for public redistribution.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact reviewed source and recipe before source build
+        shell: powershell
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+          APPROVED_COMMIT: ${{ inputs.approved_candidate_sha }}
+          APPROVED_RECIPE: ${{ inputs.approved_recipe_sha256 }}
+          APPROVED_TOOLCHAIN: ${{ inputs.approved_toolchain_sha256 }}
+          APPROVED_PREVIOUS: ${{ inputs.approved_previous_source }}
+        run: |
+          $ErrorActionPreference='Stop'
+          $head=git rev-parse HEAD
+          if($LASTEXITCODE -ne 0 -or $head -cne $env:GITHUB_SHA){throw 'Checkout source differs'}
+          $recipe=python -c "import sys; from pathlib import Path; sys.path.insert(0,'tests/AdcNative'); from windows_redis_package import recipe_sha; print(recipe_sha(Path('.'),sys.argv[1]))" $head
+          if($LASTEXITCODE -ne 0 -or $recipe -cnotmatch '^[0-9A-F]{64}$'){throw 'Recipe inventory failed'}
+          Write-Output "Candidate commit: $head; recipe SHA256: $recipe"
+          if($env:SCENARIO -cne 'runtime-smoke'){
+            if($env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or $env:APPROVED_COMMIT -cne $head -or
+               $env:APPROVED_RECIPE -cne $recipe -or $env:APPROVED_TOOLCHAIN -cnotmatch '^[0-9A-F]{64}$' -or
+               $env:APPROVED_PREVIOUS -cne 'dd57db74a17338b6f08963fb83be46a8db0a0545'){
+              throw 'Explicit independently reviewed candidate, recipe, toolchain and previous source required'
+            }
+            "GC_ADC_REDIS_TOOLCHAIN_SHA256=$env:APPROVED_TOOLCHAIN" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          "GC_ADC_REDIS_RECIPE_SHA256=$recipe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      # Pinned setup action; pacman verifies signed packages. The exact reviewed
+      # package inventory is checked before compiling in licensed mode.
       - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e
         with:
           msystem: MSYS
@@ -25,11 +79,55 @@ jobs:
           install: gcc make pkg-config libopenssl openssl-devel openssl curl tar gzip binutils
       - name: Build pinned Redis source and exercise real TLS locally
         shell: msys2 {0}
+        env:
+          GC_ADC_REDIS_EXPORT_LOCAL: 'true'
         run: bash tests/WindowsRedisBuild/probe.sh
+      - name: Validate and bind in-run runtime inventory
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          $pin=python -c "import sys; from pathlib import Path; sys.path.insert(0,'tests/AdcNative'); from windows_redis_package import prepare_local_build; print(prepare_local_build(Path(sys.argv[1]),Path(sys.argv[2])))" "$env:RUNNER_TEMP/adc-redis-source-staging" "$env:RUNNER_TEMP/adc-windows-redis-tls"
+          if($LASTEXITCODE -ne 0 -or $pin -cnotmatch '^[0-9A-F]{64}$'){throw 'Runtime inventory failed'}
+          "GC_ADC_WINDOWS_REDIS_MANIFEST_SHA256=$pin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Copy-Item -LiteralPath "$env:RUNNER_TEMP/adc-windows-redis-tls/sha256.json" -Destination "windows-redis-build-evidence/runtime-sha256.json"
+          "Recipe SHA256: $env:GC_ADC_REDIS_RECIPE_SHA256" | Add-Content windows-redis-build-evidence/provenance.txt
+          "In-run runtime manifest SHA256: $pin (not an independently approved binary digest)" | Add-Content windows-redis-build-evidence/provenance.txt
+      - name: Exercise the actual staged runtime TLS refusal and AOF recovery
+        run: python tests/AdcNative/windows_redis_runtime_smoke.py
+      - uses: actions/setup-dotnet@v4
+        if: matrix.scenario != 'runtime-smoke'
+        with:
+          dotnet-version: '10.0.x'
+      - name: Validate installer syntax
+        if: matrix.scenario != 'runtime-smoke'
+        shell: powershell
+        run: .\tests\AdcNative\Assert-WindowsScriptSyntax.ps1
+      - name: Install pinned disposable SMTP fixture
+        if: matrix.scenario != 'runtime-smoke'
+        run: python -m pip install aiosmtpd==1.4.6
+      - name: Licensed Windows SCM persistence and signed release acceptance
+        if: matrix.scenario != 'runtime-smoke'
+        shell: powershell
+        env:
+          GC_ADC_PERSISTENCE_ROTATION: 'true'
+          GC_ADC_SPLIT_CREDENTIALS: ${{ startsWith(matrix.scenario, 'split-') && 'true' || 'false' }}
+          GC_ADC_PAIRED_REFUSAL: ${{ endsWith(matrix.scenario, '-refusal') && 'true' || 'false' }}
+          GC_ADC_WINDOWS_TWO_VERSION: ${{ endsWith(matrix.scenario, '-two-version') && 'true' || 'false' }}
+          GC_ADC_PAIRED_UPGRADE_PREVIOUS_SOURCE: ${{ endsWith(matrix.scenario, '-two-version') && inputs.approved_previous_source || '' }}
+        run: .\tests\AdcNative\windows_role_license.ps1
       - name: Publish text-only build evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: windows-redis-source-build-evidence
+          name: windows-redis-source-build-evidence-${{ matrix.scenario }}
           path: windows-redis-build-evidence/
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 7
+      - name: Remove local Redis runtime
+        if: always()
+        shell: powershell
+        run: |
+          foreach($name in @('adc-redis-source-staging','adc-windows-redis-tls')){
+            $path=Join-Path $env:RUNNER_TEMP $name
+            if(Test-Path -LiteralPath $path){Remove-Item -LiteralPath $path -Recurse -Force}
+          }

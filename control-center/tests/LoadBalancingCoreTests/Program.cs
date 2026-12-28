@@ -20,6 +20,36 @@ Check(LoadBalancingCore.CompareProjectedLoad(1, 1, 0, 1) > 0, "equal weights pre
 Check(LoadBalancingCore.CompareProjectedLoad(3, 4, 0, 1) == 0, "equal normalized projected load");
 Check(LoadBalancingCore.CompareProjectedLoad(10, 4, 1, 1) > 0, "busy high-weight backend can lose");
 Check(LoadBalancingCore.CompareProjectedLoad(int.MaxValue, 100, int.MaxValue - 1, 100) > 0, "wide integer arithmetic");
+Check(LoadBalancingCore.AdaptiveScore(0,1,10)<LoadBalancingCore.AdaptiveScore(0,1,100),"adaptive latency prefers faster equal-capacity backend");
+Check(LoadBalancingCore.AdaptiveScore(9,1,10)>LoadBalancingCore.AdaptiveScore(0,1,50),"adaptive projected work avoids overloaded faster backend");
+Check(LoadBalancingCore.AdaptiveScore(9,10,10)<LoadBalancingCore.AdaptiveScore(0,1,50),"adaptive respects reviewed configured capacity");
+Check(LoadBalancingCore.AdaptiveScore(0,1,null)==50,"unknown adaptive sample has bounded neutral score");
+Check(LoadBalancingCore.AdaptiveScore(0,1,0)==1&&LoadBalancingCore.AdaptiveScore(0,1,90000)==60000,"adaptive timing bounded");
+Check(double.IsFinite(LoadBalancingCore.AdaptiveScore(int.MaxValue,1,60000)),"adaptive score avoids integer overflow");
+var invalidAdaptive=false;
+try{_=LoadBalancingCore.AdaptiveScore(0,1,double.NaN);}
+catch(ArgumentOutOfRangeException){invalidAdaptive=true;}
+Check(invalidAdaptive,"nonfinite adaptive sample refused");
+for (var size = 1; size <= 16; size++)
+{
+    var seen = new HashSet<int>();
+    for (ulong ticket = 0; ticket < (ulong)size * 8; ticket++)
+    {
+        var distances = Enumerable.Range(0, size)
+            .Select(i => LoadBalancingCore.ExplorationDistance(ticket, size, i)).ToArray();
+        if (ticket % 8 == 0)
+        {
+            Check(distances.Count(d => d == 0) == 1, "one exploration slot");
+            seen.Add(Array.IndexOf(distances, 0));
+        }
+        else Check(distances.All(d => d == int.MaxValue), "no extra exploration");
+    }
+    Check(seen.Count == size, "every stable available slot explored without random starvation");
+}
+Check(LoadBalancingCore.ExplorationDistance(16, 3, 0) <
+    LoadBalancingCore.ExplorationDistance(16, 3, 1), "exploration wraps around a skipped draining slot");
+Check(LoadBalancingCore.ExplorationDistance(ulong.MaxValue - 7, 3, 1) >= 0,
+    "exploration counter remains bounded across signed cursor wrap");
 foreach (var badWeight in new[] {0, 101})
 {
     var invalidLoadWeight = false;

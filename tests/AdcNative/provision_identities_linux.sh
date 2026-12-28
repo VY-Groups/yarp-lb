@@ -70,6 +70,7 @@ if bash ops/adc/provision-identities.sh; then echo 'Existing install accepted' >
 # Remove the disposable shared sample; the real import creates all four active files.
 rm -- "$root/shared/manifest.json"
 python3 tests/AdcNative/bootstrap_import.py
+python3 tests/AdcNative/persistence_import.py
 runuser -u "$gw" -- test -r "$root/$gw/secrets/traffic.password"
 runuser -u "$l4" -- test ! -r "$root/$gw/secrets/traffic.password"
 runuser -u "$gw" -- test ! -r "$root/controller/import/traffic.password"

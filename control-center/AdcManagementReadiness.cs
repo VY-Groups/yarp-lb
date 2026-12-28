@@ -34,6 +34,7 @@ internal sealed class AdcManagementReadiness
             using var doc=JsonDocument.Parse(bytes);
             var value=doc.RootElement;
             int fields=expected.GatewayListenerSettingsSha256 is null?3:4;
+            if(expected.HasPersistence)fields++;
             if(value.ValueKind!=JsonValueKind.Object ||
                 value.EnumerateObject().Select(x=>x.Name).Distinct(StringComparer.Ordinal).Count()!=fields ||
                 value.EnumerateObject().Count()!=fields)return false;
@@ -41,6 +42,9 @@ internal sealed class AdcManagementReadiness
                 (!value.TryGetProperty("gatewayListenerSettingsSha256",out var settings) ||
                  settings.ValueKind!=JsonValueKind.String ||
                  settings.GetString()!=expected.GatewayListenerSettingsSha256))return false;
+            if(expected.HasPersistence&&
+                (!value.TryGetProperty("gatewayAuthoritySha256",out var authority)||
+                 authority.ValueKind!=JsonValueKind.String||authority.GetString()!=expected.GatewayAuthoritySha256))return false;
             return value.TryGetProperty("ready",out var ready)&&ready.ValueKind==JsonValueKind.True &&
                 value.TryGetProperty("planSha256",out var plan)&&plan.ValueKind==JsonValueKind.String&&
                 plan.GetString()==expected.PlanSha256 &&
@@ -48,6 +52,37 @@ internal sealed class AdcManagementReadiness
                 gateway.GetString()==expected.GatewayConfigSha256;
         }
         catch(JsonException){return false;}
+    }
+
+    // Controller reads the existing role-private report via its protected
+    // platform adapter and supplies independently observed native identity.
+    // Receipt acceptance must not use a stale process or merely disk pins.
+    internal static bool MatchesL4Authority(byte[] bytes,AdcDeploymentJournal.Snapshot expected,
+        int pid,long startUtcTicks,DateTimeOffset now)
+    {
+        if(!expected.HasPersistence||pid<=0||bytes.Length is <1 or >196608)return false;
+        try
+        {
+            using var document=JsonDocument.Parse(bytes);
+            var value=document.RootElement;
+            if(value.ValueKind!=JsonValueKind.Object||
+               value.EnumerateObject().Count()!=9||
+               value.EnumerateObject().Select(x=>x.Name).Distinct(StringComparer.Ordinal).Count()!=9)
+                return false;
+            return value.GetProperty("schema").GetInt32()==1&&
+                value.GetProperty("configSha256").GetString()==expected.L4ConfigSha256&&
+                value.GetProperty("authoritySha256").GetString()==expected.L4AuthoritySha256&&
+                value.GetProperty("authorityReady").ValueKind==JsonValueKind.True&&
+                value.GetProperty("running").ValueKind==JsonValueKind.True&&
+                value.GetProperty("processId").GetInt32()==pid&&
+                Guid.TryParseExact(value.GetProperty("instance").GetString(),"N",out _)&&
+                value.GetProperty("publishedUtc").GetDateTimeOffset() is var at&&
+                at<=now.AddSeconds(1)&&at>=now.AddSeconds(-10)&&at.UtcDateTime.Ticks>=startUtcTicks&&
+                value.GetProperty("members").ValueKind==JsonValueKind.Array&&
+                value.GetProperty("members").GetArrayLength() is >=1 and <=320;
+        }
+        catch(Exception ex) when(ex is JsonException or InvalidOperationException or KeyNotFoundException or FormatException or OverflowException)
+        {return false;}
     }
 
     private static bool CookieValue(string value)=>value is {Length:>0 and <=8192} &&
@@ -75,7 +110,9 @@ internal sealed class AdcManagementReadiness
         bool propagateInitialRefusal=false)
     {
         var admin=observed.Plan.Entries.Single(x=>x.Protocol=="ADMIN");
-        var target=new UriBuilder("https",admin.Ip,admin.Port,"/admin/api/adc-deployment-readiness").Uri;
+        var targetBuilder=new UriBuilder("https",admin.Ip,admin.Port,"/admin/api/adc-deployment-readiness");
+        if(observed.Identity.HasPersistence)targetBuilder.Query="persistence=1";
+        var target=targetBuilder.Uri;
         using var handler=CreateHandler();
         using var http=new HttpClient(handler){Timeout=Timeout.InfiniteTimeSpan};
         (string session,string privacy) tokens;

@@ -262,22 +262,53 @@ try
         "healthy edge remains routable after slow upstream response");
 
     // Reproduce the observed simultaneous one-probe timeout while both
-    // data planes remain healthy. Exercise real ingress requests before,
-    // during and after the injection; keep all original HA gates unchanged.
+    // data planes remain healthy. Keep a fixed number of continuously active
+    // clients so the probe-failure check measures availability, not burst
+    // allocation/thread-pool pressure in the ingress process. The zero-error
+    // assertion and minimum successful request count are unchanged.
     using (var probeFaultCancel = new CancellationTokenSource())
     {
         var successful = 0;
         var failures = 0;
-        var traffic = Task.Run(async () =>
+        var traffic = Task.WhenAll(Enumerable.Range(0,16).Select(async _ =>
         {
             while (!probeFaultCancel.IsCancellationRequested)
             {
-                var sample = await Sample(100,"single-probe-timeout");
-                successful += sample.Ok;
-                failures += sample.Fail;
-                await Task.Delay(20);
+                var started = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                var status = 0;
+                var error = "";
+                var ok = false;
+                try
+                {
+                    using var response = await client.GetAsync(
+                        "http://127.0.0.1:19080/api/identity", probeFaultCancel.Token);
+                    status = (int)response.StatusCode;
+                    if (response.IsSuccessStatusCode)
+                    {
+                        var body = await response.Content.ReadAsStringAsync(probeFaultCancel.Token);
+                        ok = body.Contains("\"node\":\"A\"") ||
+                             body.Contains("\"node\":\"B\"");
+                    }
+                }
+                catch (OperationCanceledException) when (probeFaultCancel.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (HttpRequestException ex) { error = "http:" + ex.GetType().Name; }
+                catch (TaskCanceledException ex) { error = "timeout:" + ex.GetType().Name; }
+                finally
+                {
+                    if (!probeFaultCancel.IsCancellationRequested)
+                        sampleRows.Enqueue(("single-probe-timeout", started,
+                            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), status, error));
+                }
+                if (probeFaultCancel.IsCancellationRequested) break;
+                if (ok) Interlocked.Increment(ref successful);
+                else Interlocked.Increment(ref failures);
+                try { await Task.Delay(10, probeFaultCancel.Token); }
+                catch (OperationCanceledException) when (probeFaultCancel.IsCancellationRequested) { break; }
             }
-        });
+        }));
         try
         {
             var origins = new[] {"http://127.0.0.1:18080", "http://127.0.0.1:18083"};
