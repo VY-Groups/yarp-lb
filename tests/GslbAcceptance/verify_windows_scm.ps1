@@ -8,10 +8,14 @@ New-Item -ItemType Directory -Path $root | Out-Null
 $config = Join-Path $root 'dns.json'
 # Reserve the fixture's two TCP endpoints concurrently and check that the
 # DNS endpoint also supports an exclusive UDP bind before giving it to SCM.
+# An OS-assigned TCP ephemeral port need not be allocatable by UDP on
+# Windows (for example, an excluded UDP dynamic-port range). Try explicit
+# randomized non-ephemeral ports and retain the simultaneous reservations.
 $dnsPort = 0
 $metricsPort = 0
 for ($attempt = 0; $attempt -lt 64; $attempt++) {
-    $dns = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
+    $candidate = Get-Random -Minimum 20000 -Maximum 45000
+    $dns = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $candidate)
     $metrics = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0)
     $udp = [Net.Sockets.Socket]::new([Net.Sockets.AddressFamily]::InterNetwork,[Net.Sockets.SocketType]::Dgram,[Net.Sockets.ProtocolType]::Udp)
     try {
@@ -19,14 +23,13 @@ for ($attempt = 0; $attempt -lt 64; $attempt++) {
         $metrics.ExclusiveAddressUse = $true
         $udp.ExclusiveAddressUse = $true
         $dns.Start()
-        $candidate = $dns.LocalEndpoint.Port
         $udp.Bind([Net.IPEndPoint]::new([Net.IPAddress]::Loopback,$candidate))
         $metrics.Start()
         $dnsPort = $candidate
         $metricsPort = $metrics.LocalEndpoint.Port
         break
     } catch [Net.Sockets.SocketException] {
-        # Another process may already own UDP on this numeric TCP port.
+        # A conflicting or excluded TCP/UDP port is not fixture evidence; try another.
     } finally {
         $udp.Dispose()
         $metrics.Stop()
