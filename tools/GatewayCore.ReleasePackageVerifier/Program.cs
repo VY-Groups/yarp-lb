@@ -295,13 +295,17 @@ try
     {
         var package = Path.Combine(payloadRoot, role);
         verifier.Verify(package, expectedCommit);
+        var standaloneMarker=Path.Combine(package,ReleaseIntegrityVerifier.StandaloneProfileName);
+        if(Path.Exists(standaloneMarker)||new FileInfo(standaloneMarker).LinkTarget is not null)
+            throw new InvalidDataException("Standalone release is not a commissioned ADC package.");
         if (!File.Exists(Path.Combine(package, entryPoint + executable)) ||
             !File.Exists(Path.Combine(package, entryPoint + ".dll")))
             throw new InvalidDataException("Release inventory lacks the expected engine entry points.");
+        ReleaseProfileMetadata.RequireManaged(Path.Combine(package,entryPoint+".dll"));
     }
 }
 catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException
-    or JsonException or ArgumentException or FormatException or InvalidOperationException or PlatformNotSupportedException or System.ComponentModel.Win32Exception)
+    or JsonException or ArgumentException or FormatException or BadImageFormatException or InvalidOperationException or PlatformNotSupportedException or System.ComponentModel.Win32Exception)
 {
     Console.Error.WriteLine("ADC release package verification failed: " + error.GetType().Name);
     return 78;

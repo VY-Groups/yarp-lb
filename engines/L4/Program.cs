@@ -5,8 +5,10 @@ using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 
+#if GATEWAYCORE_RELEASE_PACKAGE
+if(CommercialReleaseIntegrity.VerifyOrExit(args,out var releaseExit))return releaseExit;
+#endif
 #if GATEWAYCORE_COMMERCIAL
-if(EngineLicenseGate.VerifyReleaseOrExit(args,out var releaseExit))return releaseExit;
 if(AdcRoleLicense.HasWindowsJob("l4"))
 {
     try{return await AdcRoleLicense.RunWindowsJob("l4");}

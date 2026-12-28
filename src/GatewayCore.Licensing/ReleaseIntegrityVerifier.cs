@@ -9,6 +9,7 @@ namespace GatewayCore.Licensing;
 public sealed class ReleaseIntegrityVerifier
 {
     public const string ManifestName = "gatewaycore.integrity";
+    public const string StandaloneProfileName = "gatewaycore.standalone";
     private const int MaxManifest = 8 * 1024 * 1024;
     private const int MaxFiles = 20000;
     private readonly Dictionary<string, byte[]> keys = new(StringComparer.Ordinal);

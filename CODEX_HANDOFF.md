@@ -1,3 +1,12 @@
+## Owner update — 2026-12-28: licensing deferred
+
+The owner directs license-free use until project development is complete. See
+[license-free development and acceptance](docs/LICENSE_FREE_DEVELOPMENT.md).
+This changes product entitlement policy, not the mandatory independent
+signed-package, deployment identity, credential protection, quorum, rollback,
+security review or physical #36 gates. Signed standalone packages and managed
+ADC authority migration are separate work; do not equate their acceptance.
+
 # GatewayCore — Codex handoff, verified repository snapshot
 
 ## Verified continuation — frozen software candidate (2026-11-24)

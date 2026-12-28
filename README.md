@@ -9,9 +9,12 @@
 **GatewayCore is intended as an owner-controlled proprietary software product,
 not an open-source product offering.** Its eventual customer licensing,
 activation, maintenance and distribution terms are **to be designed only after
-the remaining development issues are completed**. No commercial licensing
-module, license server, subscription enforcement or customer activation scheme
-is implemented or authorized by this statement.
+the remaining development issues are completed**. Standard development builds and
+signed standalone development packages require no product license, activation key,
+subscription or entitlement issuer. The experimental commercial compatibility
+profile remains isolated from that default. It is not the required path for
+standalone use and must not be expanded while software development is unfinished.
+See [license-free build and managed ADC transition](docs/LICENSE_FREE_DEVELOPMENT.md).
 
 GatewayCore's DNSSEC NSEC3 functionality is implemented in C# against RFC
 5155. The current checkout has no root `LICENSE` file, and earlier repository
