@@ -181,3 +181,56 @@ disposable runner's initial audit policy is restored. It uses disposable unsigne
 outputs, not a trusted installed release; production SCM orchestration,
 signed installer commissioning and the six license-free signed managed
 Redis scenarios remain separate gates.
+
+### Protected deployment quorum commissioning (#681, second increment)
+
+After all three role identities have been independently approved, the fixed
+privileged controller can commission and verify a **read-only** Raft authority
+without opening, issuing or importing any product license. The command remains
+in the experimental managed executable while the separate signed deployment
+release profile is under development. It does not start services, authorize a
+configuration change, or acquire/release a fence.
+
+1. Supply the independently approved exact deployment approval SHA-256 to
+   `--adc-controller deployment-identity quorum-prepare <approval-pin>`.
+   This reopens the controller key and its approved role before exclusively
+   creating `controller/deployment-quorum-import`.
+2. Stage the four private files `quorum.json`, `ca.pem`, `client.pem`,
+   `client.key`, plus `quorum-import.json`, inside that protected directory.
+   Configuration uses the existing three distinct pinned HTTPS members and
+   cluster identity, the independent deployment scope, and the **final fixed
+   absolute** paths inside `controller/deployment-quorum` for the three PEM
+   files. Legacy quorum paths, VIP writer trust and a different scope are
+   refused. The node-specific manifest contains exactly:
+   `schema` (1), `approvalSha256`, `node`, `scope`, and `files` mapping
+   each of the four exact filenames to its uppercase SHA-256 digest. The
+   independently reviewed manifest digest must come from a separate trusted
+   path; do not treat a hash computed from an unreviewed staged document as
+   approval.
+3. Run `--adc-controller deployment-identity quorum-import <approval-pin> <manifest-pin>`.
+   It checks all pins before exclusive publication, uses the same shipping
+   mTLS/cluster/member verification and requires a real consistent majority.
+   A last-written exclusive commissioning marker binds both independent pins.
+   A failure or interruption leaves no accepted marker and preserves the
+   incomplete directory for reviewed recovery; do not delete or overwrite it
+   automatically or assume the importer is restartable.
+4. Run `--adc-controller deployment-identity quorum-verify <approval-pin> <manifest-pin>`.
+   It reopens the protected controller identity, verifies the marker, hashes
+   the complete installed inventory again, verifies fixed paths and requires
+   a consistent authenticated majority. It uses the independent
+   `/gatewaycore/adc-deployment/v1/` namespace with a read-only quorum instance
+   and never accesses the legacy commercial fence namespace.
+
+The disposable CI tests verify incorrect approval, cross-node/cross-scope
+manifest, duplicate/missing inventory and credential tampering refusal,
+legacy-path refusal, partial-install fail-closed behavior and actual Linux
+controller commissioning against a separately created real three-member
+mTLS Raft cluster. They require verification failure with two members paused,
+successful verification after restoration, unchanged Raft keyspace, and
+absence of legacy license/quorum directories. Disposable malformed records
+prove the controller ignores the legacy namespace and actually refuses an
+invalid record in its own exact deployment namespace. The cross-platform local
+regressions are not live Windows quorum or signed installation acceptance.
+Writable scope-bound fencing, signed configuration/peer proof migration,
+keyless managed runtime, signed Windows and Linux installer commissioning,
+reviewed recovery and all Redis lifecycle acceptance remain required.

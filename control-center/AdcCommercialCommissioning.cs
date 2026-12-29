@@ -148,6 +148,32 @@ internal static class AdcCommercialCommissioning
         RequireController();
         if(args.Length>=3&&args[1]=="deployment-identity")
         {
+            // Separate deployment-bound commissioning, never the legacy
+            // product entitlement store or commercial fence namespace.
+            if(args[2] is "quorum-prepare" or "quorum-import" or "quorum-verify")
+            {
+                var deployment=new AdcDeploymentQuorumCommissioning(Controller,
+                    pin=>AdcDeploymentIdentityFiles.RequireApprovedIdentity("controller",
+                        Path.Combine(Controller,"deployment-identity"),pin,AdcHostApproval.PrivateDirectory),
+                    CreatePrivate,Read,Write);
+                using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                switch(args)
+                {
+                    case ["--adc-controller","deployment-identity","quorum-prepare",var approval]:
+                        deployment.Prepare(approval);
+                        Console.WriteLine("ADC_DEPLOYMENT_QUORUM_STAGING_READY");
+                        return 0;
+                    case ["--adc-controller","deployment-identity","quorum-import",var approval,var manifest]:
+                        deployment.Import(approval,manifest,timeout.Token).GetAwaiter().GetResult();
+                        Console.WriteLine("ADC_DEPLOYMENT_QUORUM_IMPORTED");
+                        return 0;
+                    case ["--adc-controller","deployment-identity","quorum-verify",var approval,var manifest]:
+                        deployment.Verify(approval,manifest,timeout.Token).GetAwaiter().GetResult();
+                        Console.WriteLine("ADC_DEPLOYMENT_QUORUM_VERIFIED");
+                        return 0;
+                    default:throw new InvalidDataException("Invalid independent deployment quorum command.");
+                }
+            }
             Console.WriteLine(AdcDeploymentIdentityFiles.Run(args[2..],"controller",
                 Path.Combine(Controller,"deployment-identity"),CreatePrivate,AdcHostApproval.PrivateDirectory));
             return 0;

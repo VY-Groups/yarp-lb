@@ -126,6 +126,10 @@ internal static class AdcDeploymentIdentityTests
                     "no licensing state required or created: " + role);
             }
 
+            var reopened = AdcDeploymentIdentityFiles.RequireApprovedIdentity("controller",Path.Combine(root,"controller"),digest,Validate);
+            Must(reopened.Scope==approval.Scope&&reopened.Node==approval.Node,"controller independently reopens exact approved identity for quorum");
+            Reject(()=>AdcDeploymentIdentityFiles.RequireApprovedIdentity("gateway",Path.Combine(root,"controller"),digest,Validate),
+                "quorum identity cannot substitute sibling role");
             var controllerPath = Path.Combine(root, "controller", "approval");
             var replacement = AdcDeploymentIdentity.CreateApproval(deployment, "fixture", pins["gateway"], pins["controller"], pins["l4"]);
             File.WriteAllBytes(controllerPath, replacement);

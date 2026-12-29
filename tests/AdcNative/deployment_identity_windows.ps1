@@ -451,6 +451,29 @@ try{
     Assert-HostPreHostRefusals $pin $pins
     $scope=Invoke-Controller @('import',$pin)
     Must ($scope -cmatch '^ADC_DEPLOYMENT_SCOPE [A-F0-9]{64}$') 'Invalid controller scope'
+    # Exercise the actual privileged Windows controller's new separate
+    # staging path. Positive live quorum verification runs on hosted Linux.
+    function Refuse-ControllerQuorum([string[]]$arguments){
+        $output=Join-Path $fixture 'quorum-refusal.out'
+        $errorOutput=Join-Path $fixture 'quorum-refusal.err'
+        $process=Start-Process -FilePath $executables['gateway'] -ArgumentList (@('--adc-controller','deployment-identity')+$arguments) -NoNewWindow -Wait -PassThru -RedirectStandardOutput $output -RedirectStandardError $errorOutput
+        try{
+            Must ($process.ExitCode -eq 78) 'Expected actual controller refusal exit 78'
+            Must ([string]::IsNullOrWhiteSpace((Get-Content -LiteralPath $output -Raw))) 'Refused quorum command returned success output'
+        }finally{$process.Dispose()}
+    }
+    $quorumStage=Join-Path $root 'controller\deployment-quorum-import'
+    $quorumInstalled=Join-Path $root 'controller\deployment-quorum'
+    Refuse-ControllerQuorum @('quorum-prepare',('0'*64))
+    Must (-not (Test-Path -LiteralPath $quorumStage)) 'Wrong approval created quorum staging'
+    Must ((Invoke-Controller @('quorum-prepare',$pin)) -ceq 'ADC_DEPLOYMENT_QUORUM_STAGING_READY') 'Controller quorum staging not created'
+    Must ((Get-Acl -LiteralPath $quorumStage).AreAccessRulesProtected) 'Controller staging must use protected DACL'
+    Refuse-ControllerQuorum @('quorum-prepare',$pin)
+    Refuse-ControllerQuorum @('quorum-import',$pin,('0'*64))
+    Refuse-ControllerQuorum @('quorum-verify',$pin,('0'*64))
+    Must (-not (Test-Path -LiteralPath $quorumInstalled)) 'Refused controller quorum operation published installed state'
+    Must (-not (Test-Path -LiteralPath (Join-Path $root 'controller\quorum'))) 'Unexpected legacy quorum state'
+    Write-Host 'ADC_WINDOWS_DEPLOYMENT_QUORUM_STAGING_REFUSALS_VERIFIED'
     Must ((Invoke-Controller @('verify',$pin)) -ceq $scope) 'Controller scope changed'
     $challenge=Random-Hex
     Verify-Proof 'controller' (Invoke-Controller @('proof',$pin,$challenge)) $approval $pin $challenge

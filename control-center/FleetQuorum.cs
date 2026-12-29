@@ -62,6 +62,16 @@ internal sealed class FleetQuorum : IDisposable
             throw new InvalidDataException("VIP writer trust is not a commercial fleet setting.");
         return new FleetQuorum(settings,writable,"/gatewaycore/commercial-fleet/v1/");
     }
+    // Independent deployment commissioning is read-only until the matching
+    // managed runtime, installer and signed transaction policy are integrated.
+    // Never inspect or acquire the legacy commercial namespace.
+    internal static FleetQuorum OpenDeploymentReadOnly(Settings settings,string expectedScope)
+    {
+        if(!Hex(expectedScope)||settings.Scope!=expectedScope||
+            settings.VipFencePublicKeyFile is not null||settings.VipFencePublicKeySha256 is not null)
+            throw new InvalidDataException("Exact independent deployment quorum scope required.");
+        return new FleetQuorum(settings,false,"/gatewaycore/adc-deployment/v1/");
+    }
     private FleetQuorum(Settings settings,bool writable,string keyPrefix)
     {
         if(!Hex(settings.Scope) || settings.Endpoints is not {Length:3})
