@@ -9,6 +9,10 @@ on:
       - 'tests/AdcNative/dual_engine.py'
       - 'tests/AdcNative/redis_binding_inventory.py'
       - 'tests/AdcNative/windows_redis_upgrade_evidence.py'
+      - 'control-center/CommercialReleaseIntegrity.cs'
+      - 'src/CommercialEngine/**'
+      - 'src/GatewayCore.Licensing/**'
+      - 'tools/GatewayCore.ReleasePackageVerifier/**'
       - '.github/workflows/adc-paired-two-version.yml'
   workflow_dispatch:
     inputs:
@@ -136,7 +140,6 @@ jobs:
           dotnet "$root/fixture/OfflineLicensing.dll" --ci-engine-key "$root/keys"
           dotnet build control-center/GatewayAgent/GatewayCoreGatewayAgent.csproj -c Release -o "$root/agent" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
           dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-key "$root/release"
-          dotnet publish tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$root/verifier"
           previous="$APPROVED_PREVIOUS"
           target="$(git rev-parse HEAD)"
           [[ "$previous" =~ ^[0-9a-f]{40}$ && "$target" == "$GITHUB_SHA" && "$previous" != "$target" ]]
@@ -151,6 +154,14 @@ jobs:
             dotnet publish "$project" -c Release -r linux-x64 --self-contained true -o "$root/upgrade-target/$row" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json" -p:GatewayCoreReleasePackage=true -p:GatewayCoreReleaseTrustFile="$root/release/release-trust.json" -p:GatewayCoreReleaseSourceCommit="$target" -p:UseAppHost=true
             dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-manifest "$root/release" "$root/upgrade-target/$row" "$target"
           done
+          # Authorize only the separately built, signed CI historical pair,
+          # not arbitrary unprofiled assemblies. The verifier itself remains pinned.
+          gateway_pin="$(sha256sum "$root/gateway/gatewaycore.integrity" | cut -d' ' -f1)"
+          l4_pin="$(sha256sum "$root/l4/gatewaycore.integrity" | cut -d' ' -f1)"
+          dotnet publish tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$root/verifier" \
+            -p:GatewayCoreLegacyManagedSourceCommit="$previous" \
+            -p:GatewayCoreLegacyManagedGatewayManifestSha256="$gateway_pin" \
+            -p:GatewayCoreLegacyManagedL4ManifestSha256="$l4_pin"
           printf '%s' "$previous" > "$root/source.commit"
           printf '%s' "$target" > "$root/upgrade-target/source.commit"
           sha256sum "$root/verifier/GatewayCore.ReleasePackageVerifier" | cut -d' ' -f1 > "$root/verifier.sha256"

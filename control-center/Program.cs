@@ -26,24 +26,10 @@ using Yarp.ReverseProxy.LoadBalancing;
 using GatewayCore.Licensing;
 #endif
 
-#if GATEWAYCORE_COMMERCIAL && GATEWAYCORE_RELEASE_PACKAGE
-// Release package inventory is checked before any local command, service,
-// listener, licensing state or other mutable runtime state is opened.
-try
+#if GATEWAYCORE_RELEASE_PACKAGE
+if(CommercialReleaseIntegrity.VerifyOrExit(args,out var releaseExit))
 {
-    var verifiedSource = CommercialReleaseIntegrity.Verify();
-    if (args.Length == 1 && args[0] == "--verify-release")
-    {
-        Console.WriteLine("COMMERCIAL_RELEASE_INTEGRITY_PASS " + verifiedSource);
-        return;
-    }
-}
-catch (Exception ex) when (ex is IOException or CryptographicException or
-    InvalidDataException or JsonException or FormatException or ArgumentException or
-    InvalidOperationException or UnauthorizedAccessException)
-{
-    Console.Error.WriteLine("Commercial package integrity rejected: " + ex.GetType().Name);
-    Environment.ExitCode = 78;
+    Environment.ExitCode=releaseExit;
     return;
 }
 #endif

@@ -94,9 +94,6 @@ try{
     Invoke-Dotnet @($dll,'--ci-release-key',$release)
     $verifierDir=Join-Path $fixture 'independent-verifier'
     New-PrivateFixtureDirectory $verifierDir
-    Invoke-Dotnet @('publish','tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true','-o',$verifierDir)
-    $verifier=Join-Path $verifierDir 'GatewayCore.ReleasePackageVerifier.exe'
-    $verifierPin=(Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash
     $trust=Join-Path $release 'release-trust.json'
     $trustPin=(Get-FileHash -LiteralPath $trust -Algorithm SHA256).Hash
     if($twoVersion){
@@ -118,6 +115,17 @@ try{
             "-p:GatewayCoreReleaseSourceCommit=$env:GITHUB_SHA")
         Invoke-Dotnet @($dll,'--ci-release-manifest',$release,$package,$env:GITHUB_SHA)
     }
+    # Build the separately pinned verifier only after signing the historical
+    # fixture. Its legacy exception is restricted to this exact pair.
+    $verifierArgs=@('publish','tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj','-c','Release','-r','win-x64','--self-contained','true','-p:PublishSingleFile=true','-p:IncludeNativeLibrariesForSelfExtract=true','-o',$verifierDir)
+    if($twoVersion){
+        $gatewayPin=(Get-FileHash -LiteralPath (Join-Path $payload 'gateway\gatewaycore.integrity') -Algorithm SHA256).Hash
+        $l4Pin=(Get-FileHash -LiteralPath (Join-Path $payload 'l4\gatewaycore.integrity') -Algorithm SHA256).Hash
+        $verifierArgs+=@("-p:GatewayCoreLegacyManagedSourceCommit=$previousSource","-p:GatewayCoreLegacyManagedGatewayManifestSha256=$gatewayPin","-p:GatewayCoreLegacyManagedL4ManifestSha256=$l4Pin")
+    }
+    Invoke-Dotnet $verifierArgs
+    $verifier=Join-Path $verifierDir 'GatewayCore.ReleasePackageVerifier.exe'
+    $verifierPin=(Get-FileHash -LiteralPath $verifier -Algorithm SHA256).Hash
     if($twoVersion){
         $targetRoot=Join-Path $fixture 'upgrade-target'
         New-PrivateFixtureDirectory $targetRoot

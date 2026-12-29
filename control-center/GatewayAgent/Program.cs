@@ -8,8 +8,10 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Server.Kestrel.Https;
 
+#if GATEWAYCORE_RELEASE_PACKAGE
+if(CommercialReleaseIntegrity.VerifyOrExit(args,out var releaseExit)){Environment.ExitCode=releaseExit;return;}
+#endif
 #if GATEWAYCORE_COMMERCIAL
-if(EngineLicenseGate.VerifyReleaseOrExit(args,out var releaseExit)){Environment.ExitCode=releaseExit;return;}
 if(EngineLicenseGate.Command(args,out var licenseExit)){Environment.ExitCode=licenseExit;return;}
 // Local service operator can explicitly start an authenticated rollback-only
 // process even when normal startup is blocked by revoked/unreadable state.
