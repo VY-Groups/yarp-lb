@@ -12,6 +12,16 @@ var binding = Convert.ToHexString(SHA256.HashData(installation.ExportSubjectPubl
 var now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
 var keys = new Dictionary<string, byte[]> { ["test-1"] = signer.ExportSubjectPublicKeyInfo() };
 var verifier = new OfflineLicenseVerifier(keys);
+if(args is ["--ci-deployment-role-proof",var approvalPath,var approvalPin,var role,var challenge,var proofPath])
+{
+    if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable hosted role proof fixture only.");
+    var authority=AdcDeploymentIdentity.VerifyApproval(File.ReadAllBytes(approvalPath),approvalPin);
+    authority.VerifyRoleProof(File.ReadAllBytes(proofPath),role,challenge);
+    Console.WriteLine("ADC_HOSTED_ROLE_PROOF_VERIFIED "+role);
+    return;
+}
 if(args.Length==6 && args[0]=="--ci-verify-fleet-proofs")
 {
     if(Environment.GetEnvironmentVariable("CI")!="true" || Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true")
@@ -272,6 +282,7 @@ Reject(() => verifier.Verify(Sign(Changed("customerId", "other-customer")), bind
 Reject(() => verifier.Verify(Sign(Changed("deploymentId", "other-deployment")), binding, now, valid.Checkpoint), "deployment replacement");
 
 FleetProofAcceptance.Run();
+AdcDeploymentIdentityTests.Run();
 var directory = Path.Combine(Path.GetTempPath(), "gc-license-" + Guid.NewGuid().ToString("N"));
 var directory2 = directory + "-second";
 try

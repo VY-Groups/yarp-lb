@@ -12,6 +12,7 @@
   <ItemGroup Condition="'$(GatewayCoreCommercial)' == 'true'">
     <ProjectReference Include="../src/GatewayCore.Licensing/GatewayCore.Licensing.csproj" />
     <Compile Include="../src/CommercialEngine/AdcRoleLicense.cs" Link="AdcRoleLicense.cs" />
+    <Compile Include="../src/CommercialEngine/AdcDeploymentIdentityFiles.cs" Link="AdcDeploymentIdentityFiles.cs" />
     <EmbeddedResource Include="$(GatewayCoreTrustFile)" LogicalName="GatewayCore.CommercialTrust" Condition="'$(GatewayCoreTrustFile)' != ''" />
   </ItemGroup>
   <Target Name="RequireCommercialTrust" BeforeTargets="PrepareForBuild" Condition="'$(GatewayCoreCommercial)' == 'true'">

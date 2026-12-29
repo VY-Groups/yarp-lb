@@ -1,0 +1,64 @@
+name: ADC independent deployment identity
+on:
+  pull_request:
+    paths:
+      - 'control-center/AdcCommercialCommissioning.cs'
+      - 'control-center/Program.cs'
+      - 'control-center/GatewayCoreYarp.csproj'
+      - 'engines/L4/**'
+      - 'engines/GslbHealthContracts/PrivateKeyFileSecurity.cs'
+      - 'src/CommercialEngine/**'
+      - 'src/GatewayCore.Licensing/**'
+      - 'ops/adc/**'
+      - 'tests/OfflineLicensing/**'
+      - 'tests/AdcNative/deployment_identity_linux.sh'
+      - '.github/workflows/adc-deployment-identity.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'control-center/AdcCommercialCommissioning.cs'
+      - 'control-center/Program.cs'
+      - 'control-center/GatewayCoreYarp.csproj'
+      - 'engines/L4/**'
+      - 'engines/GslbHealthContracts/PrivateKeyFileSecurity.cs'
+      - 'src/CommercialEngine/**'
+      - 'src/GatewayCore.Licensing/**'
+      - 'ops/adc/**'
+      - 'tests/OfflineLicensing/**'
+      - 'tests/AdcNative/deployment_identity_linux.sh'
+      - '.github/workflows/adc-deployment-identity.yml'
+permissions:
+  contents: read
+concurrency:
+  group: adc-deployment-identity-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  role-proof:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Protected identity and compatibility regressions
+        run: dotnet run --project tests/OfflineLicensing/OfflineLicensing.csproj --configuration Release
+      - name: Compile both managed engine entry points with disposable public trust
+        shell: bash
+        run: |
+          set -euo pipefail
+          trust="$RUNNER_TEMP/adc-identity-fixture-trust.json"
+          dotnet run --project tests/OfflineLicensing/OfflineLicensing.csproj --configuration Release --no-build -- --ci-trust "$trust"
+          dotnet build control-center/GatewayCoreYarp.csproj -c Release -o "$RUNNER_TEMP/adc-identity-gateway" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$trust"
+          dotnet build engines/L4/L4Proxy.csproj -c Release -o "$RUNNER_TEMP/adc-identity-l4" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$trust"
+      - name: Exercise real Linux permanent principals without a license store
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH bash tests/AdcNative/deployment_identity_linux.sh \
+            "$RUNNER_TEMP/adc-identity-gateway" "$RUNNER_TEMP/adc-identity-l4" \
+            "$GITHUB_WORKSPACE/tests/OfflineLicensing/bin/Release/net10.0/OfflineLicensing.dll"

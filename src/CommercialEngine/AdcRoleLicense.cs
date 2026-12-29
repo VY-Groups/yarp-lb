@@ -38,6 +38,9 @@ internal static class AdcRoleLicense
     private static string State(string role)=>OperatingSystem.IsWindows()&&role=="gateway"?
         Path.Combine(BaseState(role),"ControlPlane"):BaseState(role);
     private static string JobPath(string role)=>Path.Combine(RoleRoot(role),"config","license-job.json");
+    private static string IdentityJobPath(string role)=>Path.Combine(RoleRoot(role),"config","identity-job.json");
+    internal static bool HasWindowsIdentityJob(string role)=>OperatingSystem.IsWindows()&&
+        (Path.Exists(IdentityJobPath(role))||new FileInfo(IdentityJobPath(role)).LinkTarget is not null);
     internal static bool HasWindowsJob(string role)=>OperatingSystem.IsWindows()&&
         (Path.Exists(JobPath(role))||new FileInfo(JobPath(role)).LinkTarget is not null);
     private static SecurityIdentifier RoleSid(string role)=>(SecurityIdentifier)new NTAccount("NT SERVICE",Service(role))
@@ -142,6 +145,76 @@ internal static class AdcRoleLicense
         }
         else Directory.CreateDirectory(directory,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
         PrivateDirectory(directory,role);
+    }
+    private static string ExecuteDeploymentIdentity(string[] args,string role)
+    {
+        RequireRole(role);
+        if(args is ["init"]&&OperatingSystem.IsWindows()&&role=="gateway"&&!Directory.Exists(State(role)))
+            CreatePrivate(State(role),role);
+        return AdcDeploymentIdentityFiles.Run(args,role,Path.Combine(State(role),"deployment-identity"),
+            path=>CreatePrivate(path,role),path=>PrivateDirectory(path,role));
+    }
+
+    internal static int RunDeploymentIdentity(string[] args,string role)
+    {
+        if(OperatingSystem.IsWindows())throw new InvalidOperationException("Windows identity provisioning requires an SCM job.");
+        Console.WriteLine(ExecuteDeploymentIdentity(args[1..],role));
+        return 0;
+    }
+
+    // A distinct, controller-owned SCM job. This never opens the product
+    // license store or consumes a licensing job. Neither job may coexist.
+    internal static async Task<int> RunWindowsIdentityJob(string role)
+    {
+        if(!OperatingSystem.IsWindows())throw new PlatformNotSupportedException();
+        RequireRole(role);
+        if(HasWindowsJob(role))throw new InvalidDataException("Conflicting ADC role jobs.");
+        var path=IdentityJobPath(role);
+        NoLinks(path);
+        CheckWindowsAcl(new DirectoryInfo(Path.GetDirectoryName(path)!).GetAccessControl(
+            AccessControlSections.Access|AccessControlSections.Owner),role,true,true);
+        CheckWindowsAcl(new FileInfo(path).GetAccessControl(
+            AccessControlSections.Access|AccessControlSections.Owner),role,true,false);
+        var bytes=PrivateKeyFileSecurity.ReadPrivateFileBytes(path,"ADC SCM deployment identity job",4096,requireSingleLink:true);
+        using var json=JsonDocument.Parse(bytes);
+        var row=json.RootElement;
+        if(row.ValueKind!=JsonValueKind.Object||
+           !row.EnumerateObject().Select(x=>x.Name).Order(StringComparer.Ordinal)
+               .SequenceEqual(new[]{"challenge","command","nonce","pin"}))
+            throw new InvalidDataException("Invalid SCM deployment identity job.");
+        var nonce=row.GetProperty("nonce").GetString();
+        if(nonce is not {Length:32}||!nonce.All(c=>c is >= '0' and <= '9' or >= 'A' and <= 'F'))
+            throw new InvalidDataException("Invalid job nonce.");
+        var command=row.GetProperty("command").GetString();
+        var pin=row.GetProperty("pin").GetString();
+        var challenge=row.GetProperty("challenge").GetString();
+        string[] args=command switch
+        {
+            "init" or "key-pin" when pin is null&&challenge is null=>[command],
+            "import" or "verify" when Digest(pin)&&challenge is null=>[command,pin!],
+            "proof" when Digest(pin)&&Digest(challenge)=>[command,pin!,challenge!],
+            _=>throw new InvalidDataException("Unsupported SCM deployment identity operation.")
+        };
+        var result=Path.Combine(BaseState(role),"identity-job-"+nonce+".json");
+        if(Path.Exists(result)||new FileInfo(result).LinkTarget is not null)
+            throw new InvalidDataException("Replayed SCM deployment identity job.");
+        var builder=Host.CreateApplicationBuilder(new HostApplicationBuilderSettings{Args=[],ContentRootPath=AppContext.BaseDirectory});
+        builder.Services.AddWindowsService(o=>o.ServiceName=Service(role));
+        using var host=builder.Build();
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        await host.StartAsync(timeout.Token);
+        int code=78;
+        string? output=null;
+        try
+        {
+            try{output=ExecuteDeploymentIdentity(args,role);code=0;}
+            catch(Exception ex){Console.Error.WriteLine("ADC identity job refused: "+ex.GetType().Name);}
+            using var stream=new FileStream(result,FileMode.CreateNew,FileAccess.Write,FileShare.None);
+            JsonSerializer.Serialize(stream,new{nonce,code,output});
+            stream.Flush(true);
+        }
+        finally{await host.StopAsync(timeout.Token);}
+        return code;
     }
     // A controller-created read-only job is consumed before normal traffic
     // startup. A leftover job never falls through into the listener path.
