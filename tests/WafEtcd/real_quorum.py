@@ -87,6 +87,30 @@ def certs(folder, extra_client_subjects=()):
     return str(ca), identities
 
 
+class EtcdHttpError(RuntimeError):
+    # Only source-owned classifications; never emit an arbitrary response
+    # string, credentials, bearer token or private data in test logs.
+    def __init__(self, status, raw):
+        self.status = status
+        self.reason = "unclassified"
+        try:
+            doc = json.loads(raw) if len(raw) <= 65536 else {}
+            message = doc.get("message", doc.get("error"))
+            self.grpc_code = doc.get("code") if isinstance(doc.get("code"), int) else None
+            self.reason = {
+                "etcdserver: authentication is not enabled": "auth-not-enabled",
+                "etcdserver: authentication failed, invalid user ID or password": "credentials-rejected",
+                "etcdserver: invalid auth token": "token-rejected",
+                "etcdserver: permission denied": "permission-denied",
+                "etcdserver: user name is empty": "user-missing",
+                "etcdserver: revision of auth store is old": "auth-revision-old",
+                "etcdserver: invalid auth management": "invalid-auth-management",
+            }.get(message, "unclassified")
+        except (ValueError, TypeError, AttributeError):
+            self.grpc_code = None
+        super().__init__("etcd-http-" + str(status))
+
+
 def post(url, body, ca, certificate, key, token=None):
     host, port = url
     ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca)
@@ -108,7 +132,7 @@ def post(url, body, ca, certificate, key, token=None):
             # response body, certificate, headers or private etcd values.
             code = response.status if response.status in (
                 400, 401, 403, 404, 408, 429, 500, 502, 503, 504) else 999
-            raise RuntimeError("etcd-http-" + str(code))
+            raise EtcdHttpError(code, raw)
         if len(raw) > 65536:
             raise RuntimeError("etcd-http-oversized")
         return json.loads(raw)

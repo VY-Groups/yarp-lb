@@ -13,7 +13,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from real_quorum import certs, docker, open_port, post
+from real_quorum import certs, docker, open_port, post, EtcdHttpError
 
 ROOT=Path(__file__).resolve().parents[2]
 IMAGE=os.environ["ETCD_IMAGE"]
@@ -139,11 +139,29 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             credentials={}
             root_password=secrets.token_hex(32).upper()
             auth_enabled=False
-            def api(route,payload,role=None,token=None):
+            def api(route,payload,role=None,token=None,port=None):
                 cert,key,_=ids["deployment-"+role] if role else ids["writer"]
-                return post(("127.0.0.1",ports[0]),(route,payload),ca,cert,key,token)
-            def authenticate(name,password,certificate_role):
-                return api("/v3/auth/authenticate",{"name":name,"password":password},certificate_role)["token"]
+                return post(("127.0.0.1",port or ports[0]),(route,payload),ca,cert,key,token)
+            def authenticate(name,password,certificate_role,port=None):
+                return api("/v3/auth/authenticate",{"name":name,"password":password},certificate_role,port=port)["token"]
+            def await_auth_enabled():
+                # AuthEnable is a Raft change. A different member can return
+                # the explicit "auth not enabled" precondition until it has
+                # applied the change. No retry of invalid credentials,
+                # permission denials, unknown errors, or mutation requests.
+                deadline=time.monotonic()+20
+                for port in ports:
+                    while True:
+                        try:
+                            token=authenticate("root",root_password,None,port)
+                            status=api("/v3/auth/status",{},token=token,port=port)
+                            assert status.get("enabled") is True
+                            break
+                        except EtcdHttpError as error:
+                            if error.reason!="auth-not-enabled" or time.monotonic()>=deadline:
+                                raise AssertionError(f"Etcd auth bootstrap refused: HTTP {error.status}, gRPC {error.grpc_code}, {error.reason}") from None
+                            time.sleep(.25)
+                print("ADC_DEPLOYMENT_RAFT_AUTH_ENABLED_ALL_MEMBERS",flush=True)
             def admin(route,payload):
                 token=authenticate("root",root_password,None) if auth_enabled else None
                 return api(route,payload,token=token)
@@ -178,6 +196,7 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                     admin("/v3/auth/role/grant",{"name":name,"perm":permission})
             admin("/v3/auth/enable",{})
             auth_enabled=True
+            await_auth_enabled()
             def privileged_snapshot():
                 return admin("/v3/kv/range",{"key":b64("/gatewaycore/"),"range_end":b64("/gatewaycore0"),
                                             "serializable":False}).get("kvs",[])
@@ -299,6 +318,7 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             assert fence_snapshot()==after
             admin("/v3/auth/enable",{})
             auth_enabled=True
+            await_auth_enabled()
             authorized_call("writer","verify")
             assert privileged_snapshot()==after
             print("ADC_DEPLOYMENT_SCOPED_SERVER_RBAC_AND_PERSISTENT_FENCE_PASS",flush=True)
