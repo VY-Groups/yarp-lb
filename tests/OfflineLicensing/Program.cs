@@ -22,6 +22,28 @@ if(args is ["--ci-deployment-role-proof",var approvalPath,var approvalPin,var ro
     Console.WriteLine("ADC_HOSTED_ROLE_PROOF_VERIFIED "+role);
     return;
 }
+if(args is ["--ci-deployment-foreign-key-refused",var protectedKeyPath])
+{
+    if(!OperatingSystem.IsWindows() || Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||
+       Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable Windows hosted DPAPI fixture only.");
+    var bytes=File.ReadAllBytes(protectedKeyPath);
+    try
+    {
+        if(bytes.Length is <1 or >16384)throw new InvalidDataException("Invalid protected key fixture length.");
+        try
+        {
+            using var unexpected=AdcDeploymentIdentity.OpenProtectedKey(bytes);
+        }
+        catch(CryptographicException)
+        {
+            Console.WriteLine("ADC_FOREIGN_DPAPI_PRINCIPAL_REFUSED");
+            return;
+        }
+        throw new InvalidOperationException("Controller unexpectedly opened a virtual service private key.");
+    }
+    finally{CryptographicOperations.ZeroMemory(bytes);}
+}
 if(args.Length==6 && args[0]=="--ci-verify-fleet-proofs")
 {
     if(Environment.GetEnvironmentVariable("CI")!="true" || Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true")

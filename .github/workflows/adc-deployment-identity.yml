@@ -12,6 +12,7 @@ on:
       - 'ops/adc/**'
       - 'tests/OfflineLicensing/**'
       - 'tests/AdcNative/deployment_identity_linux.sh'
+      - 'tests/AdcNative/deployment_identity_windows.ps1'
       - '.github/workflows/adc-deployment-identity.yml'
   push:
     branches: [main]
@@ -26,6 +27,7 @@ on:
       - 'ops/adc/**'
       - 'tests/OfflineLicensing/**'
       - 'tests/AdcNative/deployment_identity_linux.sh'
+      - 'tests/AdcNative/deployment_identity_windows.ps1'
       - '.github/workflows/adc-deployment-identity.yml'
 permissions:
   contents: read
@@ -62,3 +64,7 @@ jobs:
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH bash tests/AdcNative/deployment_identity_linux.sh \
             "$RUNNER_TEMP/adc-identity-gateway" "$RUNNER_TEMP/adc-identity-l4" \
             "$GITHUB_WORKSPACE/tests/OfflineLicensing/bin/Release/net10.0/OfflineLicensing.dll"
+      - name: Exercise real Windows virtual SCM principals without a license store
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: .\tests\AdcNative\deployment_identity_windows.ps1

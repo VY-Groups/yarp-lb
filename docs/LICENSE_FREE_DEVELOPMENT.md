@@ -166,5 +166,10 @@ migration, automated protected-state backup/recovery, new managed release
 profile, quorum or runtime-health integration in this increment.
 The hosted workflow compiles both roles on Windows/Linux, runs protected
 store and cryptographic regressions, and exercises actual Linux service
-principals. Actual Windows SCM job acceptance and the six license-free
-signed managed Redis scenarios remain separate gates.
+principals. A separate Windows hosted test now exercises virtual SCM role
+identity jobs with fresh nonce receipts, refused imports, distinct role
+keys, user-scoped DPAPI refusal under the elevated controller, and
+independently verified role proofs. It uses disposable unsigned build
+outputs, not a trusted installed release; production SCM orchestration,
+signed installer commissioning and the six license-free signed managed
+Redis scenarios remain separate gates.
