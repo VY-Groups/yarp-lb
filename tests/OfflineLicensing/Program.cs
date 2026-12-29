@@ -19,6 +19,7 @@ if(args is ["--ci-protected-deployment-fence",var operation,var transaction,var 
         Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||!long.TryParse(minimum,out var epoch))
         throw new InvalidOperationException("Disposable hosted controller fence fixture only.");
     const string controllerPath="/var/lib/gatewaycore-adc/controller",fixture="/opt/gatewaycore-identity-ci";
+    var phase="protected-store";
     try
     {
         void Private(string path)=>PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(path,"Disposable controller state");
@@ -35,7 +36,11 @@ if(args is ["--ci-protected-deployment-fence",var operation,var transaction,var 
             _=>throw new InvalidOperationException("Fixture must not create protected state."),Read,
             (_,_,_)=>throw new InvalidOperationException("Fixture must not write protected state."),true);
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(75));
-        using var quorum=await commissioning.OpenWritable(Pin("deployment-approval.pin"),Pin("deployment-quorum-authority-manifest.pin"),timeout.Token);
+        var approvedPin=Pin("deployment-approval.pin");
+        var manifestPin=Pin("deployment-quorum-authority-manifest.pin");
+        phase="open-writer";
+        using var quorum=await commissioning.OpenWritable(approvedPin,manifestPin,timeout.Token);
+        phase="quorum-operation";
         switch(operation)
         {
             case "verify":await quorum.VerifyAvailability(timeout.Token);break;
@@ -49,7 +54,18 @@ if(args is ["--ci-protected-deployment-fence",var operation,var transaction,var 
     }
     catch(Exception e)
     {
-        Console.Error.WriteLine("Deployment authority refused: "+e.GetType().Name);
+        // Safe fixed classifications only: never emit file paths, secrets or raw HTTP response.
+        var reason=e.Message switch
+        {
+            "Etcd request refused."=>"etcd-request-refused",
+            "No consistent authenticated Raft majority."=>"majority-not-consistent",
+            "Unconfirmed quorum acquisition response."=>"unconfirmed-cas",
+            "Quorum epoch not above durable node high-water; preserve fence for reconciliation."=>"epoch-unconfirmed",
+            "Exact independent authority commissioning marker required."=>"commissioning-marker",
+            "Unexpected deployment quorum permission."=>"unexpected-permission",
+            _=>"classified-type-only"
+        };
+        Console.Error.WriteLine("Deployment authority refused: "+e.GetType().Name+" "+phase+" "+reason);
         Environment.ExitCode=1;
     }
     return;
