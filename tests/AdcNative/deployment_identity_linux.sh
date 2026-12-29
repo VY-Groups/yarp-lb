@@ -51,6 +51,7 @@ challenge=$(openssl rand -hex 32 | tr '[:lower:]' '[:upper:]')
 approval="$root/controller/deployment-identity/approval.in"
 (umask 077; printf 'GCDI1.%s.hosted-node.%s.%s.%s' "$deployment" "${key[controller]}" "${key[gateway]}" "${key[l4]}" > "$approval")
 pin=$(sha256sum "$approval" | cut -d ' ' -f 1 | tr '[:lower:]' '[:upper:]')
+(umask 077; printf '%s' "$pin" > "$fixture/deployment-approval.pin")
 for role in gateway l4; do
     account="gateway-$role"
     install -o "$account" -g "$account" -m 0600 "$approval" "${directory[$role]}/approval.in"

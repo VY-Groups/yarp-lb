@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using GatewayCore.Gslb.Contracts;
@@ -60,6 +61,66 @@ internal static class AdcDeploymentQuorumTests
         Refuse(()=>ValidateSettings(settings with {VipFencePublicKeyFile="anything"}),"VIP writer trust in deployment quorum");
         Refuse(()=>FleetQuorum.OpenDeploymentReadOnly(settings,Pin()),"different deployment scope at live quorum boundary");
 
+        var authRaw=JsonSerializer.SerializeToUtf8Bytes(new {access="writer",password=Pin()},Json);
+        var access=AdcDeploymentQuorumCommissioning.ValidateAuth(authRaw,identity);
+        Must(access.Writable&&access.Name=="gc-adc-"+Convert.ToBase64String(Convert.FromHexString(identity.Scope)).TrimEnd('=').Replace('+','-').Replace('/','_')+"-writer"&&access.Name.Length<=64,"writer account bound to deployment scope");
+        var reader=AdcDeploymentQuorumCommissioning.ValidateAuth(JsonSerializer.SerializeToUtf8Bytes(new {access="reader",password=Pin()},Json),identity);
+        Must(!reader.Writable&&reader.Name!=access.Name,"independent scoped reader and writer roles");
+        Refuse(()=>AdcDeploymentQuorumCommissioning.ValidateAuth(JsonSerializer.SerializeToUtf8Bytes(new {access="root",password=Pin()},Json),identity),"root credential for deployment quorum");
+        Refuse(()=>AdcDeploymentQuorumCommissioning.ValidateAuth(JsonSerializer.SerializeToUtf8Bytes(new {access="reader",password="short"},Json),identity),"unbounded quorum credential");
+        Refuse(()=>AdcDeploymentQuorumCommissioning.ValidateAuth(Encoding.UTF8.GetBytes("{\"access\":\"reader\",\"access\":\"writer\",\"password\":\""+Pin()+"\"}"),identity),"duplicate authenticated access mode");
+        Refuse(()=>FleetQuorum.OpenDeploymentAuthorized(settings,Pin(),access),"wrong independent writer scope");
+        var authManifest=manifest with {Schema=2,Files=new(pins){{"auth.json",Hash(authRaw)}}};
+        var authManifestBytes=Serialize(authManifest);
+        Must(AdcDeploymentQuorumCommissioning.ValidateManifest(authManifestBytes,Hash(authManifestBytes),identity,true).Schema==2,"exact authenticated schema-2 manifest");
+        Refuse(()=>Validate(authManifest),"schema-2 authority through legacy read-only import");
+        Refuse(()=>AdcDeploymentQuorumCommissioning.ValidateManifest(raw,manifestPin,identity,true),"legacy manifest through authorized import");
+        var incompleteAuth=Serialize(authManifest with {Files=pins});
+        Refuse(()=>AdcDeploymentQuorumCommissioning.ValidateManifest(incompleteAuth,Hash(incompleteAuth),identity,true),"missing pinned auth inventory");
+        string Encode(string value)=>Convert.ToBase64String(Encoding.ASCII.GetBytes(value));
+        JsonElement Element(object value)=>JsonSerializer.SerializeToElement(value,Json);
+        var baseKey="/gatewaycore/adc-deployment/v1/"+identity.Scope;
+        object Role(string mode,string key,string start,string end)=>new {perm=new object[]{
+            new {permType=mode,key=Encode(key)},new {permType=mode,key=Encode(start),range_end=Encode(end)}}};
+        var writerUser=Element(new {roles=new[]{access.Name}});
+        var writerRole=Element(Role("READWRITE",baseKey,baseKey+"/completed/",baseKey+"/completed0"));
+        FleetQuorum.ValidateDeploymentPermissions(writerUser,writerRole,identity.Scope,access);
+        Must(true,"exact server-side writer key and receipt prefix");
+        FleetQuorum.ValidateDeploymentPermissions(Element(new {roles=new[]{reader.Name}}),
+            Element(new {perm=new object[]{new {key=Encode(baseKey)},new {key=Encode(baseKey+"/completed/"),range_end=Encode(baseKey+"/completed0")}}}),identity.Scope,reader);
+        Must(true,"exact server-side reader including omitted protobuf READ enum");
+        Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(Element(new {roles=new[]{access.Name,"root"}}),writerRole,identity.Scope,access),"extra root role");
+        Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(writerUser,Element(Role("READWRITE",baseKey,baseKey+"/",baseKey+"0")),identity.Scope,access),"broader prefix grant");
+        Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(writerUser,Element(Role("READ",baseKey,baseKey+"/completed/",baseKey+"/completed0")),identity.Scope,access),"writer without exact readwrite grant");
+        Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(Element(new {roles=new[]{reader.Name}}),writerRole,identity.Scope,reader),"reader with write permission");
+        Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(writerUser,Element(Role("READWRITE",baseKey,baseKey,baseKey+"0")),identity.Scope,access),"overlapping scope grants");
+        Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(writerUser,Element(Role("READWRITE",baseKey,baseKey+"/completed/",baseKey+"/completed1")),identity.Scope,access),"oversized receipt range");
+        Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(writerUser,Element(new {perm=new[]{new {permType="READWRITE",key=Encode(baseKey)}}}),identity.Scope,access),"missing receipt permission");
+        Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(writerUser,Element(new {perm=new[]{new {permType="READWRITE",key=Encode(baseKey)},new {permType="READWRITE",key=Encode(baseKey)}}}),identity.Scope,access),"duplicate permissions");
+
+        // The HTTP token account and native gRPC certificate principal must
+        // be identical. Use actual disposable PEMs, not a substitute TLS client.
+        var tlsDir=Path.Combine(root,"tls");Directory.CreateDirectory(tlsDir);
+        var certSettings=settings with {CaFile=Path.Combine(tlsDir,"ca.pem"),CertFile=Path.Combine(tlsDir,"client.pem"),KeyFile=Path.Combine(tlsDir,"client.key")};
+        using(var rsa=RSA.Create(2048))
+        {
+            void WriteCertificate(string name)
+            {
+                var request=new CertificateRequest("CN="+name,rsa,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+                using var cert=request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1),DateTimeOffset.UtcNow.AddHours(1));
+                File.WriteAllText(certSettings.CaFile,cert.ExportCertificatePem());
+                File.WriteAllText(certSettings.CertFile,cert.ExportCertificatePem());
+                File.WriteAllText(certSettings.KeyFile,rsa.ExportPkcs8PrivateKeyPem());
+                if(!OperatingSystem.IsWindows())File.SetUnixFileMode(certSettings.KeyFile,UnixFileMode.UserRead|UnixFileMode.UserWrite);
+            }
+            WriteCertificate("root");
+            Refuse(()=>FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,access),"separate privileged certificate identity");
+            WriteCertificate(access.Name);
+            using var opened=FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,access);
+            Must(opened.Scope==identity.Scope,"exact scoped certificate principal can initialize pinned authority");
+            Refuse(()=>FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,reader),"writer certificate with reader token role");
+        }
+
         // The durable controller path uses real files; no network fixture or
         // substitute successful quorum is provided. Invalid inputs must fail
         // before publication; an incomplete state must never allow retry.
@@ -81,6 +142,7 @@ internal static class AdcDeploymentQuorumTests
             Create,Read,Write);
         try
         {
+            Refuse(()=>commissioning.OpenWritable(identity.ApprovalSha256,manifestPin,CancellationToken.None).GetAwaiter().GetResult(),"legacy mTLS-only store cannot open writer");
             Refuse(()=>commissioning.Prepare(Pin()),"unapproved controller quorum staging");
             Must(!Directory.Exists(staged),"wrong controller approval creates no staging directory");
             commissioning.Prepare(identity.ApprovalSha256);

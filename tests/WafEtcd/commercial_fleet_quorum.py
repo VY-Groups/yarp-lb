@@ -82,9 +82,9 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                     "range_end":base64.b64encode(b"/gatewaycore0").decode(),
                     "serializable":False}),ca,writer_cert,writer_key)
                 return result.get("kvs",[])
-            def deployment(mode):
+            def deployment(mode,source=writer):
                 r=subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH",
-                    sys.executable,str(ROOT/"tests/AdcNative/deployment_identity_quorum.py"),mode,str(writer)],
+                    sys.executable,str(ROOT/"tests/AdcNative/deployment_identity_quorum.py"),mode,str(source)],
                     check=True,timeout=180,text=True,capture_output=True)
                 print(r.stdout,flush=True)
                 return r.stdout
@@ -127,6 +127,181 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             deployment("verify")
             assert fence_snapshot()==before,"independent read-only quorum verification changed Raft state"
             print("ADC_DEPLOYMENT_IDENTITY_REAL_RAFT_PARTITION_REFUSAL_PASS",flush=True)
+
+            # Keep every previous mTLS-only scenario above. Now independently
+            # enable actual etcd server-side auth on the disposable cluster.
+            # The root secret never enters the product commissioning store,
+            # subprocess arguments, or logs. Reader and writer have separate
+            # generated passwords and exact scoped roles.
+            independent_scope=scopes[0]
+            namespace="/gatewaycore/adc-deployment/v1/"+independent_scope
+            def b64(value):return base64.b64encode(value.encode("ascii")).decode("ascii")
+            credentials={}
+            root_password=secrets.token_hex(32).upper()
+            auth_enabled=False
+            def api(route,payload,role=None,token=None):
+                cert,key,_=ids["deployment-"+role] if role else ids["writer"]
+                return post(("127.0.0.1",ports[0]),(route,payload),ca,cert,key,token)
+            def authenticate(name,password,certificate_role):
+                return api("/v3/auth/authenticate",{"name":name,"password":password},certificate_role)["token"]
+            def admin(route,payload):
+                token=authenticate("root",root_password,None) if auth_enabled else None
+                return api(route,payload,token=token)
+            admin("/v3/auth/role/add",{"name":"root"})
+            admin("/v3/auth/user/add",{"name":"root","password":root_password})
+            admin("/v3/auth/user/grant",{"user":"root","role":"root"})
+            for access,grant in (("reader","READ"),("writer","READWRITE")):
+                name="gc-adc-"+base64.urlsafe_b64encode(bytes.fromhex(independent_scope)).decode("ascii").rstrip("=")+"-"+access
+                # Exact same CN and token account: no separate native-gRPC
+                # principal can obtain privileges with this credential.
+                cert_dir=root/"certs"
+                cert_key=cert_dir/(name+".key");cert_csr=cert_dir/(name+".csr");cert_pem=cert_dir/(name+".pem")
+                cert_ext=cert_dir/(name+".ext")
+                cert_ext.write_text("extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n",encoding="ascii")
+                subprocess.run(["openssl","req","-new","-nodes","-newkey","rsa:2048","-subj","/CN="+name,
+                    "-keyout",str(cert_key),"-out",str(cert_csr)],check=True,capture_output=True,timeout=30)
+                subprocess.run(["openssl","x509","-req","-in",str(cert_csr),"-CA",ca,"-CAkey",str(cert_dir/"ca.key"),
+                    "-CAcreateserial","-out",str(cert_pem),"-days","1","-sha256","-extfile",str(cert_ext)],
+                    check=True,capture_output=True,timeout=30)
+                cert_key.chmod(0o600)
+                ids["deployment-"+access]=(str(cert_pem),str(cert_key),"")
+                password=secrets.token_hex(32).upper()
+                auth_file=root/("deployment-"+access+"-auth.json")
+                auth_file.write_text(json.dumps({"access":access,"password":password}));auth_file.chmod(0o600)
+                credentials[access]=(name,password,auth_file)
+                admin("/v3/auth/role/add",{"name":name})
+                admin("/v3/auth/user/add",{"name":name,"password":password})
+                admin("/v3/auth/user/grant",{"user":name,"role":name})
+                for key_name,end in ((namespace,""),(namespace+"/completed/",namespace+"/completed0")):
+                    permission={"permType":grant,"key":b64(key_name)}
+                    if end:permission["range_end"]=b64(end)
+                    admin("/v3/auth/role/grant",{"name":name,"perm":permission})
+            admin("/v3/auth/enable",{})
+            auth_enabled=True
+            def privileged_snapshot():
+                return admin("/v3/kv/range",{"key":b64("/gatewaycore/"),"range_end":b64("/gatewaycore0"),
+                                            "serializable":False}).get("kvs",[])
+            assert privileged_snapshot()==before
+            configs={}
+            for access in ("reader","writer"):
+                p=root/("deployment-"+access+".json")
+                original=json.loads((writer if access=="writer" else reader).read_text())
+                original.update(scope=independent_scope,certFile=ids["deployment-"+access][0],keyFile=ids["deployment-"+access][1])
+                p.write_text(json.dumps(original));p.chmod(0o600)
+                configs[access]=p
+            shipping_source=root/"authorized-shipping.json"
+            shipping_source.write_text(json.dumps(dict(json.loads(configs["writer"].read_text()),
+                authFile=str(credentials["writer"][2]))));shipping_source.chmod(0o600)
+            deployment("authority-commission",shipping_source)
+            assert privileged_snapshot()==before,"authority import mutated the Raft fence"
+            protected_fixture=ROOT/"tests/OfflineLicensing/bin/Release/net10.0/OfflineLicensing.dll"
+            assert protected_fixture.is_file()
+            def command_for(access,operation,tx,epoch):
+                if access=="writer":
+                    return ["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH",
+                        "dotnet",str(protected_fixture),"--ci-protected-deployment-fence",operation,tx,str(epoch)]
+                return ["dotnet",str(fixture),"--deployment-authorized",str(configs[access]),
+                    str(credentials[access][2]),operation,tx,str(epoch)]
+            def authorized_call(access,operation,tx="rollout_"+"A"*24,epoch=0,ok=True):
+                result=subprocess.run(command_for(access,operation,tx,epoch),capture_output=True,text=True,timeout=90)
+                if ok:
+                    assert result.returncode==0,("authorized fencing refusal",operation,result.stderr)
+                else:
+                    assert result.returncode==1 and "Deployment authority refused:" in result.stderr,"expected fencing refusal"
+                return result.stdout.strip()
+            def denied(route,payload,access=None):
+                token=authenticate(*credentials[access][:2],access) if access else None
+                try:
+                    api(route,payload,access,token)
+                except RuntimeError as error:
+                    assert str(error) in (("etcd-http-400","etcd-http-401","etcd-http-403") if access is None else ("etcd-http-403",)),"unexpected privilege test response"
+                else:raise AssertionError("server granted an unauthorized request")
+            # Direct API checks prove actual server enforcement independently
+            # of the application's read-only flags.
+            denied("/v3/kv/range",{"key":b64(namespace)})
+            denied("/v3/kv/put",{"key":b64(namespace),"value":b64("unauthorized")},"reader")
+            denied("/v3/kv/deleterange",{"key":b64(namespace)},"reader")
+            for foreign in ("/gatewaycore/commercial-fleet/v1/"+independent_scope,namespace+"0"):
+                denied("/v3/kv/range",{"key":b64(foreign)},"writer")
+                denied("/v3/kv/put",{"key":b64(foreign),"value":b64("unauthorized")},"writer")
+            assert privileged_snapshot()==before
+            authorized_call("reader","verify")
+            authorized_call("reader","acquire",ok=False)
+
+            tx1="rollout_"+"A"*24;tx2="rollout_"+"B"*24
+            # Different processes contend for a persistent CAS fence. Keep
+            # the winner's exact epoch, simulate partition, recover and release.
+            def contender(tx):
+                result=subprocess.run(command_for("writer","acquire",tx,0),capture_output=True,text=True,timeout=90)
+                return tx,result
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                attempts=list(executor.map(contender,(tx1,tx2)))
+            assert sorted(result.returncode for _,result in attempts)==[0,1],"expected exactly one authenticated CAS winner"
+            tx,epoch=next((tx,int(result.stdout.strip())) for tx,result in attempts if result.returncode==0)
+            other=tx2 if tx==tx1 else tx1
+            authorized_call("reader","assert",tx,epoch)
+            authorized_call("reader","assert",other,epoch,ok=False)
+            authorized_call("reader","release",tx,epoch,ok=False)
+            authorized_call("writer","release",other,epoch,ok=False)
+            authorized_call("writer","release",tx,epoch+1,ok=False)
+            assert int(authorized_call("writer","recover",tx))==epoch
+            paused=[]
+            try:
+                for container in containers[-2:]:
+                    docker("pause",container);paused.append(container)
+                authorized_call("writer","acquire",other,epoch,ok=False)
+                authorized_call("writer","release",tx,epoch,ok=False)
+                authorized_call("reader","assert",tx,epoch,ok=False)
+            finally:
+                for container in reversed(paused):docker("unpause",container)
+            deadline=time.monotonic()+30
+            while True:
+                try:
+                    assert privileged_snapshot()
+                    break
+                except Exception:
+                    if time.monotonic()>=deadline:raise
+                    time.sleep(1)
+            authorized_call("reader","assert",tx,epoch)
+            assert int(authorized_call("writer","recover",tx))==epoch
+            authorized_call("writer","release",tx,epoch)
+            authorized_call("writer","release",tx,epoch) # exact receipt recovery
+            authorized_call("writer","wrong-outcome",tx,epoch,ok=False)
+            authorized_call("writer","acquire",tx,epoch,ok=False)
+            successor=int(authorized_call("writer","acquire",other,epoch))
+            assert successor>epoch
+            authorized_call("writer","release",tx,epoch) # cannot delete successor
+            authorized_call("reader","assert",other,successor)
+            authorized_call("writer","release",other,successor)
+            after=privileged_snapshot()
+            assert {row["key"] for row in after}=={b64(namespace+"/completed/"+tx),b64(namespace+"/completed/"+other)}
+            assert set(base64.b64decode(row["value"]).decode("ascii") for row in after)=={
+                tx+":"+str(epoch)+":rolled-back",other+":"+str(successor)+":rolled-back"}
+            # Misconfiguration is fail-closed even for a valid token and
+            # genuine majority. Restore only the disposable fixture grant.
+            writer_name=credentials["writer"][0]
+            extra=namespace+"0"
+            admin("/v3/auth/role/grant",{"name":writer_name,"perm":{"permType":"READ","key":b64(extra)}})
+            try:
+                deployment("authority-permission-refusal",shipping_source)
+                authorized_call("writer","verify",ok=False)
+            finally:
+                admin("/v3/auth/role/revoke",{"role":writer_name,"key":b64(extra)})
+            deployment("authority-verify",shipping_source)
+            authorized_call("writer","verify")
+            assert privileged_snapshot()==after
+            # Authentication disabled must not silently fall back to mTLS-only
+            # even with the same trusted certificate and intact protected store.
+            admin("/v3/auth/disable",{})
+            auth_enabled=False
+            authorized_call("writer","verify",ok=False)
+            authorized_call("reader","verify",ok=False)
+            assert fence_snapshot()==after
+            admin("/v3/auth/enable",{})
+            auth_enabled=True
+            authorized_call("writer","verify")
+            assert privileged_snapshot()==after
+            print("ADC_DEPLOYMENT_SCOPED_SERVER_RBAC_AND_PERSISTENT_FENCE_PASS",flush=True)
             sys.exit(0)
         if os.environ.get("GC_ADC_NATIVE_ONLY")=="true":
             # New dedicated hosted job: reuse exactly the real three-member

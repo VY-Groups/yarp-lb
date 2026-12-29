@@ -6,6 +6,36 @@ if(args.Length==1&&args[0]=="--vip-fence-contract")
 }
 if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")=="true" && args.Length>0 && args[0]=="--vip-owner")
     return await VipOwnershipCommand.Run(args);
+if(args is ["--deployment-authorized",var config,var authPath,var operation,var transaction,var minimum] &&
+   Environment.GetEnvironmentVariable("GITHUB_ACTIONS")=="true" &&
+   Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")=="github-hosted" &&
+   long.TryParse(minimum,out var requiredEpoch))
+{
+    try
+    {
+        var options=new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web)
+            {UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow};
+        var settings=System.Text.Json.JsonSerializer.Deserialize<FleetQuorum.Settings>(File.ReadAllBytes(config),options)
+            ??throw new InvalidDataException();
+        using var auth=System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(authPath));
+        var access=FleetQuorum.DeploymentAccess.Create(settings.Scope,auth.RootElement.GetProperty("access").GetString()!,
+            auth.RootElement.GetProperty("password").GetString()!);
+        using var quorum=FleetQuorum.OpenDeploymentAuthorized(settings,settings.Scope,access);
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        switch(operation)
+        {
+            case "verify":await quorum.VerifyAvailability(timeout.Token);break;
+            case "acquire":Console.WriteLine((await quorum.Acquire(transaction,requiredEpoch,timeout.Token)).Epoch);break;
+            case "assert":await quorum.Assert(transaction,requiredEpoch,timeout.Token);break;
+            case "recover":Console.WriteLine(await quorum.RecoverOwnEpoch(transaction,timeout.Token));break;
+            case "release":await quorum.Release(transaction,requiredEpoch,"rolled-back",timeout.Token);break;
+            case "wrong-outcome":await quorum.Release(transaction,requiredEpoch,"activated",timeout.Token);break;
+            default:return 2;
+        }
+        return 0;
+    }
+    catch(Exception e){Console.Error.WriteLine("Deployment authority refused: "+e.GetType().Name);return 1;}
+}
 if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" || args.Length!=4 ||
    !long.TryParse(args[3],out var epoch))return 2;
 try

@@ -234,3 +234,61 @@ regressions are not live Windows quorum or signed installation acceptance.
 Writable scope-bound fencing, signed configuration/peer proof migration,
 keyless managed runtime, signed Windows and Linux installer commissioning,
 reviewed recovery and all Redis lifecycle acceptance remain required.
+
+### Scoped authenticated independent quorum authority (next #681 increment)
+
+The earlier schema-1 read-only commissioning store stays compatible and
+cannot open a deployment writer. The new schema-2 authority store is separate:
+the permanent controller uses `deployment-identity quorum-authority-prepare`,
+`quorum-authority-import <approval-pin> <manifest-pin>` and
+`quorum-authority-verify <approval-pin> <manifest-pin>` under the same
+controller entry point. Prepare takes the approval pin. Files are staged in
+`controller/deployment-quorum-authority-import` and installed exclusively in
+`controller/deployment-quorum-authority`; do not copy files over an existing
+or interrupted store. The schema-2 manifest adds the SHA-256 digest of
+`auth.json` to the previous exact inventory. All files use the same protected
+controller directory and private-file checks, with fixed installed PEM paths.
+`auth.json` contains exactly `access` (`reader` or `writer`) and `password`
+(a separately generated 32-byte random uppercase hexadecimal secret). Generate
+and transfer it through approved private provisioning, never a process
+argument, repository, or logged command.
+
+The independent etcd administrator must enable etcd RBAC and create distinct
+users/roles. The literal account and sole role name is `gc-adc-` followed by the
+full 32-byte deployment scope encoded as unpadded base64url, then
+`-reader` or `-writer`. The client TLS certificate's entire subject must be
+the matching single CN, so native gRPC cannot authenticate an additional root
+or unrelated principal. Provision a separate certificate/key/password for each
+role. The root credential and CA signing key never belong in a GatewayCore
+store. With `K = /gatewaycore/adc-deployment/v1/<uppercase-hex-scope>`, grant
+exactly two permissions:
+
+| Role | Exact key | Receipt range (end exclusive) |
+| --- | --- | --- |
+| Reader | READ K | READ [K/completed/, K/completed0) |
+| Writer | READWRITE K | READWRITE [K/completed/, K/completed0) |
+
+Do not grant a broad scope prefix, another role, legacy/neighbor/VIP
+namespace, root access, or any other key. The HTTP gateway authenticates
+using an etcd token over pinned mTLS; the product checks the account's own
+role/permission inventory on each request and refuses missing or widened
+permissions. See the [etcd HTTP gateway authentication API](https://etcd.io/docs/v3.6/dev-guide/api_grpc_gateway/).
+The independent administrator remains trusted to protect the cluster and
+auth configuration; this does not establish protection against root-level
+etcd or CA compromise. Native etcd access controls are scoped, not an
+immutable-ledger guarantee against a compromised scoped writer.
+
+Import and verify do not acquire a fence or authorize data-plane traffic.
+The protected schema-2 writer-opening path requires the approved controller
+identity, exact manifest and readiness marker, current scoped server grants
+and a real authenticated majority before providing the persistent CAS fence
+primitives. The hosted-only test binary exercises that actual opening path,
+competing acquisitions, original-owner recovery, exact-epoch and exact-outcome
+completion, replay refusal, former-owner replay without deleting a successor,
+and actual majority loss/recovery. The disposable Raft fixture separately
+tests server denial of unauthorized reads/writes and refusal after widened
+permissions or disabled authentication. The shipping controller has **no
+mutation command** using this writer until signed deployment policy, role
+proofs and managed runtime/installer integration are implemented. The
+independent reader/writer authority is not production approval, physical HA,
+or the six-scenario license-free Redis acceptance.

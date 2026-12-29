@@ -26,6 +26,7 @@ internal sealed class FleetQuorum : IDisposable
     private readonly X509Certificate2 ca,credential;
     private readonly string key,namespaceKey;
     private readonly bool writable;
+    private readonly DeploymentAccess? deploymentAccess;
     private ECDsa? vipFenceVerifier;
     internal string Scope { get; }
     internal static string DeploymentScope(string license,string customer,string deployment)=>
@@ -72,11 +73,68 @@ internal sealed class FleetQuorum : IDisposable
             throw new InvalidDataException("Exact independent deployment quorum scope required.");
         return new FleetQuorum(settings,false,"/gatewaycore/adc-deployment/v1/");
     }
-    private FleetQuorum(Settings settings,bool writable,string keyPrefix)
+    // A separately approved etcd username/password is required in addition to
+    // mTLS: the HTTP gRPC gateway must not be treated as CN-based RBAC.
+    // This object has no public string representation containing its secret.
+    internal sealed class DeploymentAccess
+    {
+        internal string Name { get; }
+        internal string Password { get; }
+        internal bool Writable { get; }
+        private DeploymentAccess(string name,string password,bool writable)
+        {Name=name;Password=password;Writable=writable;}
+        internal static DeploymentAccess Create(string scope,string access,string password)
+        {
+            if(!Hex(scope)||access is not ("reader" or "writer")||!Hex(password))
+                throw new InvalidDataException("Exact scoped independent quorum access required.");
+            return new(DeploymentAccount(scope,access=="writer"),password,access=="writer");
+        }
+    }
+    private static string DeploymentAccount(string scope,bool writable)=>
+        "gc-adc-"+Convert.ToBase64String(Convert.FromHexString(scope)).TrimEnd('=').Replace('+','-').Replace('/','_')+
+        (writable?"-writer":"-reader");
+    internal static FleetQuorum OpenDeploymentAuthorized(Settings settings,string expectedScope,DeploymentAccess access)
+    {
+        if(!Hex(expectedScope)||settings.Scope!=expectedScope||
+            settings.VipFencePublicKeyFile is not null||settings.VipFencePublicKeySha256 is not null||
+            access.Name!=DeploymentAccount(expectedScope,access.Writable))
+            throw new InvalidDataException("Exact independent deployment authority scope required.");
+        return new FleetQuorum(settings,access.Writable,"/gatewaycore/adc-deployment/v1/",access);
+    }
+    // Strictly require a single role and its exact two permissions. The
+    // base fence and its receipt prefix are distinct; a broad prefix, root,
+    // extra role or extra key is never an equivalent least-privilege grant.
+    internal static void ValidateDeploymentPermissions(JsonElement user,JsonElement role,string scope,DeploymentAccess access)
+    {
+        if(!Hex(scope)||access.Name!=DeploymentAccount(scope,access.Writable)||
+            !user.TryGetProperty("roles",out var roles)||roles.ValueKind!=JsonValueKind.Array||
+            roles.GetArrayLength()!=1||roles[0].GetString()!=access.Name||
+            !role.TryGetProperty("perm",out var perms)||perms.ValueKind!=JsonValueKind.Array||perms.GetArrayLength()!=2)
+            throw new InvalidDataException("Exact deployment quorum role required.");
+        var prefix="/gatewaycore/adc-deployment/v1/"+scope;
+        var expected=new HashSet<(string,string)>{(Base64(prefix),""),(Base64(prefix+"/completed/"),Base64(prefix+"/completed0"))};
+        foreach(var permission in perms.EnumerateArray())
+        {
+            // Protobuf JSON omits the zero-value READ enum on some etcd versions.
+            var type=permission.TryGetProperty("permType",out var t)?t:
+                permission.TryGetProperty("perm_type",out t)?t:default;
+            var typeMatches=access.Writable?
+                type.ValueKind==JsonValueKind.String&&type.GetString()=="READWRITE"||type.ValueKind==JsonValueKind.Number&&type.GetInt32()==2:
+                type.ValueKind==JsonValueKind.Undefined||type.ValueKind==JsonValueKind.String&&type.GetString()=="READ"||
+                type.ValueKind==JsonValueKind.Number&&type.GetInt32()==0;
+            var key=permission.GetProperty("key").GetString();
+            var range=permission.TryGetProperty("range_end",out var e)?e.GetString():
+                permission.TryGetProperty("rangeEnd",out e)?e.GetString():"";
+            if(!typeMatches||key is null||range is null||!expected.Remove((key,range)))
+                throw new InvalidDataException("Unexpected deployment quorum permission.");
+        }
+        if(expected.Count!=0)throw new InvalidDataException("Missing deployment quorum permission.");
+    }
+    private FleetQuorum(Settings settings,bool writable,string keyPrefix,DeploymentAccess? deploymentAccess=null)
     {
         if(!Hex(settings.Scope) || settings.Endpoints is not {Length:3})
             throw new InvalidDataException("Require one deployment scope and exactly three pinned members.");
-        Scope=settings.Scope;this.writable=writable;cluster=Number(settings.ClusterId);
+        Scope=settings.Scope;this.writable=writable;this.deploymentAccess=deploymentAccess;cluster=Number(settings.ClusterId);
         namespaceKey=keyPrefix+Scope;
         key=Base64(namespaceKey);
         var endpoints=settings.Endpoints.Select(e=>
@@ -91,6 +149,11 @@ internal sealed class FleetQuorum : IDisposable
             throw new InvalidDataException("Duplicate quorum endpoint, identity or TLS leaf.");
         ca=X509CertificateLoader.LoadCertificateFromFile(FilePath(settings.CaFile,65536));
         using var pem=X509Certificate2.CreateFromPemFile(FilePath(settings.CertFile,65536),FilePath(settings.KeyFile,65536,true));
+        // Native gRPC can authenticate the certificate CN independently of
+        // HTTP gateway tokens. Require the same narrowly scoped account,
+        // never a second (possibly privileged) native gRPC identity.
+        if(deploymentAccess is not null&&pem.SubjectName.Name!="CN="+deploymentAccess.Name)
+        {ca.Dispose();throw new InvalidDataException("Client certificate must identify the exact scoped etcd account.");}
         // Schannel requires an OS-backed client key on Windows. UserKeySet
         // binds it to this permanent controller account without PersistKeySet;
         // Linux keeps its ephemeral key. Never export to a shared key file.
@@ -124,7 +187,27 @@ internal sealed class FleetQuorum : IDisposable
     }
     private async Task<JsonElement> Post(Peer peer,string route,object body,CancellationToken token)
     {
-        using var reply=await peer.Client.PostAsJsonAsync(new Uri(peer.Origin,route),body,token);
+        if(deploymentAccess is null)return await PostRaw(peer,route,body,null,token);
+        // Authenticate on the exact pinned member and inspect the current
+        // user's own role using its token. Authentication disabled, a missing
+        // role, widened permissions or an invalid token all fail closed.
+        // No root credential is imported, cached to disk or used here.
+        var access=deploymentAccess;
+        var auth=await PostRaw(peer,"/v3/auth/authenticate",new {name=access.Name,password=access.Password},null,token);
+        var authToken=auth.GetProperty("token").GetString();
+        if(authToken is null||authToken.Length is <1 or >2048||authToken.Any(c=>c is <(char)33 or >(char)126))
+            throw new InvalidDataException("Invalid etcd authorization token.");
+        var user=await PostRaw(peer,"/v3/auth/user/get",new {name=access.Name},authToken,token);
+        var role=await PostRaw(peer,"/v3/auth/role/get",new {role=access.Name},authToken,token);
+        ValidateDeploymentPermissions(user,role,Scope,access);
+        return await PostRaw(peer,route,body,authToken,token);
+    }
+    private async Task<JsonElement> PostRaw(Peer peer,string route,object body,string? authToken,CancellationToken token)
+    {
+        using var request=new HttpRequestMessage(HttpMethod.Post,new Uri(peer.Origin,route)){Content=JsonContent.Create(body)};
+        if(authToken is not null&&!request.Headers.TryAddWithoutValidation("Authorization",authToken))
+            throw new InvalidDataException("Invalid etcd authorization header.");
+        using var reply=await peer.Client.SendAsync(request,token);
         if((int)reply.StatusCode>=500)throw new HttpRequestException("Etcd member unavailable.");
         if(!reply.IsSuccessStatusCode)throw new InvalidDataException("Etcd request refused.");
         using var doc=JsonDocument.Parse(await reply.Content.ReadAsByteArrayAsync(token));

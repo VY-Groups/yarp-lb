@@ -87,7 +87,7 @@ def certs(folder, extra_client_subjects=()):
     return str(ca), identities
 
 
-def post(url, body, ca, certificate, key):
+def post(url, body, ca, certificate, key, token=None):
     host, port = url
     ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca)
     ctx.check_hostname = True
@@ -96,9 +96,11 @@ def post(url, body, ca, certificate, key):
     conn = http.client.HTTPSConnection(host, port, timeout=3, context=ctx)
     try:
         resource, payload = body
-        conn.request("POST", resource, json.dumps(payload).encode("ascii"),
-                     {"Content-Type": "application/json",
-                      "Accept": "application/json", "Connection": "close"})
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json", "Connection": "close"}
+        if token is not None:
+            headers["Authorization"] = token
+        conn.request("POST", resource, json.dumps(payload).encode("ascii"), headers)
         response = conn.getresponse()
         raw = response.read(65537)
         if response.status != 200:
