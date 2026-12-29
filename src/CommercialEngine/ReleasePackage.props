@@ -1,0 +1,34 @@
+<Project>
+  <PropertyGroup Condition="'$(GatewayCoreReleasePackage)' == 'true'">
+    <DefineConstants>$(DefineConstants);GATEWAYCORE_RELEASE_PACKAGE</DefineConstants>
+    <_GatewayCoreReleaseProfile Condition="'$(GatewayCoreCommercial)' == 'true'">commercial-managed-v1</_GatewayCoreReleaseProfile>
+    <_GatewayCoreReleaseProfile Condition="'$(GatewayCoreCommercial)' != 'true'">standalone-no-activation-v1</_GatewayCoreReleaseProfile>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(GatewayCoreReleasePackage)' == 'true'">
+    <!-- The existing SDK also contains the independent signed-inventory verifier.
+         Referencing it for package integrity does not enable licensing. -->
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../GatewayCore.Licensing/GatewayCore.Licensing.csproj" Condition="'$(GatewayCoreCommercial)' != 'true'" />
+    <EmbeddedResource Include="$(GatewayCoreReleaseTrustFile)" LogicalName="GatewayCore.ReleaseTrust" Condition="'$(GatewayCoreReleaseTrustFile)' != ''" />
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>GatewayCoreReleaseSourceCommit</_Parameter1>
+      <_Parameter2>$(GatewayCoreReleaseSourceCommit)</_Parameter2>
+    </AssemblyAttribute>
+    <AssemblyAttribute Include="System.Reflection.AssemblyMetadataAttribute">
+      <_Parameter1>GatewayCoreReleaseProfile</_Parameter1>
+      <_Parameter2>$(_GatewayCoreReleaseProfile)</_Parameter2>
+    </AssemblyAttribute>
+  </ItemGroup>
+  <Target Name="RequireSignedReleaseTrust" BeforeTargets="PrepareForBuild" Condition="'$(GatewayCoreReleasePackage)' == 'true'">
+    <Error Condition="'$(GatewayCoreReleaseTrustFile)' == '' Or !Exists('$(GatewayCoreReleaseTrustFile)')" Text="Release package requires independently pinned release public trust." />
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(GatewayCoreReleaseSourceCommit)', '^[0-9a-f]{40}\z')) != 'true'" Text="Release package requires an exact lowercase source commit." />
+    <Error Condition="'$(GatewayCoreCommercial)' != 'true' And '$(GatewayCoreTrustFile)' != ''" Text="License-free release packages must not supply entitlement trust." />
+  </Target>
+  <!-- Included in the signed inventory: legacy managed ADC installation
+       must refuse a standalone package instead of silently downgrading. -->
+  <Target Name="WriteStandaloneReleaseProfile" AfterTargets="Publish" Condition="'$(GatewayCoreReleasePackage)' == 'true' And '$(GatewayCoreCommercial)' != 'true'">
+    <WriteLinesToFile File="$(PublishDir)gatewaycore.standalone" Lines="standalone-no-activation-v1" Overwrite="true" Encoding="UTF-8" />
+  </Target>
+  <Target Name="RejectStandaloneMarkerInCommercialPublish" BeforeTargets="Publish" Condition="'$(GatewayCoreReleasePackage)' == 'true' And '$(GatewayCoreCommercial)' == 'true'">
+    <Error Condition="Exists('$(PublishDir)gatewaycore.standalone')" Text="Commercial publish requires a fresh output directory, not a standalone package." />
+  </Target>
+</Project>

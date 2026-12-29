@@ -287,21 +287,32 @@ try
             .Select(x => Path.GetFileName(x)).OrderBy(x => x, StringComparer.Ordinal).ToArray();
         if (!entries.SequenceEqual(new[] {"gateway", "l4"}, StringComparer.Ordinal))
             throw new InvalidDataException("Expected exactly the two signed engine directories.");
-        VerifyRole(payloadRoot, "gateway", "GatewayCoreYarp", expectedCommit ?? commit);
-        VerifyRole(payloadRoot, "l4", "L4Proxy", expectedCommit ?? commit);
+        var gatewayLegacy=VerifyRole(payloadRoot, "gateway", "GatewayCoreYarp", expectedCommit ?? commit);
+        var l4Legacy=VerifyRole(payloadRoot, "l4", "L4Proxy", expectedCommit ?? commit);
+        if(gatewayLegacy!=l4Legacy)
+            throw new ReleaseProfileException("mixed-managed-profiles");
     }
 
-    void VerifyRole(string payloadRoot, string role, string entryPoint, string expectedCommit)
+    bool VerifyRole(string payloadRoot, string role, string entryPoint, string expectedCommit)
     {
         var package = Path.Combine(payloadRoot, role);
-        verifier.Verify(package, expectedCommit);
+        verifier.Verify(package, expectedCommit, out var manifestSha256);
+        var standaloneMarker=Path.Combine(package,ReleaseIntegrityVerifier.StandaloneProfileName);
+        if(Path.Exists(standaloneMarker)||new FileInfo(standaloneMarker).LinkTarget is not null)
+            throw new ReleaseProfileException("standalone-marker");
         if (!File.Exists(Path.Combine(package, entryPoint + executable)) ||
             !File.Exists(Path.Combine(package, entryPoint + ".dll")))
             throw new InvalidDataException("Release inventory lacks the expected engine entry points.");
+        return ReleaseProfileMetadata.RequireManaged(Path.Combine(package,entryPoint+".dll"),expectedCommit,role,manifestSha256);
     }
 }
+catch (ReleaseProfileException error)
+{
+    Console.Error.WriteLine("ADC_RELEASE_PROFILE_REFUSED "+error.Reason);
+    return 78;
+}
 catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException or CryptographicException
-    or JsonException or ArgumentException or FormatException or InvalidOperationException or PlatformNotSupportedException or System.ComponentModel.Win32Exception)
+    or JsonException or ArgumentException or FormatException or BadImageFormatException or InvalidOperationException or PlatformNotSupportedException or System.ComponentModel.Win32Exception)
 {
     Console.Error.WriteLine("ADC release package verification failed: " + error.GetType().Name);
     return 78;

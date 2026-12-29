@@ -106,7 +106,6 @@ jobs:
           dotnet "$root/fixture/OfflineLicensing.dll" --ci-engine-key "$root/keys"
           dotnet build control-center/GatewayAgent/GatewayCoreGatewayAgent.csproj -c Release -o "$root/agent" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json"
           dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-key "$root/release"
-          dotnet publish tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$root/verifier"
           # CI-only previous source: an actual earlier development revision,
           # separately compiled and signed by the same disposable authority.
           # This pin is NOT a production release authorization.
@@ -124,6 +123,14 @@ jobs:
             dotnet publish "$project" -c Release -r linux-x64 --self-contained true -o "$root/upgrade-target/$row" -p:GatewayCoreCommercial=true -p:GatewayCoreTrustFile="$root/keys/trust.json" -p:GatewayCoreReleasePackage=true -p:GatewayCoreReleaseTrustFile="$root/release/release-trust.json" -p:GatewayCoreReleaseSourceCommit="$target" -p:UseAppHost=true
             dotnet "$root/fixture/OfflineLicensing.dll" --ci-release-manifest "$root/release" "$root/upgrade-target/$row" "$target"
           done
+          # Pin the exact independently built CI-only historical envelopes.
+          # The target verifier itself remains separately SHA-256 pinned.
+          gateway_pin="$(sha256sum "$root/gateway/gatewaycore.integrity" | cut -d' ' -f1)"
+          l4_pin="$(sha256sum "$root/l4/gatewaycore.integrity" | cut -d' ' -f1)"
+          dotnet publish tools/GatewayCore.ReleasePackageVerifier/GatewayCore.ReleasePackageVerifier.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -o "$root/verifier" \
+            -p:GatewayCoreLegacyManagedSourceCommit="$previous" \
+            -p:GatewayCoreLegacyManagedGatewayManifestSha256="$gateway_pin" \
+            -p:GatewayCoreLegacyManagedL4ManifestSha256="$l4_pin"
           printf '%s' "$previous" > "$root/source.commit"
           printf '%s' "$target" > "$root/upgrade-target/source.commit"
           sha256sum "$root/verifier/GatewayCore.ReleasePackageVerifier" | cut -d' ' -f1 > "$root/verifier.sha256"

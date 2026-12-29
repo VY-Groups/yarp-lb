@@ -5,8 +5,10 @@ using System.Text;
 using System.Text.Json;
 using GatewayCore.Gslb.Contracts;
 
+#if GATEWAYCORE_RELEASE_PACKAGE
+if(CommercialReleaseIntegrity.VerifyOrExit(args,out var releaseExit))return releaseExit;
+#endif
 #if GATEWAYCORE_COMMERCIAL
-if(EngineLicenseGate.VerifyReleaseOrExit(args,out var releaseExit))return releaseExit;
 if(EngineLicenseGate.Command(args,out var licenseExit))return licenseExit;
 using var engineLicense=EngineLicenseGate.Start("gslb");
 #endif
