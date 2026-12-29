@@ -28,7 +28,7 @@ def run(*args,env=None,ok=True):
 with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
     root=Path(tmp)
     root.chmod(0o700)
-    ca,ids=certs(root/"certs",("vip-successor",))
+    ca,ids=certs(root/"certs",("vip-successor","http-root"),no_cn=("http-root",))
     label=secrets.token_hex(8)
     network="gc-fleet-raft-"+label
     containers=[]
@@ -140,7 +140,7 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             root_password=secrets.token_hex(32).upper()
             auth_enabled=False
             def api(route,payload,role=None,token=None,port=None):
-                cert,key,_=ids["deployment-"+role] if role else ids["writer"]
+                cert,key,_=ids["deployment-"+role] if role else ids["http-root"]
                 return post(("127.0.0.1",port or ports[0]),(route,payload),ca,cert,key,token)
             def authenticate(name,password,certificate_role,port=None):
                 return api("/v3/auth/authenticate",{"name":name,"password":password},certificate_role,port=port)["token"]
@@ -170,13 +170,13 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             admin("/v3/auth/user/grant",{"user":"root","role":"root"})
             for access,grant in (("reader","READ"),("writer","READWRITE")):
                 name="gc-adc-"+base64.urlsafe_b64encode(bytes.fromhex(independent_scope)).decode("ascii").rstrip("=")+"-"+access
-                # Exact same CN and token account: no separate native-gRPC
-                # principal can obtain privileges with this credential.
+                # Exact scoped OU, no CN: authenticated HTTP gateway requires
+                # token authentication, not native-gRPC CN authentication.
                 cert_dir=root/"certs"
                 cert_key=cert_dir/(name+".key");cert_csr=cert_dir/(name+".csr");cert_pem=cert_dir/(name+".pem")
                 cert_ext=cert_dir/(name+".ext")
                 cert_ext.write_text("extendedKeyUsage=clientAuth\nkeyUsage=digitalSignature,keyEncipherment\n",encoding="ascii")
-                subprocess.run(["openssl","req","-new","-nodes","-newkey","rsa:2048","-subj","/CN="+name,
+                subprocess.run(["openssl","req","-new","-nodes","-newkey","rsa:2048","-subj","/OU="+name,
                     "-keyout",str(cert_key),"-out",str(cert_csr)],check=True,capture_output=True,timeout=30)
                 subprocess.run(["openssl","x509","-req","-in",str(cert_csr),"-CA",ca,"-CAkey",str(cert_dir/"ca.key"),
                     "-CAcreateserial","-out",str(cert_pem),"-days","1","-sha256","-extfile",str(cert_ext)],
@@ -196,6 +196,13 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                     admin("/v3/auth/role/grant",{"name":name,"perm":permission})
             admin("/v3/auth/enable",{})
             auth_enabled=True
+            # Assert the original nonempty-CN certificate actually produces
+            # the upstream HTTP gateway rejection before the corrected path.
+            try:
+                post(("127.0.0.1",ports[0]),("/v3/auth/authenticate",{"name":"root","password":root_password}),ca,writer_cert,writer_key)
+                raise AssertionError("Nonempty client CN unexpectedly accepted by authenticated gateway")
+            except EtcdHttpError as error:
+                assert error.status==400 and error.reason=="gateway-client-cn-rejected"
             await_auth_enabled()
             def privileged_snapshot():
                 return admin("/v3/kv/range",{"key":b64("/gatewaycore/"),"range_end":b64("/gatewaycore0"),

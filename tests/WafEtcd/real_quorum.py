@@ -44,7 +44,7 @@ def checked(args, timeout=30):
     return result.stdout.decode("utf-8", "strict").strip()
 
 
-def certs(folder, extra_client_subjects=()):
+def certs(folder, extra_client_subjects=(), no_cn=()):
     folder.mkdir(mode=0o700)
     ca = folder / "ca.pem"
     ca_key = folder / "ca.key"
@@ -72,7 +72,7 @@ def certs(folder, extra_client_subjects=()):
             ("subjectAltName=IP:127.0.0.1,DNS:" + subject + "\n" if server else ""),
             encoding="ascii")
         checked(["openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048",
-                 "-subj", "/CN=" + subject, "-keyout", str(key),
+                 "-subj", ("/OU=" if subject in no_cn else "/CN=") + subject, "-keyout", str(key),
                  "-out", str(csr)])
         checked(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca),
                  "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(crt),
@@ -93,6 +93,11 @@ class EtcdHttpError(RuntimeError):
     def __init__(self, status, raw):
         self.status = status
         self.reason = "unclassified"
+        self.grpc_code = None
+        if raw == b"CommonName of client sending a request against gateway will be ignored and not used as expected\n":
+            self.reason = "gateway-client-cn-rejected"
+            super().__init__("etcd-http-" + str(status))
+            return
         try:
             doc = json.loads(raw) if len(raw) <= 65536 else {}
             message = doc.get("message", doc.get("error"))

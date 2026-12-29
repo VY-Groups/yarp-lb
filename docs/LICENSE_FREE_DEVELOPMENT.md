@@ -256,9 +256,9 @@ argument, repository, or logged command.
 The independent etcd administrator must enable etcd RBAC and create distinct
 users/roles. The literal account and sole role name is `gc-adc-` followed by the
 full 32-byte deployment scope encoded as unpadded base64url, then
-`-reader` or `-writer`. The client TLS certificate's entire subject must be
-the matching single CN, so native gRPC cannot authenticate an additional root
-or unrelated principal. Provision a separate certificate/key/password for each
+`-reader` or `-writer`. The authenticated etcd HTTP gateway rejects a nonempty client Common Name.
+The client TLS certificate must have only the matching OU and no CN, so native
+gRPC cannot authenticate an additional principal. Provision a separate certificate/key/password for each
 role. The root credential and CA signing key never belong in a GatewayCore
 store. With `K = /gatewaycore/adc-deployment/v1/<uppercase-hex-scope>`, grant
 exactly two permissions:

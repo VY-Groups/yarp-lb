@@ -149,11 +149,11 @@ internal sealed class FleetQuorum : IDisposable
             throw new InvalidDataException("Duplicate quorum endpoint, identity or TLS leaf.");
         ca=X509CertificateLoader.LoadCertificateFromFile(FilePath(settings.CaFile,65536));
         using var pem=X509Certificate2.CreateFromPemFile(FilePath(settings.CertFile,65536),FilePath(settings.KeyFile,65536,true));
-        // Native gRPC can authenticate the certificate CN independently of
-        // HTTP gateway tokens. Require the same narrowly scoped account,
-        // never a second (possibly privileged) native gRPC identity.
-        if(deploymentAccess is not null&&pem.SubjectName.Name!="CN="+deploymentAccess.Name)
-        {ca.Dispose();throw new InvalidDataException("Client certificate must identify the exact scoped etcd account.");}
+        // etcd rejects nonempty client CNs at its authenticated HTTP gateway.
+        // A single exact OU provides scope labeling without enabling native
+        // gRPC CN authentication; server RBAC still requires a scoped token.
+        if(deploymentAccess is not null&&pem.SubjectName.Name!="OU="+deploymentAccess.Name)
+        {ca.Dispose();throw new InvalidDataException("Client certificate must have the exact scoped etcd OU and no common name.");}
         // Schannel requires an OS-backed client key on Windows. UserKeySet
         // binds it to this permanent controller account without PersistKeySet;
         // Linux keeps its ephemeral key. Never export to a shared key file.

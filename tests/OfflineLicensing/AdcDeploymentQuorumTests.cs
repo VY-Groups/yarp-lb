@@ -98,24 +98,28 @@ internal static class AdcDeploymentQuorumTests
         Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(writerUser,Element(new {perm=new[]{new {permType="READWRITE",key=Encode(baseKey)}}}),identity.Scope,access),"missing receipt permission");
         Refuse(()=>FleetQuorum.ValidateDeploymentPermissions(writerUser,Element(new {perm=new[]{new {permType="READWRITE",key=Encode(baseKey)},new {permType="READWRITE",key=Encode(baseKey)}}}),identity.Scope,access),"duplicate permissions");
 
-        // The HTTP token account and native gRPC certificate principal must
-        // be identical. Use actual disposable PEMs, not a substitute TLS client.
+        // Authenticated HTTP gateway requires no CN; native gRPC cannot use
+        // the OU as an account. Use real disposable certificate inputs.
         var tlsDir=Path.Combine(root,"tls");Directory.CreateDirectory(tlsDir);
         var certSettings=settings with {CaFile=Path.Combine(tlsDir,"ca.pem"),CertFile=Path.Combine(tlsDir,"client.pem"),KeyFile=Path.Combine(tlsDir,"client.key")};
         using(var rsa=RSA.Create(2048))
         {
             void WriteCertificate(string name)
             {
-                var request=new CertificateRequest("CN="+name,rsa,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
+                var request=new CertificateRequest(name,rsa,HashAlgorithmName.SHA256,RSASignaturePadding.Pkcs1);
                 using var cert=request.CreateSelfSigned(DateTimeOffset.UtcNow.AddMinutes(-1),DateTimeOffset.UtcNow.AddHours(1));
                 File.WriteAllText(certSettings.CaFile,cert.ExportCertificatePem());
                 File.WriteAllText(certSettings.CertFile,cert.ExportCertificatePem());
                 File.WriteAllText(certSettings.KeyFile,rsa.ExportPkcs8PrivateKeyPem());
                 if(!OperatingSystem.IsWindows())File.SetUnixFileMode(certSettings.KeyFile,UnixFileMode.UserRead|UnixFileMode.UserWrite);
             }
-            WriteCertificate("root");
+            WriteCertificate("CN=root");
             Refuse(()=>FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,access),"separate privileged certificate identity");
-            WriteCertificate(access.Name);
+            WriteCertificate("CN="+access.Name);
+            Refuse(()=>FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,access),"same-account CN refused for HTTP gateway");
+            WriteCertificate("CN=root, OU="+access.Name);
+            Refuse(()=>FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,access),"privileged CN with scoped OU refused");
+            WriteCertificate("OU="+access.Name);
             using var opened=FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,access);
             Must(opened.Scope==identity.Scope,"exact scoped certificate principal can initialize pinned authority");
             Refuse(()=>FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,reader),"writer certificate with reader token role");
