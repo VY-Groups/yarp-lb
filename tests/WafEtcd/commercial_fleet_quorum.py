@@ -329,6 +329,21 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             authorized_call("writer","verify")
             assert privileged_snapshot()==after
             print("ADC_DEPLOYMENT_SCOPED_SERVER_RBAC_AND_PERSISTENT_FENCE_PASS",flush=True)
+            # Genuine permanent controller and peer identities, independently
+            # signed disposable operation intent and protected writer opening.
+            # This tests the signed operation protocol, not a native config
+            # publication or an actual traffic activation.
+            result=subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH",
+                "dotnet",str(protected_fixture),"--ci-signed-operation-admission"],capture_output=True,text=True,timeout=150)
+            assert result.returncode==0,"signed operation admission fixture refused"
+            evidence=[line.split() for line in result.stdout.splitlines() if line.startswith("ADC_SIGNED_OPERATION_FENCE ")]
+            assert len(evidence)==1 and len(evidence[0])==3
+            _,signed_tx,signed_epoch=evidence[0]
+            observed=admin("/v3/kv/range",{"key":b64(namespace),"serializable":False}).get("kvs",[])
+            assert len(observed)==1 and observed[0]["key"]==b64(namespace)
+            assert observed[0]["value"]==b64(signed_tx) and int(observed[0]["mod_revision"])==int(signed_epoch)
+            assert [r for r in privileged_snapshot() if r["key"]!=b64(namespace)]==after
+            print("ADC_SIGNED_OPERATION_REAL_RAFT_FENCE_AND_REPLAY_REFUSAL_PASS",flush=True)
             sys.exit(0)
         if os.environ.get("GC_ADC_NATIVE_ONLY")=="true":
             # New dedicated hosted job: reuse exactly the real three-member

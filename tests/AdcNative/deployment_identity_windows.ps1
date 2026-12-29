@@ -488,6 +488,18 @@ try{
     Must (-not (Test-Path -LiteralPath $authorityInstalled)) 'Refused authority operation published installed state'
     Must (-not (Test-Path -LiteralPath $quorumInstalled)) 'Scoped authority staging mutated schema-1 store'
     Write-Host 'ADC_WINDOWS_DEPLOYMENT_AUTHORITY_STAGING_REFUSALS_VERIFIED'
+    $operationTx='rollout_'+(Random-Hex).Substring(0,24)
+    $operationStage=Join-Path $root ('controller\deployment-operation-'+$operationTx)
+    Refuse-ControllerQuorum @('operation-stage',$operationTx,('0'*64))
+    Must (-not (Test-Path -LiteralPath $operationStage)) 'Invalid signed operation approval created staging'
+    Must ((Invoke-Controller @('operation-stage',$operationTx,$pin)) -ceq 'ADC_DEPLOYMENT_OPERATION_STAGING_READY') 'Signed operation staging not created'
+    Must ((Get-Acl -LiteralPath $operationStage).AreAccessRulesProtected) 'Signed operation staging must use protected DACL'
+    Refuse-ControllerQuorum @('operation-stage',$operationTx,$pin)
+    Refuse-ControllerQuorum @('operation-prepare',$operationTx,$pin,('0'*64),('0'*64),('0'*64))
+    Refuse-ControllerQuorum @('operation-preflight',$operationTx,$pin,('0'*64),('0'*64),('0'*64))
+    Must (-not (Test-Path -LiteralPath (Join-Path $operationStage 'challenge'))) 'Refused operation issued a challenge'
+    Must (-not (Test-Path -LiteralPath (Join-Path $operationStage 'consumed'))) 'Refused operation consumed an unauthorized challenge'
+    Write-Host 'ADC_WINDOWS_SIGNED_DEPLOYMENT_OPERATION_STAGING_REFUSALS_VERIFIED'
     Must ((Invoke-Controller @('verify',$pin)) -ceq $scope) 'Controller scope changed'
     $challenge=Random-Hex
     Verify-Proof 'controller' (Invoke-Controller @('proof',$pin,$challenge)) $approval $pin $challenge

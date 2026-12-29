@@ -11,6 +11,7 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(GatewayCoreCommercial)' != 'true'">
     <Compile Remove="AdcDeploymentQuorumCommissioning.cs" />
+    <Compile Remove="AdcSignedOperationAdmission.cs" />
   </ItemGroup>
   <ItemGroup Condition="'$(GatewayCoreCommercial)' == 'true'">
     <ProjectReference Include="../src/GatewayCore.Licensing/GatewayCore.Licensing.csproj" />

@@ -12,6 +12,7 @@
     <Compile Include="../../engines/GslbHealthContracts/PrivateKeyFileSecurity.cs" Link="PrivateKeyFileSecurity.cs" />
     <Compile Include="../../engines/GslbHealthContracts/StrictJsonPropertyNames.cs" Link="StrictJsonPropertyNames.cs" />
     <Compile Include="../../control-center/AdcDeploymentQuorumCommissioning.cs" Link="AdcDeploymentQuorumCommissioning.cs" />
+    <Compile Include="../../control-center/AdcSignedOperationAdmission.cs" Link="AdcSignedOperationAdmission.cs" />
     <Compile Include="../../control-center/FleetQuorum.cs" Link="FleetQuorum.cs" />
   </ItemGroup>
 </Project>
