@@ -254,7 +254,18 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             authorized_call("reader","verify")
             authorized_call("reader","acquire",ok=False)
 
+            # Verify the exact controller store and real scoped writer alone
+            # before stressing acquisition, and prove a read-only transaction
+            # can compare the two authorized keys at the server.
+            authorized_call("writer","verify")
+            print("ADC_DEPLOYMENT_PROTECTED_WRITER_AVAILABILITY_PASS",flush=True)
             tx1="rollout_"+"A"*24;tx2="rollout_"+"B"*24
+            token=authenticate(*credentials["writer"][:2],"writer")
+            comparison=api("/v3/kv/txn",{"compare":[{"key":b64(namespace),"result":"EQUAL","target":"CREATE","create_revision":"0"},
+                {"key":b64(namespace+"/completed/"+tx1),"result":"EQUAL","target":"CREATE","create_revision":"0"}],"success":[],"failure":[]}, "writer",token)
+            assert comparison.get("succeeded") is True,"etcd scoped read-only CAS comparison refused"
+            assert privileged_snapshot()==before
+            print("ADC_DEPLOYMENT_SERVER_SCOPED_CAS_COMPARE_PASS",flush=True)
             # Different processes contend for a persistent CAS fence. Keep
             # the winner's exact epoch, simulate partition, recover and release.
             def contender(tx):
@@ -262,7 +273,17 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                 return tx,result
             with ThreadPoolExecutor(max_workers=2) as executor:
                 attempts=list(executor.map(contender,(tx1,tx2)))
-            assert sorted(result.returncode for _,result in attempts)==[0,1],"expected exactly one authenticated CAS winner"
+            if sorted(result.returncode for _,result in attempts)!=[0,1]:
+                # Safe fixture diagnostics: do not log raw subprocess output
+                # or arbitrary etcd values. Preserve the one-winner assertion.
+                import re
+                def outcome(result):
+                    detail=result.stderr.strip()
+                    return detail if re.fullmatch(r"Deployment authority refused: [A-Za-z]+ (protected-store|open-writer|quorum-operation) [a-z-]+",detail) else "unclassified"
+                owner=admin("/v3/kv/range",{"key":b64(namespace),"serializable":False}).get("kvs",[])
+                observed=("none" if not owner else "first" if len(owner)==1 and owner[0]["value"]==b64(tx1) else
+                    "second" if len(owner)==1 and owner[0]["value"]==b64(tx2) else "unexpected")
+                raise AssertionError(("expected exactly one authenticated CAS winner",[(r.returncode,outcome(r)) for _,r in attempts],observed))
             tx,epoch=next((tx,int(result.stdout.strip())) for tx,result in attempts if result.returncode==0)
             other=tx2 if tx==tx1 else tx1
             authorized_call("reader","assert",tx,epoch)
