@@ -1,4 +1,20 @@
+## Owner update — 2026-12-28: licensing deferred
+
+The owner directs license-free use until project development is complete. See
+[license-free development and acceptance](docs/LICENSE_FREE_DEVELOPMENT.md).
+This changes product entitlement policy, not the mandatory independent
+signed-package, deployment identity, credential protection, quorum, rollback,
+security review or physical #36 gates. Signed standalone packages and managed
+ADC authority migration are separate work; do not equate their acceptance.
+
 # GatewayCore — Codex handoff, verified repository snapshot
+
+## 2026-12-28 — Phase 3 merged; reconcile Phase 4 and license-free packages
+
+- Independent reviewer merged #675 into `main` at `3c0b2ba70edff5aa0e21c069b2ebb9ceffe3218d`. At reconciliation, the exact merge commit had 20 passing and eight running push workflows; do not equate merge with completed post-merge acceptance.
+- #676 now targets `main` with a history-preserving synchronization commit `c9ff9f997174190e810fcd2caa4404a088fe52b6`. Previous head had 23/23 passing workflows and its tree is unchanged. #678 remains stacked on #676 pending parent review/merge.
+- #680's previous head `68fa34f3b3eb1b615aeb1ece32ff67caa5621121` had 34/34 successful workflows. The merged Phase 3 paired Linux Redis two-version fixture must build/sign its historical pair before publishing the independently SHA-256-pinned verifier with exact source and per-role signed inventory digest pins. The same reviewed legacy-only restriction remains fail-closed; no test or protected authority gate is disabled. Run `tests/E2E/managed_release_profile.py --paired-baseline` for the exact split-capable historical CI source.
+- Historical Phase 3 duplicate PR disposition still requires independent verification. #681 license-free managed commissioning and physical #36 remain open; no production release.
 
 ## 2026-12-28 Windows Redis acceptance development (not release approval)
 

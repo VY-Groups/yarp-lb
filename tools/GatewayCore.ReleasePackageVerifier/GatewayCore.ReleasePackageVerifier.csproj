@@ -10,4 +10,20 @@
     <ProjectReference Include="../../src/GatewayCore.Licensing/GatewayCore.Licensing.csproj" />
     <Compile Include="../../engines/GslbHealthContracts/PrivateKeyFileSecurity.cs" Link="PrivateKeyFileSecurity.cs" />
   </ItemGroup>
+  <!-- Legacy compatibility is immutable verifier configuration. Independent
+       review must approve the exact signed envelopes and resulting verifier
+       digest; candidate packages cannot set these values at runtime. -->
+  <PropertyGroup Condition="'$(GatewayCoreLegacyManagedSourceCommit)' != '' Or '$(GatewayCoreLegacyManagedGatewayManifestSha256)' != '' Or '$(GatewayCoreLegacyManagedL4ManifestSha256)' != ''">
+    <_LegacyManagedApproval>true</_LegacyManagedApproval>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(_LegacyManagedApproval)' == 'true'">
+    <AssemblyMetadata Include="GatewayCoreLegacyManagedSourceCommit" Value="$(GatewayCoreLegacyManagedSourceCommit)" />
+    <AssemblyMetadata Include="GatewayCoreLegacyManagedGatewayManifestSha256" Value="$(GatewayCoreLegacyManagedGatewayManifestSha256)" />
+    <AssemblyMetadata Include="GatewayCoreLegacyManagedL4ManifestSha256" Value="$(GatewayCoreLegacyManagedL4ManifestSha256)" />
+  </ItemGroup>
+  <Target Name="RequireExactLegacyManagedApproval" BeforeTargets="PrepareForBuild" Condition="'$(_LegacyManagedApproval)' == 'true'">
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(GatewayCoreLegacyManagedSourceCommit)', '^[0-9a-f]{40}\z')) != 'true'" Text="Legacy managed approval requires an exact source commit." />
+    <Error Condition="$([System.Text.RegularExpressions.Regex]::IsMatch('$(GatewayCoreLegacyManagedGatewayManifestSha256)', '^[0-9A-Fa-f]{64}\z')) != 'true' Or $([System.Text.RegularExpressions.Regex]::IsMatch('$(GatewayCoreLegacyManagedL4ManifestSha256)', '^[0-9A-Fa-f]{64}\z')) != 'true'" Text="Legacy managed approval requires both exact signed inventory SHA-256 pins." />
+    <Error Condition="'$(GatewayCoreLegacyManagedGatewayManifestSha256)' == '$(GatewayCoreLegacyManagedL4ManifestSha256)'" Text="Legacy managed approval requires distinct role inventories." />
+  </Target>
 </Project>
