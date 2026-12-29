@@ -169,7 +169,15 @@ store and cryptographic regressions, and exercises actual Linux service
 principals. A separate Windows hosted test now exercises virtual SCM role
 identity jobs with fresh nonce receipts, refused imports, distinct role
 keys, user-scoped DPAPI refusal under the elevated controller, and
-independently verified role proofs. It uses disposable unsigned build
+independently verified role proofs. The Windows fixture also stages valid
+simultaneous legacy/identity markers, replays a successful nonce verbatim,
+and attempts a valid approval import using that same consumed nonce before
+commissioning. Each actual SCM refusal must have OS-audited application exit
+78, unchanged protected tree/ACLs and receipts, no new receipt, no role
+bind/listen audit events, and disabled/stopped service restoration. Positive
+fresh-nonce jobs and process/TCP/UDP audit witnesses prevent an unrelated
+startup failure or missing audit evidence from counting as acceptance; the
+disposable runner's initial audit policy is restored. It uses disposable unsigned build
 outputs, not a trusted installed release; production SCM orchestration,
 signed installer commissioning and the six license-free signed managed
 Redis scenarios remain separate gates.
