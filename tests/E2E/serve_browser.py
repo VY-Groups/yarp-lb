@@ -3,6 +3,7 @@
 Only accepts GitHub Actions CI, binds 127.0.0.1, never touches user state.
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -21,7 +22,11 @@ def main():
         raise SystemExit("Missing shipping binary; compile first: "+str(dll))
     with tempfile.TemporaryDirectory(prefix="gatewaycore-browser-e2e-") as td, backend() as origin:
         root=Path(td)
-        openssl_state(root,origin)
+        config_path=openssl_state(root,origin)
+        config=json.loads(config_path.read_text())
+        # Permit only the dedicated synthetic route hostname for live proxy acceptance.
+        config['AllowedHosts'] += ';app.template.example.invalid'
+        config_path.write_text(json.dumps(config,indent=2))
         with gateway(cwd,dll,root,18889) as base:
             print("BROWSER_READY "+base,flush=True)
             while True: time.sleep(1)
