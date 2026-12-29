@@ -16,6 +16,7 @@
   </ItemGroup>
   <ItemGroup Condition="'$(GatewayCoreCommercial)' == 'true'">
     <Compile Include="../../src/CommercialEngine/AdcRoleLicense.cs" Link="AdcRoleLicense.cs" />
+    <Compile Include="../../src/CommercialEngine/AdcDeploymentIdentityFiles.cs" Link="AdcDeploymentIdentityFiles.cs" />
   </ItemGroup>
   <Import Project="../../src/CommercialEngine/CommercialEngine.props" />
 </Project>

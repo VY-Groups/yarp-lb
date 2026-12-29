@@ -10,10 +10,20 @@ using System.Text.Json;
 if(CommercialReleaseIntegrity.VerifyOrExit(args,out var releaseExit))return releaseExit;
 #endif
 #if GATEWAYCORE_COMMERCIAL
+if(AdcRoleLicense.HasWindowsIdentityJob("l4"))
+{
+    try{return await AdcRoleLicense.RunWindowsIdentityJob("l4");}
+    catch(Exception ex){Console.Error.WriteLine("ADC SCM identity job refused: "+ex.GetType().Name);return 78;}
+}
 if(AdcRoleLicense.HasWindowsJob("l4"))
 {
     try{return await AdcRoleLicense.RunWindowsJob("l4");}
     catch(Exception ex){Console.Error.WriteLine("ADC SCM role job refused: "+ex.GetType().Name);return 78;}
+}
+if(args.Length>0&&args[0]=="--adc-role-identity")
+{
+    try{return AdcRoleLicense.RunDeploymentIdentity(args,"l4");}
+    catch(Exception ex){Console.Error.WriteLine("ADC role identity refused: "+ex.GetType().Name);return 78;}
 }
 if(args.Length>0&&args[0]=="--adc-role-license")
 {
@@ -34,6 +44,8 @@ var managedScope=AdcRoleLicense.RequireManagedL4(args);
 using var engineLicense=EngineLicenseGate.Start("l4");
 if(managedScope is not null&&!engineLicense.AllowsManagedScope(managedScope))
     throw new InvalidOperationException("Managed L4 licensed scope differs.");
+#else
+if(args.Length>0&&args[0]=="--adc-role-identity")return 78;
 #endif
 // Separate experimental L4 engine. Not YARP or an ASP.NET HTTP route.
 if (args.Length != 1 || !File.Exists(args[0]))

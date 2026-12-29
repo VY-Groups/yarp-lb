@@ -146,6 +146,12 @@ internal static class AdcCommercialCommissioning
     internal static int Run(string[] args)
     {
         RequireController();
+        if(args.Length>=3&&args[1]=="deployment-identity")
+        {
+            Console.WriteLine(AdcDeploymentIdentityFiles.Run(args[2..],"controller",
+                Path.Combine(Controller,"deployment-identity"),CreatePrivate,AdcHostApproval.PrivateDirectory));
+            return 0;
+        }
         switch(args)
         {
             case ["--adc-controller","prepare"]:

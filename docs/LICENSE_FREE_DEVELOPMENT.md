@@ -102,3 +102,82 @@ CI. License-free managed acceptance is a separate mandatory implementation
 and verification milestone, not a claim made by this standalone package work.
 Physical HA/capacity acceptance under #36 remains separate. No production
 deployment is authorized by this development change.
+
+### Independent deployment identity foundation (#681, first increment)
+
+The new local commissioning entry points in the experimental managed build are
+**not traffic activation commands**. They do not inspect, issue, import or
+create commercial entitlement state. Build/release profile selection and all
+existing managed runtime license checks remain unchanged until a reviewed
+end-to-end replacement is available.
+
+* Controller (fixed privileged principal):
+  `--adc-controller deployment-identity init|key-pin`.
+* Gateway and L4 on Linux (actual permanent non-root account):
+  `--adc-role-identity init|key-pin`.
+* Windows roles use a separate, controller-written read-only
+  `config/identity-job.json` under the existing virtual SCM service. Its
+  exact fields are `command`, `nonce`, `pin`, `challenge`; unset values
+  are JSON null. The nonce is 32 uppercase hexadecimal characters.
+  Only the actual permanent account may process the job. A concurrent
+  legacy license job is refused. A nonce-correlated
+  `state/identity-job-<nonce>.json` receipt records code and public output.
+  This increment does not provide a production SCM job orchestration script:
+  signed installed-package verification, exact service path checking,
+  disabled/stopped transitions and crash reconciliation must be integrated
+  before using this path outside disposable acceptance.
+
+The three independently generated P-256 keys must have distinct SPKI SHA-256
+pins. Key storage is separate from the legacy license directories. Windows
+uses user-scoped DPAPI under the actual principal; Linux requires private
+state paths and files. The fixed store is `deployment-identity` inside
+controller state, Gateway state (Windows: `state/ControlPlane`) or L4
+state. The private key is never included in a proof or copied between
+principals.
+
+The independently approved exact ASCII document has format
+`GCDI1.<deployment-id>.<node-id>.<controller-pin>.<gateway-pin>.<l4-pin>`
+(no newline). Deployment ID is a cryptographically random nonzero 32-byte
+identifier in uppercase hexadecimal and node ID is 1–64 ASCII alphanumerics,
+underscores or hyphens. An independent operator reviews the actual three
+key pins, exact node and deployment ID, then provisions the SHA-256 of the
+complete approval bytes through a separate trusted path. The deployment
+scope is the SHA-256 of ASCII `GatewayCore/ADC/deployment/v1` followed
+by a single LF character and the deployment ID; different node approvals can share one scope.
+This is an administrative deployment approval, not a licensing issuer or
+a self-approved entitlement.
+
+Stage the exact document as the private store's `approval.in`; invoke
+`import <approval-sha256>` under the same principal. It refuses a wrong
+digest, duplicate role identity, wrong local key or existing approval.
+`verify <approval-sha256>` reopens the private key and exact approval.
+`proof <approval-sha256> <challenge>` signs a domain-separated envelope
+bound to the exact approval, scope, role, challenge and P-256 public key.
+The independent verifier must already trust the approval digest and consume
+a freshly generated random 32-byte challenge only once. Proofs are not
+configuration permission, fencing, authentication sessions or a replacement
+for package signatures. Never accept the approval digest from the peer
+whose proof is being checked.
+
+An interrupted initialization/import fails closed; no automatic regeneration,
+overwrite or repair is implemented. Preserve the directory for reviewed
+recovery. Existing commercial-license state is not changed. There is no
+migration, automated protected-state backup/recovery, new managed release
+profile, quorum or runtime-health integration in this increment.
+The hosted workflow compiles both roles on Windows/Linux, runs protected
+store and cryptographic regressions, and exercises actual Linux service
+principals. A separate Windows hosted test now exercises virtual SCM role
+identity jobs with fresh nonce receipts, refused imports, distinct role
+keys, user-scoped DPAPI refusal under the elevated controller, and
+independently verified role proofs. The Windows fixture also stages valid
+simultaneous legacy/identity markers, replays a successful nonce verbatim,
+and attempts a valid approval import using that same consumed nonce before
+commissioning. Each actual SCM refusal must have OS-audited application exit
+78, unchanged protected tree/ACLs and receipts, no new receipt, no role
+bind/listen audit events, and disabled/stopped service restoration. Positive
+fresh-nonce jobs and process/TCP/UDP audit witnesses prevent an unrelated
+startup failure or missing audit evidence from counting as acceptance; the
+disposable runner's initial audit policy is restored. It uses disposable unsigned build
+outputs, not a trusted installed release; production SCM orchestration,
+signed installer commissioning and the six license-free signed managed
+Redis scenarios remain separate gates.
