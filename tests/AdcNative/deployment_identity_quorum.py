@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import stat
 import sys
 
 assert os.environ.get("GITHUB_ACTIONS") == "true"
@@ -21,7 +22,8 @@ approval = controller / "deployment-identity/approval"
 profile = "deployment-quorum-authority" if authorized else "deployment-quorum"
 staging = controller / (profile + "-import")
 installed = controller / profile
-pin_file = fixture / (profile + "-manifest.pin")
+pins = controller / "ci-approval-pins"
+pin_file = pins / (profile + "-manifest.pin")
 
 
 def digest(value):
@@ -36,6 +38,21 @@ def write_new(path, value):
         os.fsync(handle.fileno())
 
 
+def read_pin(path):
+    # Hosted CI pins are independent approval inputs, not executable fixtures.
+    assert path.parent == pins
+    directory = pins.lstat()
+    assert stat.S_ISDIR(directory.st_mode) and directory.st_uid == 0 and stat.S_IMODE(directory.st_mode) == 0o700
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as handle:
+        metadata = os.fstat(handle.fileno())
+        assert stat.S_ISREG(metadata.st_mode) and metadata.st_uid == 0 and metadata.st_nlink == 1
+        assert stat.S_IMODE(metadata.st_mode) == 0o600
+        raw = handle.read(65)
+    assert len(raw) == 64 and all(c in b"0123456789ABCDEF" for c in raw)
+    return raw.decode("ascii")
+
+
 def replace_fixture(path, value):
     # Only the disposable controller-owned staging fixture is editable.
     assert path.parent == staging
@@ -48,7 +65,8 @@ def encoded(value):
 
 
 approved = approval.read_bytes()
-approval_pin = digest(approved)
+approval_pin = read_pin(pins / "deployment-approval.pin")
+assert digest(approved) == approval_pin, "Installed controller approval differs from independently pinned input"
 parts = approved.decode("ascii").split(".")
 assert len(parts) == 6 and parts[0] == "GCDI1"
 scope = digest(("GatewayCore/ADC/deployment/v1\n" + parts[1]).encode("ascii"))
@@ -130,7 +148,7 @@ if mode == "commission":
     print("ADC_DEPLOYMENT_QUORUM_REAL_COMMISSION_PASS", flush=True)
     print("ADC_DEPLOYMENT_QUORUM_SCOPE " + scope, flush=True)
 elif mode in ("verify", "partition", "namespace-refusal", "permission-refusal"):
-    pin = pin_file.read_text()
+    pin = read_pin(pin_file)
     before = {p.name: (digest(p.read_bytes()), p.stat().st_mode, p.stat().st_mtime_ns) for p in installed.iterdir()}
     command("quorum-verify", approval_pin, pin,
             expected="ADC_DEPLOYMENT_QUORUM_VERIFIED" if mode == "verify" else None,

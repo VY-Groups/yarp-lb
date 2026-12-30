@@ -41,8 +41,7 @@ if(args is ["--ci-signed-operation-admission"])
         file.Write(bytes);file.Flush(true);
     }
     Private(controllerPath);
-    string Pin(string path)=>Encoding.ASCII.GetString(PrivateKeyFileSecurity.ReadPrivateFileBytes(
-        Path.Combine(fixture,path),"Disposable approved pin",64,requireSingleLink:true));
+    string Pin(string name)=>AdcDeploymentFixturePins.Read(controllerPath,name);
     AdcDeploymentIdentity Approved(string pin)=>AdcDeploymentIdentityFiles.RequireApprovedIdentity("controller",
         Path.Combine(controllerPath,"deployment-identity"),pin,Private);
     var operationApprovalPin=Pin("deployment-approval.pin");var manifestPin=Pin("deployment-quorum-authority-manifest.pin");
@@ -115,7 +114,7 @@ if(args is ["--ci-protected-deployment-fence",var operation,var transaction,var 
     if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
         Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||!long.TryParse(minimum,out var epoch))
         throw new InvalidOperationException("Disposable hosted controller fence fixture only.");
-    const string controllerPath="/var/lib/gatewaycore-adc/controller",fixture="/opt/gatewaycore-identity-ci";
+    const string controllerPath="/var/lib/gatewaycore-adc/controller";
     var phase="protected-store";
     try
     {
@@ -126,14 +125,15 @@ if(args is ["--ci-protected-deployment-fence",var operation,var transaction,var 
             return PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(dir,name),"Disposable controller authority",max,requireSingleLink:true);
         }
         Private(controllerPath);
-        string Pin(string path)=>Encoding.ASCII.GetString(PrivateKeyFileSecurity.ReadPrivateFileBytes(
-            Path.Combine(fixture,path),"Disposable approved pin",64,requireSingleLink:true));
+        string Pin(string name)=>AdcDeploymentFixturePins.Read(controllerPath,name);
         var commissioning=new AdcDeploymentQuorumCommissioning(controllerPath,
             pin=>AdcDeploymentIdentityFiles.RequireApprovedIdentity("controller",Path.Combine(controllerPath,"deployment-identity"),pin,Private),
             _=>throw new InvalidOperationException("Fixture must not create protected state."),Read,
             (_,_,_)=>throw new InvalidOperationException("Fixture must not write protected state."),true);
         using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        phase="approval-pin";
         var approvedPin=Pin("deployment-approval.pin");
+        phase="manifest-pin";
         var manifestPin=Pin("deployment-quorum-authority-manifest.pin");
         phase="open-writer";
         using var quorum=await commissioning.OpenWritable(approvedPin,manifestPin,timeout.Token);
