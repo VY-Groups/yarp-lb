@@ -3,6 +3,10 @@ on:
   pull_request:
     paths:
       - 'control-center/AdcCommercialCommissioning.cs'
+      - 'control-center/AdcDeploymentQuorumCommissioning.cs'
+      - 'control-center/FleetQuorum.cs'
+      - 'tests/WafEtcd/commercial_fleet_quorum.py'
+      - 'tests/AdcNative/deployment_identity_quorum.py'
       - 'control-center/Program.cs'
       - 'control-center/GatewayCoreYarp.csproj'
       - 'engines/L4/**'
@@ -18,6 +22,10 @@ on:
     branches: [main]
     paths:
       - 'control-center/AdcCommercialCommissioning.cs'
+      - 'control-center/AdcDeploymentQuorumCommissioning.cs'
+      - 'control-center/FleetQuorum.cs'
+      - 'tests/WafEtcd/commercial_fleet_quorum.py'
+      - 'tests/AdcNative/deployment_identity_quorum.py'
       - 'control-center/Program.cs'
       - 'control-center/GatewayCoreYarp.csproj'
       - 'engines/L4/**'
@@ -64,6 +72,18 @@ jobs:
           sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH bash tests/AdcNative/deployment_identity_linux.sh \
             "$RUNNER_TEMP/adc-identity-gateway" "$RUNNER_TEMP/adc-identity-l4" \
             "$GITHUB_WORKSPACE/tests/OfflineLicensing/bin/Release/net10.0/OfflineLicensing.dll"
+      - name: Commission read-only independent deployment quorum against real Raft
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          ETCD_IMAGE: quay.io/coreos/etcd@sha256:a9c7cc12156f4b26ca41f0b57ba5b76c45037ff6c1e47ea3d68cb7908d48a965
+          GC_ADC_IDENTITY_QUORUM_ONLY: 'true'
+        run: |
+          set -euo pipefail
+          dotnet build tests/FleetQuorumAcceptance/FleetQuorumAcceptance.csproj -c Release
+          export GC_FLEET_QUORUM_DLL="$GITHUB_WORKSPACE/tests/FleetQuorumAcceptance/bin/Release/net10.0/FleetQuorumAcceptance.dll"
+          docker pull "$ETCD_IMAGE"
+          python3 tests/WafEtcd/commercial_fleet_quorum.py
       - name: Exercise real Windows virtual SCM principals without a license store
         if: runner.os == 'Windows'
         shell: powershell

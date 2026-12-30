@@ -305,6 +305,7 @@ Reject(() => verifier.Verify(Sign(Changed("deploymentId", "other-deployment")), 
 
 FleetProofAcceptance.Run();
 AdcDeploymentIdentityTests.Run();
+AdcDeploymentQuorumTests.Run();
 var directory = Path.Combine(Path.GetTempPath(), "gc-license-" + Guid.NewGuid().ToString("N"));
 var directory2 = directory + "-second";
 try

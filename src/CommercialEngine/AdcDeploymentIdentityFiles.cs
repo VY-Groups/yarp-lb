@@ -53,6 +53,21 @@ internal static class AdcDeploymentIdentityFiles
         return "ADC_DEPLOYMENT_SCOPE " + identity.Scope;
     }
 
+    // Reopen the permanent principal's approved identity for a new
+    // controller operation. Nothing here opens the legacy license store.
+    internal static AdcDeploymentIdentity RequireApprovedIdentity(string role, string directory,
+        string expectedSha256, Action<string> validatePrivate)
+    {
+        validatePrivate(directory);
+        using var key = Open(PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(directory, "identity.key"),
+            "ADC deployment identity", 16384, requireSingleLink: true));
+        var bytes = PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(directory, "approval"),
+            "ADC deployment approval", AdcDeploymentIdentity.MaxApprovalBytes, requireSingleLink: true);
+        var identity = AdcDeploymentIdentity.VerifyApproval(bytes, expectedSha256);
+        identity.RequireRole(role, key);
+        return identity;
+    }
+
     private static ECDsa Open(byte[] protectedKey)
     {
         try { return AdcDeploymentIdentity.OpenProtectedKey(protectedKey); }

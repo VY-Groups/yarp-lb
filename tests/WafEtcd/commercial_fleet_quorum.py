@@ -73,6 +73,61 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
             p.write_text(json.dumps(doc));p.chmod(0o600)
             return p
         writer=config("writer");reader=config("reader")
+        if os.environ.get("GC_ADC_IDENTITY_QUORUM_ONLY")=="true":
+            # Disposable independent identity fixture left by the hosted
+            # role test. Use exactly the same real pinned mTLS members.
+            def fence_snapshot():
+                result=post(("127.0.0.1",ports[0]),("/v3/kv/range",{
+                    "key":base64.b64encode(b"/gatewaycore/").decode(),
+                    "range_end":base64.b64encode(b"/gatewaycore0").decode(),
+                    "serializable":False}),ca,writer_cert,writer_key)
+                return result.get("kvs",[])
+            def deployment(mode):
+                r=subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH",
+                    sys.executable,str(ROOT/"tests/AdcNative/deployment_identity_quorum.py"),mode,str(writer)],
+                    check=True,timeout=180,text=True,capture_output=True)
+                print(r.stdout,flush=True)
+                return r.stdout
+            before=fence_snapshot()
+            evidence=deployment("commission")
+            assert fence_snapshot()==before,"independent identity commissioning changed Raft state"
+            scopes=[line.split(" ")[1] for line in evidence.splitlines() if line.startswith("ADC_DEPLOYMENT_QUORUM_SCOPE ")]
+            assert len(scopes)==1 and len(scopes[0])==64 and all(c in "0123456789ABCDEF" for c in scopes[0])
+            # A malformed record in the legacy namespace must not affect the
+            # new controller; the same record in its exact deployment namespace
+            # must cause a refusal. Both one-shot records are fixture-owned.
+            def inject_and_check(prefix,mode):
+                key=base64.b64encode((prefix+scopes[0]).encode()).decode()
+                assert not post(("127.0.0.1",ports[0]),("/v3/kv/range",{"key":key,"serializable":False}),ca,writer_cert,writer_key).get("kvs")
+                post(("127.0.0.1",ports[0]),("/v3/kv/put",{"key":key,"value":base64.b64encode(b"\x00").decode()}),ca,writer_cert,writer_key)
+                try:
+                    deployment(mode)
+                finally:
+                    post(("127.0.0.1",ports[0]),("/v3/kv/deleterange",{"key":key}),ca,writer_cert,writer_key)
+                assert fence_snapshot()==before,"unexpected Raft state after isolated namespace probe"
+            inject_and_check("/gatewaycore/commercial-fleet/v1/","verify")
+            inject_and_check("/gatewaycore/adc-deployment/v1/","namespace-refusal")
+            deployment("verify")
+            print("ADC_DEPLOYMENT_QUORUM_NAMESPACE_ISOLATION_PASS",flush=True)
+            paused=[]
+            try:
+                for container in containers[-2:]:
+                    docker("pause",container);paused.append(container)
+                deployment("partition")
+            finally:
+                for container in reversed(paused):docker("unpause",container)
+            deadline=time.monotonic()+30
+            while True:
+                try:
+                    assert fence_snapshot()==before
+                    break
+                except Exception:
+                    if time.monotonic()>=deadline:raise
+                    time.sleep(1)
+            deployment("verify")
+            assert fence_snapshot()==before,"independent read-only quorum verification changed Raft state"
+            print("ADC_DEPLOYMENT_IDENTITY_REAL_RAFT_PARTITION_REFUSAL_PASS",flush=True)
+            sys.exit(0)
         if os.environ.get("GC_ADC_NATIVE_ONLY")=="true":
             # New dedicated hosted job: reuse exactly the real three-member
             # pinned mTLS cluster, but dispatch actual licensed services and

@@ -9,6 +9,9 @@
     <DefineConstants>$(DefineConstants);GATEWAYCORE_COMMERCIAL</DefineConstants>
     <WarningsAsErrors>$(WarningsAsErrors);ASP0016</WarningsAsErrors>
   </PropertyGroup>
+  <ItemGroup Condition="'$(GatewayCoreCommercial)' != 'true'">
+    <Compile Remove="AdcDeploymentQuorumCommissioning.cs" />
+  </ItemGroup>
   <ItemGroup Condition="'$(GatewayCoreCommercial)' == 'true'">
     <ProjectReference Include="../src/GatewayCore.Licensing/GatewayCore.Licensing.csproj" />
     <Compile Include="../src/CommercialEngine/AdcRoleLicense.cs" Link="AdcRoleLicense.cs" />
