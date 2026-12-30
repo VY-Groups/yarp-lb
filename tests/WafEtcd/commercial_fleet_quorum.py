@@ -279,7 +279,7 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                 import re
                 def outcome(result):
                     detail=result.stderr.strip()
-                    return detail if re.fullmatch(r"Deployment authority refused: [A-Za-z]+ (protected-store|open-writer|quorum-operation) [a-z-]+",detail) else "unclassified"
+                    return detail if re.fullmatch(r"Deployment authority refused: [A-Za-z]+ (protected-store|approval-pin|manifest-pin|open-writer|quorum-operation) [a-z-]+",detail) else "unclassified"
                 owner=admin("/v3/kv/range",{"key":b64(namespace),"serializable":False}).get("kvs",[])
                 observed=("none" if not owner else "first" if len(owner)==1 and owner[0]["value"]==b64(tx1) else
                     "second" if len(owner)==1 and owner[0]["value"]==b64(tx2) else "unexpected")

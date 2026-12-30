@@ -125,6 +125,50 @@ internal static class AdcDeploymentQuorumTests
             Refuse(()=>FleetQuorum.OpenDeploymentAuthorized(certSettings,identity.Scope,reader),"writer certificate with reader token role");
         }
 
+        // Regression for the actual hosted pin reader: private state is
+        // accepted, but an executable directory or unsafe parent isn't.
+        if(OperatingSystem.IsLinux())
+        {
+            var privateRoot=Path.Combine(root,"controller");
+            var pinDir=Path.Combine(privateRoot,AdcDeploymentFixturePins.DirectoryName);
+            var mode=UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute;
+            Directory.CreateDirectory(privateRoot,mode);
+            Directory.CreateDirectory(pinDir,mode);
+            const string file="deployment-approval.pin";
+            var pinPath=Path.Combine(pinDir,file);
+            var exact=Pin();
+            void WritePin(string value)
+            {
+                if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
+                using var f=new FileStream(pinPath,new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,
+                    UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite});
+                f.Write(Encoding.ASCII.GetBytes(value));
+            }
+            WritePin(exact);
+            Must(AdcDeploymentFixturePins.Read(privateRoot,file)==exact,"private controller approval pin reopens exactly");
+            File.SetUnixFileMode(pinDir,mode|UnixFileMode.GroupRead|UnixFileMode.GroupExecute);
+            Refuse(()=>AdcDeploymentFixturePins.Read(privateRoot,file),"approval pin under shared directory");
+            File.SetUnixFileMode(pinDir,mode);
+            File.SetUnixFileMode(privateRoot,mode|UnixFileMode.GroupWrite);
+            Refuse(()=>AdcDeploymentFixturePins.Read(privateRoot,file),"approval pin under group-writable controller");
+            File.SetUnixFileMode(privateRoot,mode);
+            File.Delete(pinPath);
+            WritePin(exact+"\n");
+            Refuse(()=>AdcDeploymentFixturePins.Read(privateRoot,file),"approval pin with trailing bytes");
+            File.Delete(pinPath);
+            WritePin(new string('a',64));
+            Refuse(()=>AdcDeploymentFixturePins.Read(privateRoot,file),"noncanonical approval pin");
+            File.Delete(pinPath);
+            var target=Path.Combine(pinDir,"target");
+            File.WriteAllText(target,exact);
+            File.SetUnixFileMode(target,UnixFileMode.UserRead|UnixFileMode.UserWrite);
+            File.CreateSymbolicLink(pinPath,target);
+            Refuse(()=>AdcDeploymentFixturePins.Read(privateRoot,file),"symlinked approval pin");
+            File.Delete(pinPath);
+            File.Delete(target);
+            Directory.Delete(privateRoot,true);
+        }
+
         // The durable controller path uses real files; no network fixture or
         // substitute successful quorum is provided. Invalid inputs must fail
         // before publication; an incomplete state must never allow retry.
