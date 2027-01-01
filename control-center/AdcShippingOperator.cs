@@ -180,7 +180,7 @@ internal static class AdcShippingOperator
                     var status="unknown";
                     DateTimeOffset? observed=null;
                     if(backend["DrainNewConnections"]?.GetValue<bool>()==true)status="draining";
-                    else if(protocol=="UDP"&&listener["UdpProbePayload"] is null)status="not-configured";
+                    else if(protocol=="UDP"&&listener["UdpProbePayload"] is null&&listener["UdpDnsProbe"] is null)status="not-configured";
                     else if(row.Status is "healthy" or "unhealthy"&&row.ObservedUtc is { } at&&
                         at<=report.PublishedUtc&&at.UtcDateTime.Ticks>=l.StartUtcTicks&&
                         at>=now.AddSeconds(-Math.Clamp(interval*3+5,8,185)))
