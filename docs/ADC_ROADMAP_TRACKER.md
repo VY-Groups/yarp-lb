@@ -166,3 +166,23 @@ observed status, not the probe query or response contents.
 This is a native monitor increment, not a unified reusable L4/L7 profile
 lifecycle. Exact-head Windows/Linux and browser CI plus independent review
 are required. No signed rollout, production or physical HA acceptance claim.
+
+### Phase 4 — native TCP application response monitoring (candidate)
+
+A TCP listener can opt into a bounded raw-byte request and expected response
+prefix with `TcpApplicationProbe`. The signed schema and startup validate
+canonical Base64, 512-byte limits, protocol, and incompatibility with PROXY
+v1. A server-first banner may use an empty request. The 500 ms combined
+connect/write/read deadline does not treat a successful connect or partial
+response as application readiness. The prefix may span multiple TCP reads.
+New streams require fresh successful evidence; the engine rechecks before
+and after connecting upstream and never replays or drops an established
+stream merely because a probe fails. Legacy connect-only listeners keep their
+previous fallback behavior. Probe bytes are not included in health evidence.
+The candidate editor supports save/load and remains validation-only.
+
+Real-socket tests cover wrong, fragmented, partial and delayed responses,
+new-flow refusal, established-flow preservation and recovery. This does not
+implement HTTP-aware status/body matching, TLS probes, a unified cross-engine
+profile registry or deployment. Hosted exact-head CI and independent review
+remain required.

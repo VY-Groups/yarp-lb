@@ -58,7 +58,11 @@ using var stop = new CancellationTokenSource();
 await using var windowsService = await WindowsL4ServiceHost.StartIfServiceAsync(stop);
 var configurationBytes = File.ReadAllBytes(args[0]);
 using var configurationReader = new StreamReader(new MemoryStream(configurationBytes), detectEncodingFromByteOrderMarks: true);
-var config = JsonSerializer.Deserialize<L4Config>(configurationReader.ReadToEnd(), new JsonSerializerOptions
+var configurationText = configurationReader.ReadToEnd();
+using (var parsedConfiguration = JsonDocument.Parse(configurationText))
+    if (!L4TcpApplicationMonitor.HasCanonicalProperties(parsedConfiguration.RootElement))
+        throw new InvalidDataException("Invalid TCP application probe property.");
+var config = JsonSerializer.Deserialize<L4Config>(configurationText, new JsonSerializerOptions
 {
     PropertyNameCaseInsensitive = true
 }) ?? throw new InvalidDataException("Missing L4 config");
@@ -89,6 +93,11 @@ foreach (var listener in listeners)
             !IPAddress.TryParse(b.Host, out var ip) ||
             ip.AddressFamily != AddressFamily.InterNetwork))
         throw new InvalidDataException($"Invalid listener {listener.Name}; addresses must be IPv4 literals and public binds require explicit opt-in.");
+    if (listener.HasTcpApplicationProbe &&
+        (!config.Tcp.Contains(listener) || listener.SendProxyProtocolV1 ||
+         listener.UdpProbePayload is not null || listener.UdpProbeExpectedResponse is not null ||
+         !L4TcpApplicationMonitor.TryCreate(listener.TcpApplicationProbe, out _)))
+        throw new InvalidDataException("Invalid or conflicting TCP application probe.");
     if (listener.UdpDnsProbe is not null &&
         (!config.Udp.Contains(listener) || listener.UdpProbePayload is not null ||
          listener.UdpProbeExpectedResponse is not null || !L4DnsMonitor.TryCreate(listener.UdpDnsProbe, out _)))
@@ -216,7 +225,7 @@ async Task RunTcp(L4Listener cfg, TcpListener listener, CancellationToken token)
     int admitted = 0;
     long rejected = 0;
     var targets = cfg.Backends.Select(b => new TcpTarget(b)
-        { Healthy = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
+        { Healthy = cfg.HasTcpApplicationProbe || sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
     async Task ForwardAdmitted(TcpClient client, long chosen)
     {
         try { await ProxyTcp(client, cfg, targets, chosen, token, forceTcpStop.Token); }
@@ -266,6 +275,7 @@ async Task RunTcp(L4Listener cfg, TcpListener listener, CancellationToken token)
 }
 async Task ProbeTcpTargets(L4Listener cfg, TcpTarget[] targets, CancellationToken token)
 {
+    L4TcpApplicationMonitor.TryCreate(cfg.TcpApplicationProbe, out var application);
     try
     {
         while (!token.IsCancellationRequested)
@@ -281,9 +291,15 @@ async Task ProbeTcpTargets(L4Listener cfg, TcpTarget[] targets, CancellationToke
                 try
                 {
                     await client.ConnectAsync(IPAddress.Parse(target.Backend.Host), target.Backend.Port, timeout.Token);
-                    healthy = timeout.IsCancellationRequested ? 0 : 1;
+                    if (application is null)
+                        healthy = timeout.IsCancellationRequested ? 0 : 1;
+                    else
+                        healthy = await application.MatchAsync(client.GetStream(), timeout.Token) && !timeout.IsCancellationRequested ? 1 : 0;
                 }
-                catch (Exception e) when (e is SocketException or OperationCanceledException) { }
+                catch (Exception e) when (e is SocketException or IOException or OperationCanceledException) { }
+                if (application is not null)
+                    Interlocked.Exchange(ref target.ApplicationHealthyUntil, healthy == 1 && !token.IsCancellationRequested
+                        ? L4TcpApplicationMonitor.ValidUntil(Environment.TickCount64, cfg.ProbeIntervalSeconds, targets.Length) : 0);
                 if (L4LatencySample.Uses(cfg.BalancingPolicy))
                     target.Latency.Record(healthy == 1 && !timeout.IsCancellationRequested
                         ? Stopwatch.GetElapsedTime(probeStarted).TotalMilliseconds : null,
@@ -291,7 +307,7 @@ async Task ProbeTcpTargets(L4Listener cfg, TcpTarget[] targets, CancellationToke
                 if (!token.IsCancellationRequested)
                     health?.Observe("TCP", cfg.Name, Array.IndexOf(targets, target), healthy == 1);
                 var previous = Interlocked.Exchange(ref target.Healthy, healthy);
-                if ((cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy)) && previous != healthy)
+                if ((cfg.HasTcpApplicationProbe || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy)) && previous != healthy)
                     Console.WriteLine($"L4_TCP_HEALTH {cfg.Name} {target.Backend.Host}:{target.Backend.Port} healthy={healthy == 1}");
             }
             await Task.Delay(TimeSpan.FromSeconds(cfg.ProbeIntervalSeconds), token);
@@ -299,6 +315,10 @@ async Task ProbeTcpTargets(L4Listener cfg, TcpTarget[] targets, CancellationToke
     }
     catch (OperationCanceledException) when (token.IsCancellationRequested) { }
 }
+static bool TcpHealthy(L4Listener cfg, TcpTarget target) => cfg.HasTcpApplicationProbe
+    ? Volatile.Read(ref target.ApplicationHealthyUntil) > Environment.TickCount64
+    : Volatile.Read(ref target.Healthy) == 1;
+
 async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, long chosen,
     CancellationToken stopToken, CancellationToken forceToken)
 {
@@ -313,11 +333,11 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
         // attempt configured non-draining backends rather than creating a probe-only outage.
         var available = targets.Where(t => !t.Backend.DrainNewConnections).ToArray();
         if (available.Length == 0) return;
-        var healthy = available.Where(t => Volatile.Read(ref t.Healthy) == 1).ToArray();
+        var healthy = available.Where(t => TcpHealthy(cfg, t)).ToArray();
         // PrimaryBackup is deliberately strict: an unverified or all-down
         // priority pool cannot bypass health admission. Other policies retain
         // their existing availability-first fallback.
-        var candidates = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? healthy :
+        var candidates = cfg.HasTcpApplicationProbe || sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? healthy :
             healthy.Length > 0 ? healthy : available;
         candidates=candidates.Where(t=>L4FlowCapacity.HasCapacity(ref t.ActiveConnections,t.Backend.MaxActiveFlows)).ToArray();
         if (candidates.Length == 0) return;
@@ -347,7 +367,8 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
             if(!engineLicense.Allows("l4"))return;
 #endif
             var selected = ordered[i];
-            if (sharedPersistence?.Applies(cfg) == true && Volatile.Read(ref selected.Healthy) != 1) return;
+            if (sharedPersistence?.Applies(cfg) == true && !TcpHealthy(cfg, selected)) return;
+            if (cfg.HasTcpApplicationProbe && !TcpHealthy(cfg, selected)) continue;
             if (L4LatencySample.Uses(cfg.BalancingPolicy) &&
                 !selected.Latency.TryScore(Environment.TickCount64, cfg.ProbeIntervalSeconds, cfg.SlowStartSeconds,
                     selected.Backend.Weight, Volatile.Read(ref selected.ActiveConnections),
@@ -363,6 +384,9 @@ async Task ProxyTcp(TcpClient downstream, L4Listener cfg, TcpTarget[] targets, l
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(stopToken);
                 timeout.CancelAfter(TimeSpan.FromSeconds(2));
                 await next.ConnectAsync(IPAddress.Parse(target.Host), target.Port, timeout.Token);
+                // The health snapshot may expire or be revoked while connecting.
+                // No downstream application bytes have been copied yet.
+                if (cfg.HasTcpApplicationProbe && !TcpHealthy(cfg, selected)) continue;
                 upstream = next; break;
             }
             catch (Exception ex) when (ex is SocketException or OperationCanceledException) { }
@@ -691,6 +715,9 @@ sealed record L4Listener(string Name, string ListenHost, int ListenPort, L4Backe
     public int TcpIdleTimeoutSeconds { get; init; } = 300;
     public int UdpIdleTimeoutSeconds { get; init; } = 30;
     public int ProbeIntervalSeconds { get; init; } = 2;
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public JsonElement TcpApplicationProbe { get; init; }
+    internal bool HasTcpApplicationProbe => TcpApplicationProbe.ValueKind != JsonValueKind.Undefined;
     public JsonObject? UdpDnsProbe { get; init; }
     public string? UdpProbePayload { get; init; }
     public string? UdpProbeExpectedResponse { get; init; }
@@ -704,7 +731,7 @@ sealed record L4Backend(string Host, int Port)
     public int MaxActiveFlows { get; init; }
     public bool DrainNewConnections { get; init; }
 }
-// Diagnostic only. The availability-first forwarding policy is unchanged.
+// Diagnostic only. Probe evidence does not itself authorize forwarding.
 // A heartbeat is not a new probe result; every result has its own timestamp.
 sealed class L4ProbeEvidence
 {
@@ -808,7 +835,8 @@ sealed class TcpTarget
     public L4Backend Backend { get; }
     public int ActiveConnections;
     public L4LatencySample Latency { get; } = new();
-    public int Healthy = 1; // unknown until first probe; connect-time fallback still applies
+    public int Healthy = 1; // Legacy connect-time fallback; application probes use their own freshness deadline.
+    public long ApplicationHealthyUntil;
 }
 sealed class UdpTarget
 {

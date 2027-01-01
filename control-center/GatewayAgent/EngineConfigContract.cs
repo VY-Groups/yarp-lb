@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 
@@ -241,6 +242,18 @@ public static class EngineConfigContract
             // the new protocol field to escape the signed validation path.
             if (listener.Any(p => p.Key != "UdpDnsProbe" && p.Key.Equals("UdpDnsProbe", StringComparison.OrdinalIgnoreCase)))
                 return false;
+            if (listener.Any(p => p.Key != L4TcpApplicationMonitor.Key &&
+                    p.Key.Equals(L4TcpApplicationMonitor.Key, StringComparison.OrdinalIgnoreCase))) return false;
+            if (listener.TryGetPropertyValue(L4TcpApplicationMonitor.Key, out var tcpProbe) &&
+                (!ReferenceEquals(section, tcp) ||
+                 listener.Any(p => p.Key != "ProbeIntervalSeconds" &&
+                     p.Key.Equals("ProbeIntervalSeconds", StringComparison.OrdinalIgnoreCase)) ||
+                 (listener.TryGetPropertyValue("ProbeIntervalSeconds", out var appInterval) && !Num(appInterval,1,60)) ||
+                 listener.Any(p => p.Key.Equals("SendProxyProtocolV1", StringComparison.OrdinalIgnoreCase) &&
+                     (p.Key != "SendProxyProtocolV1" || p.Value is not JsonValue flag || !flag.TryGetValue<bool>(out var proxy) || proxy)) ||
+                 listener.Any(p => p.Key.Equals("UdpProbePayload", StringComparison.OrdinalIgnoreCase) ||
+                     p.Key.Equals("UdpProbeExpectedResponse", StringComparison.OrdinalIgnoreCase)) ||
+                 !L4TcpApplicationMonitor.TryCreate(JsonSerializer.SerializeToElement(tcpProbe), out _))) return false;
             var hasDns = listener.TryGetPropertyValue("UdpDnsProbe", out var dnsProbe);
             if (hasDns && (!ReferenceEquals(section, udp) ||
                 listener.Any(p => p.Key.Equals("UdpProbePayload", StringComparison.OrdinalIgnoreCase) ||

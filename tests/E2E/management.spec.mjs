@@ -272,7 +272,16 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await page.locator('#native-policy').selectOption('SourceIpHash');
     await page.locator('#native-shared-required').check();
     await page.locator('#native-backends').fill(JSON.stringify([{Host:'127.0.0.1',Port:19003,Weight:2,MaxActiveFlows:5}]));
+    await page.locator('#native-tcp-probe-request').fill('UElORw0K');
     await page.locator('#native-engine-save').click();
+    await expect(page.locator('#listener-candidate-result')).toContainText('requires an expected response prefix');
+    await page.locator('#native-tcp-probe-prefix').fill('UE9ORw0K');
+    await page.locator('#native-engine-save').click();
+    expect(JSON.parse(await page.locator('#native-engine-candidate').inputValue()).Tcp[0].TcpApplicationProbe)
+        .toEqual({RequestBase64:'UElORw0K',ExpectedPrefixBase64:'UE9ORw0K'});
+    await page.locator('#native-tcp-probe-prefix').fill('');
+    await page.locator('#native-engine-load').click();
+    await expect(page.locator('#native-tcp-probe-prefix')).toHaveValue('UE9ORw0K');
     expect(JSON.parse(await page.locator('#native-engine-candidate').inputValue()).Tcp[0].BalancingPolicy).toBe('SourceIpHash');
     expect(JSON.parse(await page.locator('#native-engine-candidate').inputValue()).Tcp[0].RequireSharedPersistence).toBe(true);
     await page.locator('#confirm').click();
