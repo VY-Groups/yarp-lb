@@ -1602,6 +1602,16 @@ with tempfile.TemporaryDirectory(prefix="adc-native-dual-",dir=fixture_parent) a
                 linked[0]["l7PassiveHealth"] not in ("Healthy","Unhealthy","Unknown")):
                 raise RuntimeError("Cross-engine health join failed to bind shared endpoint and actual YARP health")
             runtime=admin_call("GET","/admin/api/runtime/destinations")
+            actual_members={(c["clusterId"],d["destinationId"]) for c in runtime["clusters"] for d in c["destinations"]}
+            projected_members={(d["clusterId"],d["destinationId"]):d for d in view["l7Members"]}
+            if (set(projected_members)!=actual_members or len(view["l7Members"])!=len(actual_members) or
+                not view["l7ObservedUtc"] or any(d["activeHealth"] not in ("Healthy","Unhealthy","Unknown") or
+                    d["passiveHealth"] not in ("Healthy","Unhealthy","Unknown") for d in projected_members.values())):
+                raise RuntimeError("Unified health inventory differs from actual local runtime")
+            joined=projected_members[(linked[0]["clusterId"],linked[0]["destinationId"])]
+            if (joined["activeHealth"]!=linked[0]["l7ActiveHealth"] or
+                joined["passiveHealth"]!=linked[0]["l7PassiveHealth"]):
+                raise RuntimeError("Shared member and unified L7 snapshot disagree")
             live=next(d for c in runtime["clusters"] if c["clusterId"]==linked[0]["clusterId"]
                       for d in c["destinations"] if d["destinationId"]==linked[0]["destinationId"])
             if linked[0]["l7ActiveHealth"]!=live["activeHealth"] or linked[0]["l7PassiveHealth"]!=live["passiveHealth"]:
