@@ -4,6 +4,8 @@ on:
     paths:
       - 'control-center/AdcCommercialCommissioning.cs'
       - 'control-center/AdcDeploymentQuorumCommissioning.cs'
+      - 'control-center/AdcSignedOperationAdmission.cs'
+      - 'control-center/AdcShippingOperator.cs'
       - 'control-center/FleetQuorum.cs'
       - 'tests/WafEtcd/commercial_fleet_quorum.py'
       - 'tests/WafEtcd/real_quorum.py'
@@ -25,6 +27,8 @@ on:
     paths:
       - 'control-center/AdcCommercialCommissioning.cs'
       - 'control-center/AdcDeploymentQuorumCommissioning.cs'
+      - 'control-center/AdcSignedOperationAdmission.cs'
+      - 'control-center/AdcShippingOperator.cs'
       - 'control-center/FleetQuorum.cs'
       - 'tests/WafEtcd/commercial_fleet_quorum.py'
       - 'tests/WafEtcd/real_quorum.py'

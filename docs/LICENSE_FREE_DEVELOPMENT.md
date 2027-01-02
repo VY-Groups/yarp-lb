@@ -292,3 +292,52 @@ mutation command** using this writer until signed deployment policy, role
 proofs and managed runtime/installer integration are implemented. The
 independent reader/writer authority is not production approval, physical HA,
 or the six-scenario license-free Redis acceptance.
+
+### Signed operation admission and managed runtime preflight (next #681 increment)
+
+This increment joins independent deployment identity and scoped persistent
+Raft authority to the existing signed native host-policy/configuration grant
+contract. It does not yet start managed listeners or perform native publication.
+The independently approved privileged controller supplies the four SHA-256
+pins through a trusted out-of-band approval channel; never choose the signer
+pin from the untrusted permit itself.
+
+Use the fixed controller entry point
+`--adc-controller deployment-identity` with these operations:
+
+1. `operation-stage <transaction> <identity-approval-pin>` creates a new
+   protected `controller/deployment-operation-<transaction>` directory.
+   The approved transaction must be `rollout_` plus 24 uppercase hex digits.
+2. Place exactly `permit`, `signer.spki` (canonical P-256 DER public key),
+   and `host-policy.json` in this directory through the existing protected
+   provisioning process, as private single-link files. The independent signer
+   uses the `AdcDeploymentOperationPermit.Sign` contract; private signer keys
+   are never installed on the controller or runtime roles. The signature
+   binds deployment scope, node, identity and quorum manifest digests, exact
+   transaction, sequence and minimum fence epoch, policy, host approval and
+   configuration grant hashes, the operation `deploy` and a deadline no
+   more than five minutes ahead. This is not a commercial entitlement.
+3. `operation-prepare <transaction> <identity-approval-pin>
+   <quorum-manifest-pin> <permit-pin> <signer-pin>` revalidates the existing
+   host-policy, grant and before/after configuration, then issues a random,
+   permit-bound challenge. Under their actual permanent Linux identities
+   or Windows SCM role jobs, Gateway and L4 must each produce their own
+   existing deployment role proof for this exact challenge. Store only the
+   ASCII proof payload (without console prefix/newline) as `gateway.proof`
+   and `l4.proof` in the protected staging directory.
+4. `operation-preflight` with the same five arguments verifies both roles
+   and exact signed inputs, exclusively consumes the challenge before
+   opening the scoped writer, then verifies consistent authenticated Raft
+   majority and revalidates the protected inputs. No traffic listener, host
+   configuration or fence is changed by the shipping command. A used or
+   interrupted stage is deliberately not reusable; do not delete markers
+   to retry. No automatic recovery or force-unlock CLI is provided.
+
+The hosted Linux disposable fixture uses genuine permanent role proofs,
+a separately signed synthetic protocol intent, the actual protected scoped
+writer and real Raft CAS to assert exact transaction/epoch ownership and
+refuse duplicate dispatch. Its synthetic policy does not establish a positive
+native shipping-policy or installer acceptance; Windows tests exercise
+protected staging refusal. Native managed operation execution, durable
+terminal and interrupted-transaction recovery, signed installer enablement,
+upgrade/rollback and Redis lifecycle acceptance remain separate gates.

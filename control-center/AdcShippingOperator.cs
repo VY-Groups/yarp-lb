@@ -462,6 +462,82 @@ internal static class AdcShippingOperator
         finally{foreach(var cert in owned)cert.Dispose();}
     }
 
+#if GATEWAYCORE_COMMERCIAL
+    // Independent signed operation preflight. Deliberately never enters the
+    // old licensed runtime/activation/upgrade path, never restarts services,
+    // writes configuration, opens management sessions or acquires a fence.
+    // Reuse the actual schema-2 host layout, exact snapshots, signed grant
+    // and shipping validators instead of accepting a parallel policy format.
+    internal static void VerifyIndependentPreflight(string path,GatewayCore.Licensing.AdcDeploymentOperationPermit permit)
+    {
+        var intent=permit.Operation;
+        permit.RequireFresh(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        var cfg=Parse<HostDocument>(ReadPinned(new(path,intent.PolicySha256),262144));
+        if(cfg.Schema!=2||cfg.Purpose is not null||cfg.Upgrade is not null||cfg.Persistence is not null||
+            cfg.Node!=intent.Node||cfg.Approval is null||cfg.Approval.Sha256!=intent.HostApprovalSha256||
+            cfg.Active is null||cfg.Candidate is null||cfg.Management is null||
+            cfg.Management.InitialCredentials is not null||cfg.Management.ClientCertificate is null||
+            cfg.Management.ClientKey is null||cfg.Management.Root is null||
+            cfg.GatewayService is null||cfg.L4Service is null||cfg.BeforeProbes is null||cfg.AfterProbes is null||
+            cfg.SigningKeys is not {Count:>=1 and <=16}||cfg.SigningKeys.Any(x=>x.Key!=FleetConfigSignature.KeyIdFromPublicKey(x.Value)))
+            throw new InvalidDataException("Exact ordinary independent deployment preflight required.");
+        if(AdcPersistenceDeploymentFiles.HasCommissionedInputs())
+            throw new InvalidOperationException("Commissioned persistence requires a dedicated independent authority contract.");
+        string[] Paths(BundleFiles b)=>[b.Manifest,b.Gateway,b.L4,b.ListenerSettings];
+        var inputs=new List<string>{path,cfg.Approval.Path,cfg.GrantFile,cfg.Management.ClientCertificate.Path,
+            cfg.Management.ClientKey.Path,cfg.Management.Root.Path,cfg.Management.SessionFile};
+        foreach(var probe in cfg.BeforeProbes.Concat(cfg.AfterProbes))
+        {
+            if(probe is null)throw new InvalidDataException("Missing protected probe.");
+            if(probe.Root is not null)inputs.Add(probe.Root.Path);
+        }
+        AdcHostPathLayout.Validate(Paths(cfg.Active),Paths(cfg.Candidate),inputs,
+            [cfg.LockDirectory,cfg.JournalDirectory,cfg.BackupDirectory]);
+        var approval=new AdcHostApproval(cfg.Approval.Path,cfg.Approval.Sha256);
+        var approved=approval.Read();
+        if(approved.Schema!=3||approved.Node!=intent.Node||approved.Transaction!=intent.Transaction||
+            approved.Sequence!=intent.Sequence||approved.MinimumFenceEpoch!=intent.MinimumFenceEpoch)
+            throw new InvalidDataException("Signed operation differs from protected host approval.");
+        AdcHostApproval.PrivateDirectory(cfg.LockDirectory);
+        var lockPath=Path.Combine(cfg.LockDirectory,"adc-host.lock");
+        using(var verified=PrivateKeyFileSecurity.OpenPrivateFileRead(lockPath,"ADC independent preflight lock",requireSingleLink:true)){}
+        using var gate=new FileStream(lockPath,FileMode.Open,FileAccess.ReadWrite,FileShare.None);
+        // Only configured, separate permanent service principals are checked.
+        // The new peer proofs validate their independent keys; normal running
+        // managed-role authorization is NOT inferred from this preflight.
+        var identities=AdcNativeServiceControl.VerifyIndependentConfigured(cfg.GatewayService,cfg.L4Service,TimeSpan.FromSeconds(30));
+        var storage=new AdcProvisionedActiveStorage(cfg.Active.Manifest,cfg.Active.Gateway,cfg.Active.L4,cfg.Active.ListenerSettings,
+            identities.Gateway,identities.L4);
+        var before=Bundle(cfg.Active,approved.ApprovedRevision,storage);
+        var after=Bundle(cfg.Candidate,approved.ApprovedRevision);
+        if(before.Identity!=approved.Before||after.Identity!=approved.After)
+            throw new InvalidDataException("Preflight snapshot differs from independently approved bytes.");
+        var grant=Parse<FleetConfigSignature.SignedV2>(ReadPinned(new(cfg.GrantFile,intent.GrantSha256),16384));
+        if(grant.Sequence!=intent.Sequence||
+            !AdcDeploymentAuthorization.Verify(cfg.SigningKeys,intent.Transaction,intent.Node,before,after,grant,
+                DateTimeOffset.UtcNow.ToUnixTimeSeconds()))
+            throw new InvalidDataException("Signed configuration grant refused.");
+        approval.RequireGatewayTransition(before,after);
+        var owned=new List<X509Certificate2>();
+        try
+        {
+            foreach(var (bundle,probes) in new[]{(before,cfg.BeforeProbes),(after,cfg.AfterProbes)})
+            {
+                if(JsonNode.Parse(bundle.L4Bytes()) is not JsonObject l4||!EngineConfigContract.Validate("l4",l4,cfg.AllowPublicL4))
+                    throw new InvalidDataException("Shipping L4 validator refused signed snapshot.");
+                GatewayChangeValidation.ValidateDeployment(bundle);
+                Probes(probes,owned).RequireCoverage(bundle.Plan);
+            }
+            if(Bundle(cfg.Active,approved.ApprovedRevision,storage).Identity!=before.Identity||
+                Bundle(cfg.Candidate,approved.ApprovedRevision).Identity!=after.Identity)
+                throw new InvalidOperationException("Protected preflight snapshot changed.");
+            _=approval.Read();
+            permit.RequireFresh(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        }
+        finally{foreach(var certificate in owned)certificate.Dispose();}
+    }
+#endif
+
     internal static int Run(string[] args,FleetQuorum quorum,bool requireProvisioned=false,Action? requireLicense=null,Func<bool>? activationMayProceed=null)
     {
         if(args.Length!=4||args[1] is not ("deploy" or "recover" or "verify-identities" or "activate" or "recover-activation" or "enable-boot" or "recover-boot" or "verify-reboot" or "health" or "verify-runtime-before" or "verify-runtime-after" or "prepare-migration" or "migrate-state" or "recover-migration" or "prepare-upgrade" or "upgrade" or "recover-upgrade" or "verify-upgrade-reboot" or "recover-upgrade-after-reboot"))

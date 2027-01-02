@@ -13,6 +13,102 @@ var binding = Convert.ToHexString(SHA256.HashData(installation.ExportSubjectPubl
 var now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
 var keys = new Dictionary<string, byte[]> { ["test-1"] = signer.ExportSubjectPublicKeyInfo() };
 var verifier = new OfflineLicenseVerifier(keys);
+if(args is ["--ci-signed-operation-admission"])
+{
+    if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+        Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted")
+        throw new InvalidOperationException("Disposable hosted signed admission fixture only.");
+    const string controllerPath="/var/lib/gatewaycore-adc/controller", fixture="/opt/gatewaycore-identity-ci";
+    void Private(string path)=>PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(path,"Disposable controller state");
+    byte[] Read(string dir,string name,int max)
+    {
+        Private(dir);
+        return PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(dir,name),"Disposable operation input",max,requireSingleLink:true);
+    }
+    void Create(string dir)
+    {
+        if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
+        if(Path.Exists(dir)||new DirectoryInfo(dir).LinkTarget is not null)throw new IOException("Existing operation directory.");
+        Directory.CreateDirectory(dir,UnixFileMode.UserRead|UnixFileMode.UserWrite|UnixFileMode.UserExecute);
+        Private(dir);
+    }
+    void Write(string dir,string name,byte[] bytes)
+    {
+        if(!OperatingSystem.IsLinux())throw new PlatformNotSupportedException();
+        Private(dir);
+        using var file=new FileStream(Path.Combine(dir,name),new FileStreamOptions{Mode=FileMode.CreateNew,Access=FileAccess.Write,
+            Share=FileShare.None,UnixCreateMode=UnixFileMode.UserRead|UnixFileMode.UserWrite});
+        file.Write(bytes);file.Flush(true);
+    }
+    Private(controllerPath);
+    string Pin(string name)=>AdcDeploymentFixturePins.Read(controllerPath,name);
+    AdcDeploymentIdentity Approved(string pin)=>AdcDeploymentIdentityFiles.RequireApprovedIdentity("controller",
+        Path.Combine(controllerPath,"deployment-identity"),pin,Private);
+    var operationApprovalPin=Pin("deployment-approval.pin");var manifestPin=Pin("deployment-quorum-authority-manifest.pin");
+    var identity=Approved(operationApprovalPin);
+    var tx="rollout_"+Convert.ToHexString(RandomNumberGenerator.GetBytes(12));
+    string Digest(byte[] bytes)=>Convert.ToHexString(SHA256.HashData(bytes));
+    // The fixture uses a disposable policy payload for protocol admission.
+    // It is NOT a native configuration deployment or shipping preflight.
+    var policyBytes=Encoding.ASCII.GetBytes("disposable signed authority protocol fixture");
+    var intent=new AdcDeploymentOperationPermit.Intent(identity.Scope,identity.Node,operationApprovalPin,manifestPin,tx,1,0,
+        Digest(policyBytes),Digest("fixture-host-approval"u8.ToArray()),Digest("fixture-config-grant"u8.ToArray()),
+        "deploy",DateTimeOffset.UtcNow.ToUnixTimeSeconds()+240);
+    var permitBytes=AdcDeploymentOperationPermit.Sign(intent,signer);
+    var permitPin=Digest(permitBytes);var signerBytes=signer.ExportSubjectPublicKeyInfo();var signerPin=Digest(signerBytes);
+    var commissioning=new AdcDeploymentQuorumCommissioning(controllerPath,Approved,Create,Read,Write,true);
+    var admission=new AdcSignedOperationAdmission(controllerPath,Approved,Create,Read,Write,
+        (path,permit)=>
+        {
+            if(permit.Operation!=intent||Digest(Read(Path.GetDirectoryName(path)!,Path.GetFileName(path),262144))!=intent.PolicySha256)
+                throw new CryptographicException("Disposable signed protocol fixture changed.");
+        },commissioning.OpenWritable);
+    admission.Stage(tx,operationApprovalPin);
+    var stage=Path.Combine(controllerPath,"deployment-operation-"+tx);
+    Write(stage,"permit",permitBytes);Write(stage,"signer.spki",signerBytes);Write(stage,"host-policy.json",policyBytes);
+    var operationChallenge=admission.Prepare(tx,operationApprovalPin,manifestPin,permitPin,signerPin);
+    async Task<byte[]> Proof(string role,string assemblyPath)
+    {
+        var start=new System.Diagnostics.ProcessStartInfo("/usr/sbin/runuser")
+        {UseShellExecute=false,RedirectStandardOutput=true,RedirectStandardError=true};
+        foreach(var arg in new[]{"-u","gateway-"+role,"--",Environment.ProcessPath!,assemblyPath,
+            "--adc-role-identity","proof",operationApprovalPin,operationChallenge})start.ArgumentList.Add(arg);
+        using var process=System.Diagnostics.Process.Start(start)??throw new InvalidOperationException("Role proof process unavailable.");
+        using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        var stdout=process.StandardOutput.ReadToEndAsync(deadline.Token);
+        var stderr=process.StandardError.ReadToEndAsync(deadline.Token);
+        await process.WaitForExitAsync(deadline.Token);
+        var response=(await stdout).Trim();_=await stderr;
+        const string prefix="ADC_DEPLOYMENT_ROLE_PROOF ";
+        if(process.ExitCode!=0||!response.StartsWith(prefix,StringComparison.Ordinal))
+            throw new InvalidOperationException("Actual permanent role proof refused.");
+        return Encoding.ASCII.GetBytes(response[prefix.Length..]);
+    }
+    Write(stage,"gateway.proof",await Proof("gateway",Path.Combine(fixture,"gateway","GatewayCoreYarp.dll")));
+    Write(stage,"l4.proof",await Proof("l4",Path.Combine(fixture,"l4","L4Proxy.dll")));
+    using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(95));
+    using var authority=await admission.Admit(tx,operationApprovalPin,manifestPin,permitPin,signerPin,timeout.Token);
+    await authority.Verify(timeout.Token);
+    try
+    {
+        using var replay=await admission.Admit(tx,operationApprovalPin,manifestPin,permitPin,signerPin,timeout.Token);
+        throw new CryptographicException("Operation admission unexpectedly replayed.");
+    }
+    catch(InvalidDataException){}
+    var ownedEpoch=await authority.Acquire(timeout.Token);
+    await authority.Assert(timeout.Token);
+    try
+    {
+        _=await authority.Acquire(timeout.Token);
+        throw new CryptographicException("Signed operation unexpectedly dispatched twice.");
+    }
+    catch(InvalidOperationException){}
+    // The disposable etcd cluster is destroyed by the outer fixture. No
+    // application completion receipt is fabricated; there is no release
+    // command or native runtime mutation in this increment.
+    Console.WriteLine("ADC_SIGNED_OPERATION_FENCE "+tx+" "+ownedEpoch);
+    return;
+}
 if(args is ["--ci-protected-deployment-fence",var operation,var transaction,var minimum])
 {
     if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
@@ -365,6 +461,7 @@ Reject(() => verifier.Verify(Sign(Changed("deploymentId", "other-deployment")), 
 FleetProofAcceptance.Run();
 AdcDeploymentIdentityTests.Run();
 AdcDeploymentQuorumTests.Run();
+AdcSignedOperationTests.Run();
 var directory = Path.Combine(Path.GetTempPath(), "gc-license-" + Guid.NewGuid().ToString("N"));
 var directory2 = directory + "-second";
 try

@@ -148,6 +148,31 @@ internal static class AdcCommercialCommissioning
         RequireController();
         if(args.Length>=3&&args[1]=="deployment-identity")
         {
+            if(args[2] is "operation-stage" or "operation-prepare" or "operation-preflight")
+            {
+                AdcDeploymentIdentity Approved(string pin)=>AdcDeploymentIdentityFiles.RequireApprovedIdentity("controller",
+                    Path.Combine(Controller,"deployment-identity"),pin,AdcHostApproval.PrivateDirectory);
+                var commissioning=new AdcDeploymentQuorumCommissioning(Controller,Approved,CreatePrivate,Read,Write,true);
+                var admission=new AdcSignedOperationAdmission(Controller,Approved,CreatePrivate,Read,Write,
+                    AdcShippingOperator.VerifyIndependentPreflight,commissioning.OpenWritable);
+                using var deadline=new CancellationTokenSource(TimeSpan.FromSeconds(120));
+                switch(args)
+                {
+                    case ["--adc-controller","deployment-identity","operation-stage",var transaction,var approval]:
+                        admission.Stage(transaction,approval);
+                        Console.WriteLine("ADC_DEPLOYMENT_OPERATION_STAGING_READY");
+                        return 0;
+                    case ["--adc-controller","deployment-identity","operation-prepare",var transaction,var approval,var manifest,var permit,var signer]:
+                        Console.WriteLine("ADC_DEPLOYMENT_OPERATION_CHALLENGE "+admission.Prepare(transaction,approval,manifest,permit,signer));
+                        return 0;
+                    case ["--adc-controller","deployment-identity","operation-preflight",var transaction,var approval,var manifest,var permit,var signer]:
+                        using(var authorized=admission.Admit(transaction,approval,manifest,permit,signer,deadline.Token).GetAwaiter().GetResult())
+                            authorized.Verify(deadline.Token).GetAwaiter().GetResult();
+                        Console.WriteLine("ADC_SIGNED_DEPLOYMENT_OPERATION_PREFLIGHT_VERIFIED");
+                        return 0;
+                    default:throw new InvalidDataException("Invalid signed independent deployment operation.");
+                }
+            }
             // Separate deployment-bound commissioning, never the legacy
             // product entitlement store or commercial fence namespace.
             if(args[2] is "quorum-prepare" or "quorum-import" or "quorum-verify" or

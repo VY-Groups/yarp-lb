@@ -51,6 +51,8 @@ public sealed class AdcDeploymentIdentity
         return new(parts[1], parts[2], parts[3], parts[4], parts[5], expectedSha256);
     }
 
+    internal bool IsRoleKeyPin(string pin)=>pin==controller||pin==gateway||pin==l4;
+
     private string RolePin(string role) => role switch
     {
         "controller" => controller,
