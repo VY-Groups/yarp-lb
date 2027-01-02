@@ -435,6 +435,8 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await expect(page.locator('#content')).toContainText('Linked template: browser-template');
     await page.locator('[data-action="profile-edit"][data-id="browser-sync"]').click();
     await page.locator('#f-path').fill('/health/revised');
+    await page.locator('#f-expectedStatus').fill('200');
+    await page.locator('#f-expectedPrefix').fill('UkVBRFk=');
     await page.locator('#confirm').click();
     // A later incompatible target must leave every earlier staged target unchanged.
     await page.locator('[data-action="service-group-deploy"][data-id="browser-template"]').click();
@@ -472,6 +474,8 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await page.locator('[data-action="profile-sync"][data-id="browser-sync"]').click();
     await page.locator('[data-action="monitor-edit"][data-id="browser-linked-pool"]').click();
     await expect(page.locator('#f-path')).toHaveValue('/health/revised');
+    await expect(page.locator('#f-expectedStatus')).toHaveValue('200');
+    await expect(page.locator('#f-expectedPrefix')).toHaveValue('UkVBRFk=');
     await page.locator('#editor button[value="cancel"]').click();
     await page.locator('[data-action="monitor-edit"][data-id="browser-template-pool"]').click();
     await expect(page.locator('#f-path')).toHaveValue('/health/original');

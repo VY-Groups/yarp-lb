@@ -11,7 +11,7 @@ public static class MonitorProfileRegistry
         { "Enabled", "Path", "Interval", "Timeout", "Policy" };
     private static readonly HashSet<string> MetadataKeys = new(StringComparer.Ordinal)
         { "RiseFall.Rise", "RiseFall.Fall", "ConsecutiveFailuresHealthPolicy.Threshold",
-          "ADC.Health.CompoundMode", "ADC.Health.SecondaryPath" };
+          "ADC.Health.CompoundMode", "ADC.Health.SecondaryPath", HttpResponseMatch.StatusKey, HttpResponseMatch.PrefixKey };
 
     public static string? Validate(JsonObject payload)
     {

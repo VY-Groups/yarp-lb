@@ -61,7 +61,7 @@ public static class ServiceGroupCatalog
     public const string LinkKey = "ADC.ServiceGroupTemplate";
     private static readonly string[] MonitorKeys =
         ["RiseFall.Rise", "RiseFall.Fall", "ConsecutiveFailuresHealthPolicy.Threshold",
-         "ADC.Health.CompoundMode", "ADC.Health.SecondaryPath"];
+         "ADC.Health.CompoundMode", "ADC.Health.SecondaryPath", HttpResponseMatch.StatusKey, HttpResponseMatch.PrefixKey];
 
     public static string? ValidateLinked(JsonObject clusters, JsonObject disabled,
         JsonObject payload, JsonObject current)

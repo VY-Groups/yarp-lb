@@ -139,6 +139,97 @@ public static class BackendConnectBudget
         v.TryGetValue<string>(out var raw) && TryParse(raw,out _);
 }
 
+/// <summary>Opt-in status and raw response-body prefix criteria. The
+/// same bounded, canonical metadata is enforced by the signed contract and runtime.</summary>
+public sealed record HttpResponseMatch(int? Status, byte[] Prefix)
+{
+    public const string StatusKey = "ADC.Health.ExpectedStatus";
+    public const string PrefixKey = "ADC.Health.ExpectedBodyPrefixBase64";
+    internal static readonly HttpRequestOptionsKey<HttpResponseMatch> ProbeKey = new("GatewayCore.HttpResponseMatch");
+    public static bool IsKey(string key) =>
+        string.Equals(key, StatusKey, StringComparison.OrdinalIgnoreCase) ||
+        string.Equals(key, PrefixKey, StringComparison.OrdinalIgnoreCase);
+
+    public static bool HasCriteria(IReadOnlyDictionary<string,string>? metadata) =>
+        metadata?.Keys.Any(IsKey) == true;
+
+    public static bool TryRead(IReadOnlyDictionary<string,string>? metadata, out HttpResponseMatch? match)
+    {
+        match = null;
+        if (metadata is null) return true;
+        int? status = null;
+        byte[] prefix = [];
+        foreach (var (key, value) in metadata)
+        {
+            if (!IsKey(key)) continue;
+            if (key == StatusKey)
+            {
+                if (value is null || value.Length != 3 ||
+                    !int.TryParse(value, System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var code) ||
+                    code is < 200 or > 299) return false;
+                status = code;
+            }
+            else if (key == PrefixKey)
+            {
+                if (string.IsNullOrEmpty(value) || value.Length > 684) return false;
+                var bytes = new byte[512];
+                if (!Convert.TryFromBase64String(value, bytes, out var count) || count == 0 ||
+                    Convert.ToBase64String(bytes, 0, count) != value) return false;
+                prefix = bytes[..count];
+            }
+            else return false; // do not allow case aliases through the configuration binder
+        }
+        if (status.HasValue || prefix.Length > 0) match = new(status, prefix);
+        return true;
+    }
+
+    public static bool ValidateDraft(JsonObject cluster, JsonObject metadata)
+    {
+        var fields = new Dictionary<string,string>(StringComparer.Ordinal);
+        foreach (var (key, node) in metadata)
+        {
+            if (!IsKey(key)) continue;
+            if (node is not JsonValue v || !v.TryGetValue<string>(out var value) || value is null)
+                return false;
+            fields.Add(key, value);
+        }
+        if (!TryRead(fields, out var match)) return false;
+        if (match is null) return true;
+        var active = (cluster["HealthCheck"] as JsonObject)?["Active"] as JsonObject;
+        return active?["Enabled"] is JsonValue enabled && enabled.TryGetValue<bool>(out var on) && on &&
+            active["Path"] is JsonValue path && path.TryGetValue<string>(out var text) &&
+            CompoundProbeSettings.ValidPath(text) &&
+            cluster["HealthCheck"]?["AvailableDestinationsPolicy"]?.ToString() == "HealthyAndUnknown" &&
+            cluster["HttpClient"]?["WebProxy"] is null &&
+            cluster["Destinations"] is JsonObject destinations &&
+            destinations.All(x => x.Value is JsonObject d && d["Health"] is null);
+    }
+
+    public async Task<bool> MatchesAsync(HttpResponseMessage response, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (!response.IsSuccessStatusCode || (Status.HasValue && (int)response.StatusCode != Status)) return false;
+        if (Prefix.Length == 0) return true;
+        // No decompression, regex, text decoding or complete-body buffering.
+        if (response.Content.Headers.ContentEncoding.Any(x =>
+            !string.Equals(x, "identity", StringComparison.OrdinalIgnoreCase))) return false;
+        if (response.Content.Headers.ContentLength is long length && length < Prefix.Length) return false;
+        using var stream = await response.Content.ReadAsStreamAsync(token);
+        var actual = new byte[Prefix.Length];
+        var offset = 0;
+        while (offset < actual.Length)
+        {
+            var count = await stream.ReadAsync(actual.AsMemory(offset), token);
+            if (count == 0) return false;
+            if (!actual.AsSpan(offset, count).SequenceEqual(Prefix.AsSpan(offset, count))) return false;
+            offset += count;
+        }
+        token.ThrowIfCancellationRequested();
+        return true;
+    }
+}
+
 public static class CompoundActiveDraft
 {
     private const string ModeKey = "ADC.Health.CompoundMode";
@@ -146,7 +237,7 @@ public static class CompoundActiveDraft
     public static bool Validate(JsonObject cluster)
     {
         if (cluster["Metadata"] is not JsonObject metadata) return true;
-        if (!BackendConnectBudget.Validate(metadata)) return false;
+        if (!BackendConnectBudget.Validate(metadata) || !HttpResponseMatch.ValidateDraft(cluster, metadata)) return false;
         if (!metadata.ContainsKey(ModeKey)) return !metadata.ContainsKey(PathKey);
         if (metadata[ModeKey] is not JsonValue mode || !mode.TryGetValue<string>(out var modeText) ||
             metadata[PathKey] is not JsonValue path || !path.TryGetValue<string>(out var pathText) ||

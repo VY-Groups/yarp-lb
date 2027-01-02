@@ -525,6 +525,40 @@ function routes() { const rows = keys(data.routes).map(id => { const r = data.ro
 const monitorSourceKey = 'ADC.HealthMonitorSource';
 const compoundModeKey = 'ADC.Health.CompoundMode';
 const compoundPathKey = 'ADC.Health.SecondaryPath';
+const matchStatusKey = 'ADC.Health.ExpectedStatus';
+const matchPrefixKey = 'ADC.Health.ExpectedBodyPrefixBase64';
+function strictMonitor(meta) {
+    return !!(meta?.[compoundModeKey] || meta?.[matchStatusKey] || meta?.[matchPrefixKey]);
+}
+function responseMatchFields(meta) {
+    return [
+        { name: 'expectedStatus', label: 'Exact successful HTTP status (optional, 200–299)', value: meta[matchStatusKey] || '', optional: true },
+        { name: 'expectedPrefix', label: 'Response body prefix (optional Base64, max 512 bytes)', value: meta[matchPrefixKey] || '', optional: true }
+    ];
+}
+function responseMatch(v) {
+    const result = {};
+    if (v.expectedStatus) {
+        if (!/^2[0-9]{2}$/.test(v.expectedStatus))
+            throw Error('Expected HTTP status must be 200–299.');
+        result[matchStatusKey] = v.expectedStatus;
+    }
+    if (v.expectedPrefix) {
+        if (v.expectedPrefix.length > 684)
+            throw Error('Response body prefix exceeds 512 bytes.');
+        let decoded;
+        try {
+            decoded = atob(v.expectedPrefix);
+        }
+        catch {
+            throw Error('Use canonical Base64 for the response prefix.');
+        }
+        if (!decoded.length || decoded.length > 512 || btoa(decoded) !== v.expectedPrefix)
+            throw Error('Use canonical Base64 for 1–512 response bytes.');
+        result[matchPrefixKey] = v.expectedPrefix;
+    }
+    return result;
+}
 function checkCompoundTarget(group) {
     if (group.HttpClient?.WebProxy || keys(group.Destinations || {}).some(key => !!group.Destinations[key].Health))
         throw Error('Compound health does not support web proxies or alternate destination health addresses.');
@@ -535,14 +569,14 @@ function monitorMembers(id) {
 function applyMonitorSnapshot(source, target) {
     target.HealthCheck = { ...target.HealthCheck, Active: JSON.parse(JSON.stringify(source.HealthCheck.Active)) };
     const metadata = { ...(target.Metadata || {}) };
-    for (const key of ['RiseFall.Rise', 'RiseFall.Fall', 'ConsecutiveFailuresHealthPolicy.Threshold', compoundModeKey, compoundPathKey]) {
+    for (const key of ['RiseFall.Rise', 'RiseFall.Fall', 'ConsecutiveFailuresHealthPolicy.Threshold', compoundModeKey, compoundPathKey, matchStatusKey, matchPrefixKey]) {
         if (Object.prototype.hasOwnProperty.call(source.Metadata || {}, key))
             metadata[key] = source.Metadata[key];
         else
             delete metadata[key];
     }
     target.Metadata = metadata;
-    if (metadata[compoundModeKey])
+    if (strictMonitor(metadata))
         target.HealthCheck.AvailableDestinationsPolicy = 'HealthyAndUnknown';
 }
 function unlinkActiveMonitor(id) {
@@ -575,7 +609,8 @@ function editActiveMonitor(id) {
         { name: 'fall', label: 'Consecutive failures (1–10)', value: String(old.Policy === 'RiseFall' ? meta['RiseFall.Fall'] || '3' : meta['ConsecutiveFailuresHealthPolicy.Threshold'] || '3') },
         { name: 'rise', label: 'Consecutive successes for RiseFall (1–10)', value: String(meta['RiseFall.Rise'] || '2') },
         { name: 'compound', label: 'Active compound mode', value: meta[compoundModeKey] || 'off', options: ['off', 'AND', 'OR'] },
-        { name: 'secondary', label: 'Secondary HTTP readiness path (compound mode)', value: meta[compoundPathKey] || '/health/dependencies', optional: true }
+        { name: 'secondary', label: 'Secondary HTTP readiness path (compound mode)', value: meta[compoundPathKey] || '/health/dependencies', optional: true },
+        ...responseMatchFields(meta)
     ], v => {
         const bounded = (raw, max) => /^\d{1,2}$/.test(raw) && Number(raw) >= 1 && Number(raw) <= max;
         if (!bounded(v.interval, 60) || !bounded(v.timeout, 60) || Number(v.timeout) > Number(v.interval) || !bounded(v.rise, 10) || !bounded(v.fall, 10))
@@ -598,6 +633,14 @@ function editActiveMonitor(id) {
             for (const member of monitorMembers(id))
                 checkCompoundTarget(data.clusters[member]);
         }
+        const criteria = responseMatch(v);
+        if (Object.keys(criteria).length) {
+            if (v.enabled !== 'true' || !v.path.startsWith('/') || v.path.startsWith('//') || v.path.includes('#') || /[\x00-\x1f\x7f]/.test(v.path))
+                throw Error('Response matching requires an enabled same-origin readiness path.');
+            checkCompoundTarget(cluster);
+            for (const member of monitorMembers(id))
+                checkCompoundTarget(data.clusters[member]);
+        }
         const duration = (raw) => '00:' + String(Math.floor(Number(raw) / 60)).padStart(2, '0') + ':' + String(Number(raw) % 60).padStart(2, '0');
         cluster.HealthCheck = { ...cluster.HealthCheck, Active: { ...old, Enabled: v.enabled === 'true', Path: v.path, Interval: duration(v.interval), Timeout: duration(v.timeout), Policy: v.policy } };
         cluster.Metadata = { ...meta, 'RiseFall.Rise': v.rise, 'RiseFall.Fall': v.fall, 'ConsecutiveFailuresHealthPolicy.Threshold': v.fall };
@@ -610,6 +653,11 @@ function editActiveMonitor(id) {
             cluster.Metadata[compoundPathKey] = v.secondary;
             cluster.HealthCheck.AvailableDestinationsPolicy = 'HealthyAndUnknown';
         }
+        delete cluster.Metadata[matchStatusKey];
+        delete cluster.Metadata[matchPrefixKey];
+        Object.assign(cluster.Metadata, criteria);
+        if (strictMonitor(cluster.Metadata))
+            cluster.HealthCheck.AvailableDestinationsPolicy = 'HealthyAndUnknown';
         for (const member of monitorMembers(id))
             applyMonitorSnapshot(cluster, data.clusters[member]);
         edit();
@@ -632,7 +680,7 @@ function copyActiveMonitor(id) {
             throw Error('Invalid or changed monitor source.');
         if (!['copy', 'linked'].includes(v.mode))
             throw Error('Invalid reuse mode.');
-        if (source.Metadata?.[compoundModeKey])
+        if (strictMonitor(source.Metadata))
             checkCompoundTarget(target);
         applyMonitorSnapshot(source, target);
         if (v.mode === 'linked')
@@ -664,7 +712,8 @@ function editMonitorProfile(id = '') {
         { name: 'rise', label: 'Rise threshold (1–10)', value: meta['RiseFall.Rise'] || '2' },
         { name: 'fall', label: 'Fall threshold (1–10)', value: meta['RiseFall.Fall'] || meta['ConsecutiveFailuresHealthPolicy.Threshold'] || '3' },
         { name: 'compound', label: 'Active compound mode', value: meta[compoundModeKey] || 'off', options: ['off', 'AND', 'OR'] },
-        { name: 'secondary', label: 'Secondary readiness path', value: meta[compoundPathKey] || '/health/dependencies', optional: true }
+        { name: 'secondary', label: 'Secondary readiness path', value: meta[compoundPathKey] || '/health/dependencies', optional: true },
+        ...responseMatchFields(meta)
     ], v => {
         if (!validId(v.id) || (id && v.id !== id) || keys(profiles).some(key => key !== id && key.toLowerCase() === v.id.toLowerCase()))
             throw Error('Use a unique profile ID; renaming is not supported.');
@@ -684,6 +733,7 @@ function editMonitorProfile(id = '') {
             metadata[compoundModeKey] = v.compound;
             metadata[compoundPathKey] = v.secondary;
         }
+        Object.assign(metadata, responseMatch(v));
         data.monitorProfiles = { ...profiles, [v.id]: { Active: { Enabled: true, Path: v.path, Interval: duration(v.interval), Timeout: duration(v.timeout), Policy: v.policy }, Metadata: metadata } };
         edit();
     });
@@ -715,7 +765,7 @@ function assignMonitorProfile(id) {
             throw Error('Invalid profile.');
         const profile = profiles[v.profile];
         const members = monitorMembers(id);
-        if (profile.Metadata?.[compoundModeKey]) {
+        if (strictMonitor(profile.Metadata)) {
             checkCompoundTarget(target);
             for (const member of members)
                 checkCompoundTarget(data.clusters[member]);
@@ -743,7 +793,7 @@ function syncMonitorProfile(id) {
             const group = JSON.parse(JSON.stringify(data.clusters[key]));
             if (group.Metadata?.[monitorSourceKey])
                 throw Error('A linked service group also references another monitor.');
-            if (profile.Metadata?.[compoundModeKey])
+            if (strictMonitor(profile.Metadata))
                 checkCompoundTarget(group);
             applyMonitorSnapshot({ HealthCheck: { Active: profile.Active }, Metadata: profile.Metadata }, group);
             updates[key] = group;
@@ -761,7 +811,7 @@ function monitorRegistryPanel() {
     const profiles = data.monitorProfiles || {};
     const rows = keys(profiles).map(id => {
         const p = profiles[id];
-        return `<tr><td>${esc(id)}</td><td>${esc(p.Active?.Path || '—')}</td><td>${esc(p.Metadata?.[compoundModeKey] || 'HTTP')}</td><td>${esc(p.Active?.Interval || '—')} / ${esc(p.Active?.Timeout || '—')}</td><td>${currentRole === 'Viewer' ? '' : actionBtn('Edit profile', 'profile-edit', id) + ' ' + actionBtn('Sync linked groups', 'profile-sync', id) + ' ' + actionBtn('Delete profile', 'profile-delete', id, 'danger-btn mini')}</td></tr>`;
+        return `<tr><td>${esc(id)}</td><td>${esc(p.Active?.Path || '—')}</td><td>${esc((p.Metadata?.[compoundModeKey] || 'HTTP') + (p.Metadata?.[matchStatusKey] || p.Metadata?.[matchPrefixKey] ? ' + response match' : ''))}</td><td>${esc(p.Active?.Interval || '—')} / ${esc(p.Active?.Timeout || '—')}</td><td>${currentRole === 'Viewer' ? '' : actionBtn('Edit profile', 'profile-edit', id) + ' ' + actionBtn('Sync linked groups', 'profile-sync', id) + ' ' + actionBtn('Delete profile', 'profile-delete', id, 'danger-btn mini')}</td></tr>`;
     }).join('');
     return `<div class="card"><div class="toolbar"><div><h2>Reusable monitor profiles</h2><p class="subtle">Assign snapshots or synchronize linked service groups explicitly. All changes require approval.</p></div>${currentRole === 'Viewer' ? '' : actionBtn('+ Create monitor profile', 'profile-add', '')}</div><div class="tablewrap"><table><thead><tr><th>Profile</th><th>Readiness path</th><th>Mode</th><th>Interval / timeout</th><th>Actions</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No reusable profiles</td></tr>'}</tbody></table></div></div>`;
 }
@@ -969,7 +1019,7 @@ function syncLinkedGroup(id) {
     else {
         if (group.HealthCheck)
             delete group.HealthCheck.Active;
-        for (const key of ['RiseFall.Rise', 'RiseFall.Fall', 'ConsecutiveFailuresHealthPolicy.Threshold', compoundModeKey, compoundPathKey])
+        for (const key of ['RiseFall.Rise', 'RiseFall.Fall', 'ConsecutiveFailuresHealthPolicy.Threshold', compoundModeKey, compoundPathKey, matchStatusKey, matchPrefixKey])
             delete group.Metadata[key];
     }
     data.clusters = { ...data.clusters, [id]: group };

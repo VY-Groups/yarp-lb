@@ -28,6 +28,20 @@ app.MapPost("/lab/secondary/{enabled:bool}", (HttpContext ctx, bool enabled) =>
     state.SecondaryReady = enabled;
     return Results.Ok(new { ready = enabled, node });
 });
+app.MapGet("/health/match", () => state.MatchMode switch
+{
+    "wrong-status" => Results.Text("READY", statusCode: 202),
+    "wrong-body" => Results.Text("WRONG"),
+    "short-body" => Results.Text("REA"),
+    _ => Results.Text("READY-extra")
+});
+app.MapPost("/lab/match/{mode}", (HttpContext ctx, string mode) =>
+{
+    if (!IsLoopback(ctx) || mode is not ("ready" or "wrong-status" or "wrong-body" or "short-body"))
+        return Results.BadRequest();
+    state.MatchMode = mode;
+    return Results.Ok();
+});
 app.MapGet("/api/identity", () => Results.Ok(new { node }));
 app.MapGet("/api/latency", async (HttpContext ctx) =>
 {
@@ -90,5 +104,6 @@ sealed class LabBackendState
 {
     public volatile bool Ready = true;
     public volatile bool SecondaryReady = true;
+    public volatile string MatchMode = "ready";
     public int InFlight;
 }
