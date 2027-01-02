@@ -82,10 +82,10 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                     "range_end":base64.b64encode(b"/gatewaycore0").decode(),
                     "serializable":False}),ca,writer_cert,writer_key)
                 return result.get("kvs",[])
-            def deployment(mode,source=writer):
+            def deployment(mode,source=writer,auth_input=None):
                 r=subprocess.run(["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH",
                     sys.executable,str(ROOT/"tests/AdcNative/deployment_identity_quorum.py"),mode,str(source)],
-                    check=True,timeout=180,text=True,capture_output=True)
+                    check=True,timeout=180,text=True,capture_output=True,input=auth_input)
                 print(r.stdout,flush=True)
                 return r.stdout
             before=fence_snapshot()
@@ -184,9 +184,9 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                 cert_key.chmod(0o600)
                 ids["deployment-"+access]=(str(cert_pem),str(cert_key),"")
                 password=secrets.token_hex(32).upper()
-                auth_file=root/("deployment-"+access+"-auth.json")
-                auth_file.write_text(json.dumps({"access":access,"password":password}));auth_file.chmod(0o600)
-                credentials[access]=(name,password,auth_file)
+                # Keep disposable credentials in memory; feed only the
+                # intended fixture through a bounded subprocess stdin pipe.
+                credentials[access]=(name,password)
                 admin("/v3/auth/role/add",{"name":name})
                 admin("/v3/auth/user/add",{"name":name,"password":password})
                 admin("/v3/auth/user/grant",{"user":name,"role":name})
@@ -215,10 +215,10 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                 original.update(scope=independent_scope,certFile=ids["deployment-"+access][0],keyFile=ids["deployment-"+access][1])
                 p.write_text(json.dumps(original));p.chmod(0o600)
                 configs[access]=p
-            shipping_source=root/"authorized-shipping.json"
-            shipping_source.write_text(json.dumps(dict(json.loads(configs["writer"].read_text()),
-                authFile=str(credentials["writer"][2]))));shipping_source.chmod(0o600)
-            deployment("authority-commission",shipping_source)
+            shipping_source=configs["writer"]
+            def auth_input(access):
+                return json.dumps({"access":access,"password":credentials[access][1]})
+            deployment("authority-commission",shipping_source,auth_input("writer"))
             assert privileged_snapshot()==before,"authority import mutated the Raft fence"
             protected_fixture=ROOT/"tests/OfflineLicensing/bin/Release/net10.0/OfflineLicensing.dll"
             assert protected_fixture.is_file()
@@ -227,9 +227,10 @@ with tempfile.TemporaryDirectory(prefix="gc-fleet-raft-") as tmp:
                     return ["sudo","--preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,DOTNET_ROOT,PATH",
                         "dotnet",str(protected_fixture),"--ci-protected-deployment-fence",operation,tx,str(epoch)]
                 return ["dotnet",str(fixture),"--deployment-authorized",str(configs[access]),
-                    str(credentials[access][2]),operation,tx,str(epoch)]
+                    operation,tx,str(epoch)]
             def authorized_call(access,operation,tx="rollout_"+"A"*24,epoch=0,ok=True):
-                result=subprocess.run(command_for(access,operation,tx,epoch),capture_output=True,text=True,timeout=90)
+                result=subprocess.run(command_for(access,operation,tx,epoch),capture_output=True,text=True,timeout=90,
+                    input=auth_input(access) if access=="reader" else None)
                 if ok:
                     assert result.returncode==0,("authorized fencing refusal",operation,result.stderr)
                 else:

@@ -6,7 +6,7 @@ if(args.Length==1&&args[0]=="--vip-fence-contract")
 }
 if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")=="true" && args.Length>0 && args[0]=="--vip-owner")
     return await VipOwnershipCommand.Run(args);
-if(args is ["--deployment-authorized",var config,var authPath,var operation,var transaction,var minimum] &&
+if(args is ["--deployment-authorized",var config,var operation,var transaction,var minimum] &&
    Environment.GetEnvironmentVariable("GITHUB_ACTIONS")=="true" &&
    Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")=="github-hosted" &&
    long.TryParse(minimum,out var requiredEpoch))
@@ -17,7 +17,13 @@ if(args is ["--deployment-authorized",var config,var authPath,var operation,var 
             {UnmappedMemberHandling=System.Text.Json.Serialization.JsonUnmappedMemberHandling.Disallow};
         var settings=System.Text.Json.JsonSerializer.Deserialize<FleetQuorum.Settings>(File.ReadAllBytes(config),options)
             ??throw new InvalidDataException();
-        using var auth=System.Text.Json.JsonDocument.Parse(File.ReadAllBytes(authPath));
+        // The hosted fixture credential arrives only on a private pipe.
+        // Bound the complete input and do not write it to a second file.
+        using var input=Console.OpenStandardInput();
+        var raw=new byte[1025];
+        var size=input.ReadAtLeast(raw,raw.Length,false);
+        if(size is <=0 or >1024)throw new InvalidDataException();
+        using var auth=System.Text.Json.JsonDocument.Parse(raw.AsMemory(0,size));
         var access=FleetQuorum.DeploymentAccess.Create(settings.Scope,auth.RootElement.GetProperty("access").GetString()!,
             auth.RootElement.GetProperty("password").GetString()!);
         using var quorum=FleetQuorum.OpenDeploymentAuthorized(settings,settings.Scope,access);
