@@ -156,7 +156,7 @@ async function editListenerCandidate() {
         $('modal-title').textContent = 'Listener plan preflight';
         $('modal-help').textContent = 'Edit a candidate only. Validation does not deploy listeners or change the approved configuration. Host provisioning and independent approval remain required.';
         $('confirm').textContent = 'Validate candidate';
-        $('modal-fields').innerHTML = '<fieldset><legend>Native TCP/UDP listener candidate</legend><label for="native-listener-id">Listener ID</label><input id="native-listener-id" maxlength="64" autocomplete="off"><label for="native-listener-ip">Bind IPv4 address</label><input id="native-listener-ip" maxlength="45" autocomplete="off"><label for="native-listener-port">Port (1–65535)</label><input id="native-listener-port" type="number" min="1" max="65535"><label for="native-listener-protocol">Protocol</label><select id="native-listener-protocol"><option>TCP</option><option>UDP</option></select><div class="adc-map-actions"><button type="button" id="native-listener-load">Load by ID</button><button type="button" id="native-listener-add">Add listener</button><button type="button" id="native-listener-update">Update listener</button><button type="button" id="native-listener-remove">Remove listener</button></div><p class="subtle">Edits only the candidate JSON below. Validate the entire plan before separate signed host provisioning.</p></fieldset><label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><fieldset><legend>Optional native engine configuration</legend><p class="subtle">Select a native listener by ID above. Set its policy and backend rows, then add/update its engine candidate. Configuration JSON remains editable; validation never deploys it.</p><label for="native-policy">Balancing and persistence selection</label><select id="native-policy"><option>RoundRobin</option><option>WeightedRoundRobin</option><option>WeightedRandom</option><option>SourceIpHash</option><option>WeightedLeastConnections</option><option>PrimaryBackup</option><option>FastestResponse</option><option>Adaptive</option></select><label for="native-limit">Listener connection/session limit</label><input id="native-limit" type="number" min="1" max="4096" value="1024"><label for="native-idle">Idle timeout (seconds)</label><input id="native-idle" type="number" min="1" max="3600" value="30"><label for="native-probe">Probe interval (seconds)</label><input id="native-probe" type="number" min="1" max="60" value="2"><label for="native-slow">Recovery slow-start (seconds)</label><input id="native-slow" type="number" min="0" max="600" value="0"><label for="native-tcp-probe-request">TCP application probe request (Base64; empty for banner)</label><input id="native-tcp-probe-request" maxlength="684" autocomplete="off"><label for="native-tcp-probe-prefix">TCP expected response prefix (Base64; empty disables application probe)</label><input id="native-tcp-probe-prefix" maxlength="684" autocomplete="off"><label for="native-udp-request">UDP probe request (optional)</label><input id="native-udp-request" maxlength="512"><label for="native-udp-response">UDP expected response (optional)</label><input id="native-udp-response" maxlength="512"><label for="native-udp-dns-name">Authoritative UDP DNS probe name (optional)</label><input id="native-udp-dns-name" maxlength="253" autocomplete="off"><label for="native-udp-dns-address">Expected DNS A/AAAA address (optional)</label><input id="native-udp-dns-address" maxlength="45" autocomplete="off"><label for="native-backends">Backend rows (JSON array: Host, Port, Weight, Priority, MaxActiveFlows, DrainNewConnections)</label><textarea id="native-backends" class="json-editor" maxlength="16384">[]</textarea><label><input id="native-shared-required" type="checkbox"> Require shared source-IP persistence (protected host authority mandatory)</label><label><input id="native-public" type="checkbox"> Candidate explicitly opts into non-loopback listeners (separate host authorization required)</label><div class="adc-map-actions"><button type="button" id="native-engine-load">Load engine listener</button><button type="button" id="native-engine-save">Add/update engine listener</button><button type="button" id="native-engine-remove">Remove engine listener</button></div><label for="native-engine-candidate">Native engine candidate (JSON; blank validates plan only)</label><textarea id="native-engine-candidate" class="json-editor" maxlength="524288" spellcheck="false"></textarea></fieldset><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
+        $('modal-fields').innerHTML = '<fieldset><legend>Native TCP/UDP listener candidate</legend><label for="native-listener-id">Listener ID</label><input id="native-listener-id" maxlength="64" autocomplete="off"><label for="native-listener-ip">Bind IPv4 address</label><input id="native-listener-ip" maxlength="45" autocomplete="off"><label for="native-listener-port">Port (1–65535)</label><input id="native-listener-port" type="number" min="1" max="65535"><label for="native-listener-protocol">Protocol</label><select id="native-listener-protocol"><option>TCP</option><option>UDP</option></select><div class="adc-map-actions"><button type="button" id="native-listener-load">Load by ID</button><button type="button" id="native-listener-add">Add listener</button><button type="button" id="native-listener-update">Update listener</button><button type="button" id="native-listener-remove">Remove listener</button></div><p class="subtle">Edits only the candidate JSON below. Validate the entire plan before separate signed host provisioning.</p></fieldset><label for="listener-candidate">Candidate listener plan (JSON)</label><textarea id="listener-candidate" class="json-editor" spellcheck="false" maxlength="65536" required></textarea><fieldset><legend>Optional native engine configuration</legend><p class="subtle">Select a native listener by ID above. Set its policy and backend rows, then add/update its engine candidate. Configuration JSON remains editable; validation never deploys it.</p><label for="native-policy">Balancing and persistence selection</label><select id="native-policy"><option>RoundRobin</option><option>WeightedRoundRobin</option><option>WeightedRandom</option><option>SourceIpHash</option><option>WeightedLeastConnections</option><option>PrimaryBackup</option><option>FastestResponse</option><option>Adaptive</option></select><label for="native-limit">Listener connection/session limit</label><input id="native-limit" type="number" min="1" max="4096" value="1024"><label for="native-idle">Idle timeout (seconds)</label><input id="native-idle" type="number" min="1" max="3600" value="30"><label for="native-probe">Probe interval (seconds)</label><input id="native-probe" type="number" min="1" max="60" value="2"><label for="native-slow">Recovery slow-start (seconds)</label><input id="native-slow" type="number" min="0" max="600" value="0"><label for="native-tcp-probe-request">TCP application probe request (Base64; empty for banner)</label><input id="native-tcp-probe-request" maxlength="684" autocomplete="off"><label for="native-tcp-probe-prefix">TCP expected response prefix (Base64; empty disables application probe)</label><input id="native-tcp-probe-prefix" maxlength="684" autocomplete="off"><label for="native-udp-request">UDP probe request (optional)</label><input id="native-udp-request" maxlength="512"><label for="native-udp-response">UDP expected response (optional)</label><input id="native-udp-response" maxlength="512"><label for="native-udp-dns-name">Authoritative UDP DNS probe name (optional)</label><input id="native-udp-dns-name" maxlength="253" autocomplete="off"><label for="native-udp-dns-address">Expected DNS A/AAAA address (optional)</label><input id="native-udp-dns-address" maxlength="45" autocomplete="off"><label for="native-backends">Backend rows (JSON array: Host, Port, Weight, Priority, MaxActiveFlows, DrainNewConnections)</label><textarea id="native-backends" class="json-editor" maxlength="16384">[]</textarea><label><input id="native-shared-required" type="checkbox"> Require shared source-IP persistence (protected host authority mandatory)</label><label><input id="native-public" type="checkbox"> Candidate explicitly opts into non-loopback listeners (separate host authorization required)</label><div class="adc-map-actions"><button type="button" id="native-engine-load">Load engine listener</button><button type="button" id="native-engine-save">Add/update engine listener</button><button type="button" id="native-engine-remove">Remove engine listener</button></div><label for="native-profile-id">Reusable native monitor profile ID</label><input id="native-profile-id" maxlength="80" autocomplete="off"><p class="subtle">Save an existing listener monitor as a reusable profile. Apply as a linked or independent copy; explicitly synchronize after changes. These actions edit the unsigned candidate only.</p><div class="adc-map-actions"><button type="button" id="native-profile-save">Save profile</button><button type="button" id="native-profile-link">Apply linked</button><button type="button" id="native-profile-copy">Apply snapshot</button><button type="button" id="native-profile-sync">Synchronize linked monitors</button><button type="button" id="native-profile-unlink">Unlink listener</button><button type="button" id="native-profile-delete">Delete unused profile</button></div><label for="native-engine-candidate">Native engine candidate (JSON; blank validates plan only)</label><textarea id="native-engine-candidate" class="json-editor" maxlength="524288" spellcheck="false"></textarea></fieldset><p id="listener-candidate-result" role="status" aria-live="polite"></p>';
         const input = $('listener-candidate') as HTMLTextAreaElement;
         const result = $('listener-candidate-result');
         const confirm = $('confirm') as HTMLButtonElement;
@@ -258,6 +258,7 @@ async function editListenerCandidate() {
                     field('udp-response').value = prior.UdpProbeExpectedResponse || '';
                     field('udp-dns-name').value = prior.UdpDnsProbe?.Name || '';
                     field('udp-dns-address').value = prior.UdpDnsProbe?.ExpectedAddress || '';
+                    field('profile-id').value = prior.MonitorProfile || '';
                     field('backends').value = JSON.stringify(prior.Backends, null, 2);
                     field('shared-required').checked = prior.RequireSharedPersistence === true;
                     field('public').checked = cfg.AllowNonLoopbackListeners === true;
@@ -334,6 +335,91 @@ async function editListenerCandidate() {
         };
         for (const operation of ['load', 'save', 'remove'])
             $('native-engine-' + operation).onclick = () => editEngine(operation);
+        // Profile operations never change live configuration. Work on a
+        // fresh candidate clone and commit the whole edit only after preflight.
+        const monitorFields = ['ProbeIntervalSeconds','TcpApplicationProbe','UdpProbeIntervalSeconds',
+            'UdpProbePayload','UdpProbeExpectedResponse','UdpDnsProbe'];
+        const editProfile = (operation: string) => {
+            try {
+                if (generation !== authGeneration || !['Administrator','Operator'].includes(currentRole))
+                    throw Error('Operator or Administrator role required.');
+                const cfg = JSON.parse(engine.value);
+                if (!Array.isArray(cfg.Tcp) || !Array.isArray(cfg.Udp))
+                    throw Error('Correct the native candidate arrays first.');
+                const catalog = cfg.MonitorProfiles ?? Object.create(null);
+                if (!catalog || typeof catalog !== 'object' || Array.isArray(catalog) || keys(catalog).length > 100)
+                    throw Error('Invalid native profile catalog.');
+                const id = field('profile-id').value.trim();
+                if (!/^[A-Za-z0-9_-]{1,80}$/.test(id))
+                    throw Error('Enter a monitor profile ID using letters, digits, _ or -.');
+                const rows = [...cfg.Tcp.map((row: Obj)=>({row,protocol:'TCP'})),
+                    ...cfg.Udp.map((row: Obj)=>({row,protocol:'UDP'}))];
+                const selected = rows.filter(item=>item.row.Name===nativeId.value.trim());
+                const own = Object.prototype.hasOwnProperty.call(catalog,id);
+                const linked = rows.filter(item=>item.row.MonitorProfile===id);
+                const clone = (value: any) => JSON.parse(JSON.stringify(value));
+                const validateSettings = (protocol: string, settings: Obj) => {
+                    if (!settings || typeof settings !== 'object' || Array.isArray(settings))
+                        throw Error('Invalid profile settings.');
+                    const interval = protocol==='TCP' ? settings.ProbeIntervalSeconds : settings.UdpProbeIntervalSeconds;
+                    if (!Number.isInteger(interval) || interval<1 || interval>60)
+                        throw Error('Profile requires an explicit interval of 1–60 seconds.');
+                    const expected = protocol==='TCP' ? ['ProbeIntervalSeconds','TcpApplicationProbe'] :
+                        settings.UdpDnsProbe ? ['UdpProbeIntervalSeconds','UdpDnsProbe'] :
+                            ['UdpProbeIntervalSeconds','UdpProbePayload','UdpProbeExpectedResponse'];
+                    if (keys(settings).length!==expected.length || expected.some(key=>!Object.prototype.hasOwnProperty.call(settings,key)))
+                        throw Error('Profile must contain one protocol-compatible application probe.');
+                };
+                const apply = (item: {row: Obj; protocol: string}, profile: Obj, link: boolean) => {
+                    if (item.protocol!==profile.Protocol || (item.protocol==='TCP' && item.row.SendProxyProtocolV1))
+                        throw Error('Profile is incompatible with a selected listener.');
+                    validateSettings(profile.Protocol,profile.Settings);
+                    for(const key of monitorFields) delete item.row[key];
+                    for(const key of keys(profile.Settings)) item.row[key]=clone(profile.Settings[key]);
+                    if (link) item.row.MonitorProfile=id;
+                    else delete item.row.MonitorProfile;
+                };
+                if (operation==='save') {
+                    if (selected.length!==1) throw Error('Select exactly one saved native listener.');
+                    if (!own && (keys(catalog).length>=100 || keys(catalog).some(key=>key.toLowerCase()===id.toLowerCase())))
+                        throw Error('Use a unique profile ID; at most 100 profiles.');
+                    const item=selected[0], settings: Obj={};
+                    for(const key of monitorFields) if(Object.prototype.hasOwnProperty.call(item.row,key))
+                        settings[key]=clone(item.row[key]);
+                    validateSettings(item.protocol,settings);
+                    if(own && !window.confirm('Update this profile in the draft? Linked monitor snapshots must be explicitly synchronized before validation.')) return;
+                    Object.defineProperty(catalog,id,{value:{Protocol:item.protocol,Settings:settings},enumerable:true,writable:true,configurable:true});
+                } else if (operation==='unlink') {
+                    if (selected.length!==1 || selected[0].row.MonitorProfile!==id)
+                        throw Error('Select a listener linked to this profile.');
+                    delete selected[0].row.MonitorProfile;
+                } else {
+                    if (!own) throw Error('Monitor profile not found.');
+                    if (operation==='delete') {
+                        if (linked.length) throw Error('Unlink all referenced listeners before deleting this profile.');
+                        if (!window.confirm('Delete unused profile from the draft?')) return;
+                        delete catalog[id];
+                    } else if (operation==='sync') {
+                        if (!linked.length) throw Error('No linked native listeners to synchronize.');
+                        if (!window.confirm('Synchronize all '+linked.length+' linked native monitor snapshots in this draft?')) return;
+                        for(const item of linked) apply(item,catalog[id],true);
+                    } else {
+                        if(selected.length!==1) throw Error('Select exactly one saved native listener.');
+                        apply(selected[0],catalog[id],operation==='link');
+                    }
+                }
+                cfg.MonitorProfiles=catalog;
+                const next=JSON.stringify(cfg,null,2);
+                if(next.length>524288) throw Error('Native candidate exceeds the editor limit.');
+                engine.value=next;
+                engine.dispatchEvent(new Event('input'));
+                result.textContent='Native monitor profile draft updated; validate the complete candidate before export.';
+            } catch(error) {
+                result.textContent='Native monitor profile edit rejected: '+String(error);
+            }
+        };
+        for(const operation of ['save','link','copy','sync','unlink','delete'])
+            $('native-profile-'+operation).onclick=()=>editProfile(operation);
         form.onsubmit = async e => {
             if ((e as SubmitEvent).submitter?.getAttribute('value') === 'cancel')
                 return;

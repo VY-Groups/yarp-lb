@@ -308,6 +308,46 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     tcpApp.Remove("UdpProbeIntervalSeconds");
     tcpApp["TcpApplicationProbe"] = new JsonObject { ["RequestBase64"]="UElORw0K", ["ExpectedPrefixBase64"]="UE9ORw0K" };
     Must(EngineConfigContract.Validate("l4",tcpAppConfig,false),"signed TCP application prefix probe accepted");
+    var linkedConfig = tcpAppConfig.DeepClone().AsObject();
+    var linkedTcp = linkedConfig["Tcp"]![0]!.AsObject();
+    linkedTcp["ProbeIntervalSeconds"]=2;
+    linkedTcp["MonitorProfile"]="tcp-ready";
+    linkedConfig["MonitorProfiles"]=new JsonObject { ["tcp-ready"]=new JsonObject {
+        ["Protocol"]="TCP", ["Settings"]=new JsonObject {
+            ["ProbeIntervalSeconds"]=2, ["TcpApplicationProbe"]=linkedTcp["TcpApplicationProbe"]!.DeepClone()
+        }
+    }};
+    Must(EngineConfigContract.Validate("l4",linkedConfig,false),"linked native TCP monitor snapshot accepted");
+    linkedConfig["MonitorProfiles"]!["tcp-ready"]!["Settings"]!["ProbeIntervalSeconds"]=3;
+    Must(!EngineConfigContract.Validate("l4",linkedConfig,false),"changed profile refuses divergent signed native snapshot");
+    linkedTcp["ProbeIntervalSeconds"]=3;
+    Must(EngineConfigContract.Validate("l4",linkedConfig,false),"explicitly synchronized native TCP snapshot accepted");
+    linkedTcp["MonitorProfile"]="TCP-READY";
+    Must(!EngineConfigContract.Validate("l4",linkedConfig,false),"native monitor link requires exact existing profile ID");
+    linkedTcp["MonitorProfile"]="tcp-ready";
+    linkedConfig["MonitorProfiles"]!["tcp-ready"]!["Protocol"]="UDP";
+    Must(!EngineConfigContract.Validate("l4",linkedConfig,false),"native profile rejects incompatible protocol");
+    linkedConfig["MonitorProfiles"]!["tcp-ready"]!["Protocol"]="TCP";
+    linkedConfig["MonitorProfiles"]!["tcp-ready-copy"]=linkedConfig["MonitorProfiles"]!["tcp-ready"]!.DeepClone();
+    Must(EngineConfigContract.Validate("l4",linkedConfig,false),"independent unassigned reusable native profile accepted");
+    linkedConfig["MonitorProfiles"]!["TCP-READY"]=linkedConfig["MonitorProfiles"]!["tcp-ready"]!.DeepClone();
+    Must(!EngineConfigContract.Validate("l4",linkedConfig,false),"case-colliding native profile IDs refused");
+    linkedConfig["MonitorProfiles"]!.AsObject().Remove("TCP-READY");
+    linkedConfig.Remove("MonitorProfiles");
+    Must(!EngineConfigContract.Validate("l4",linkedConfig,false),"cannot delete a referenced native profile");
+    linkedTcp.Remove("MonitorProfile");
+    Must(EngineConfigContract.Validate("l4",linkedConfig,false),"unlink preserves independent inline monitor snapshot");
+    var textConfig=weightedConfig.DeepClone().AsObject();
+    var textListener=textConfig["Udp"]![0]!.AsObject();
+    textListener["MonitorProfile"]="udp-ready";
+    textConfig["MonitorProfiles"]=new JsonObject { ["udp-ready"]=new JsonObject {
+        ["Protocol"]="UDP",["Settings"]=new JsonObject {
+            ["UdpProbeIntervalSeconds"]=1,["UdpProbePayload"]="health-check",["UdpProbeExpectedResponse"]="healthy"
+        }
+    }};
+    Must(EngineConfigContract.Validate("l4",textConfig,false),"linked native UDP text profile accepted");
+    textListener["UdpProbeExpectedResponse"]="wrong";
+    Must(!EngineConfigContract.Validate("l4",textConfig,false),"divergent UDP text profile snapshot refused");
     var originalProbe = tcpApp["TcpApplicationProbe"]!.DeepClone();
     tcpApp["TcpApplicationProbe"]!["RequestBase64"] = "";
     Must(EngineConfigContract.Validate("l4",tcpAppConfig,false),"signed server-first TCP banner probe accepted");
@@ -359,6 +399,20 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     dnsListener.Remove("UdpProbeExpectedResponse");
     dnsListener["UdpDnsProbe"] = new JsonObject { ["Name"]="health.example.test", ["ExpectedAddress"]="192.0.2.1" };
     Must(EngineConfigContract.Validate("l4",dnsConfig,false),"signed DNS priority probe accepted");
+    var dnsLinked=dnsConfig.DeepClone().AsObject();
+    var dnsLinkedListener=dnsLinked["Udp"]![0]!.AsObject();
+    dnsLinkedListener["MonitorProfile"]="dns-ready";
+    dnsLinked["MonitorProfiles"]=new JsonObject { ["dns-ready"]=new JsonObject {
+        ["Protocol"]="UDP",["Settings"]=new JsonObject {
+            ["UdpProbeIntervalSeconds"]=1,["UdpDnsProbe"]=dnsLinkedListener["UdpDnsProbe"]!.DeepClone()
+        }
+    }};
+    Must(EngineConfigContract.Validate("l4",dnsLinked,false),"linked direct DNS native profile accepted");
+    dnsLinkedListener["UdpDnsProbe"]!["ExpectedAddress"]="192.0.2.2";
+    Must(!EngineConfigContract.Validate("l4",dnsLinked,false),"divergent native DNS monitor snapshot refused");
+    dnsLinked["MonitorProfiles"]!["dns-ready"]!["Settings"]!["UdpDnsProbe"]!["ExpectedAddress"]="192.0.2.2";
+    Must(EngineConfigContract.Validate("l4",dnsLinked,false),"explicit DNS monitor synchronization accepted");
+
     dnsListener["UdpProbePayload"] = "mixed";
     Must(!EngineConfigContract.Validate("l4",dnsConfig,false),"mixed DNS and text probe refused");
     dnsListener.Remove("UdpProbePayload");

@@ -103,7 +103,14 @@ internal static class L4TcpApplicationMonitorAcceptance
             ["ProbeIntervalSeconds"] = 1, ["TcpApplicationProbe"] = Probe(),
             ["Backends"] = new JsonArray(new JsonObject { ["Host"] = "127.0.0.1", ["Port"] = backendPort })
         };
-        var config = new JsonObject { ["Tcp"] = new JsonArray(listener), ["Udp"] = new JsonArray() };
+        listener["MonitorProfile"]="tcp-ready";
+        var config = new JsonObject { ["Tcp"] = new JsonArray(listener), ["Udp"] = new JsonArray(),
+            ["MonitorProfiles"]=new JsonObject { ["tcp-ready"]=new JsonObject {
+                ["Protocol"]="TCP",["Settings"]=new JsonObject {
+                    ["ProbeIntervalSeconds"]=1,["TcpApplicationProbe"]=Probe()
+                }
+            }}
+        };
         var file = Path.Combine(scratch, "tcp-app-monitor.json");
         Process Start(string path)
         {
@@ -113,10 +120,17 @@ internal static class L4TcpApplicationMonitorAcceptance
         }
 
         // Exercise the actual native startup contract, not only the shared parser.
-        foreach (var variant in new[] { "null", "alias", "proxy", "udp", "malformed", "mixed", "interval-alias" })
+        foreach (var variant in new[] { "null", "alias", "proxy", "udp", "malformed", "mixed", "interval-alias", "profile-missing", "profile-divergence", "profile-link-alias" })
         {
             var rejected = config.DeepClone().AsObject();
             var row = rejected["Tcp"]![0]!.AsObject();
+            // Keep the original native parser rejection tests independent of
+            // profile mismatch; only the new variants use the linked contract.
+            if (!variant.StartsWith("profile-",StringComparison.Ordinal))
+            {
+                rejected.Remove("MonitorProfiles");
+                row.Remove("MonitorProfile");
+            }
             switch (variant)
             {
                 case "null": row["TcpApplicationProbe"] = null; break;
@@ -130,6 +144,9 @@ internal static class L4TcpApplicationMonitorAcceptance
                 case "malformed": row["TcpApplicationProbe"]!["ExpectedPrefixBase64"] = "bad"; break;
                 case "mixed": row["UdpProbePayload"] = "wrong-protocol"; row["UdpProbeExpectedResponse"] = "reply"; break;
                 case "interval-alias": row.Remove("ProbeIntervalSeconds"); row["probeIntervalSeconds"] = 1; break;
+                case "profile-missing": rejected.Remove("MonitorProfiles"); break;
+                case "profile-divergence": rejected["MonitorProfiles"]!["tcp-ready"]!["Settings"]!["ProbeIntervalSeconds"]=2; break;
+                case "profile-link-alias": row.Remove("MonitorProfile"); row["monitorProfile"]="tcp-ready"; break;
             }
             var invalidFile = Path.Combine(scratch, "tcp-app-rejected-" + variant + ".json");
             await File.WriteAllTextAsync(invalidFile, rejected.ToJsonString(), ct);

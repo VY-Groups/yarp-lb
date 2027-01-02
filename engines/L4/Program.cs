@@ -60,8 +60,9 @@ var configurationBytes = File.ReadAllBytes(args[0]);
 using var configurationReader = new StreamReader(new MemoryStream(configurationBytes), detectEncodingFromByteOrderMarks: true);
 var configurationText = configurationReader.ReadToEnd();
 using (var parsedConfiguration = JsonDocument.Parse(configurationText))
-    if (!L4TcpApplicationMonitor.HasCanonicalProperties(parsedConfiguration.RootElement))
-        throw new InvalidDataException("Invalid TCP application probe property.");
+    if (!L4TcpApplicationMonitor.HasCanonicalProperties(parsedConfiguration.RootElement) ||
+        !L4MonitorProfileRegistry.Validate(parsedConfiguration.RootElement))
+        throw new InvalidDataException("Invalid TCP application probe or linked monitor profile.");
 var config = JsonSerializer.Deserialize<L4Config>(configurationText, new JsonSerializerOptions
 {
     PropertyNameCaseInsensitive = true
