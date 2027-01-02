@@ -146,3 +146,22 @@ result through the existing two-person approval flow. Backend and signed
 fleet validation still reject divergent linked snapshots. Browser regression
 covers cancellation, synchronization and snapshot isolation. Exact-head CI
 and independent review remain required.
+
+### Phase 4 — advanced HTTP response matching (candidate)
+
+- Opt-in `ADC.Health.ExpectedStatus` accepts a canonical exact 2xx status;
+  `ADC.Health.ExpectedBodyPrefixBase64` accepts canonical Base64 for 1–512
+  raw entity bytes. Omitting both preserves existing health behavior. When
+  both are set they must both match; compound AND/OR applies the same criteria
+  independently to each HTTP probe. Compressed responses are refused when
+  prefix matching is enabled. No regex, substring scanning, or full-body
+  buffering; one native active-probe cancellation deadline covers the reads.
+- Only internally marked active GET probes are evaluated. Configured
+  response matching requires fresh generation-bound successful evidence,
+  enabled same-origin health, and no proxy, alternate health origin, or panic
+  fallback. Ordinary forwarded requests are not replayed or modified.
+- Reviewed reusable profiles, linked group snapshots and signed receivers
+  carry both criteria; profile synchronization remains explicit.
+- Browser, signed config and real L7 traffic acceptance are required on the
+  exact candidate. Manual diagnostic probes and unified L4/L7 monitor
+  lifecycle remain separate; physical release gate #36 is unchanged.

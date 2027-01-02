@@ -30,6 +30,12 @@ internal static class MonitorProfileRegistryTests
         meta["RiseFall.Rise"] = "11";
         Check(MonitorProfileRegistry.Validate(payload) is not null, "out of bounds threshold rejected");
         meta["RiseFall.Rise"] = "2";
+        meta[HttpResponseMatch.StatusKey] = "200";
+        meta[HttpResponseMatch.PrefixKey] = "UkVBRFk=";
+        Check(MonitorProfileRegistry.Validate(payload) is null, "profile accepts response match metadata");
+        meta[HttpResponseMatch.PrefixKey] = "bad!";
+        Check(MonitorProfileRegistry.Validate(payload) is not null, "profile rejects malformed response prefix");
+        meta[HttpResponseMatch.PrefixKey] = "UkVBRFk=";
         Check(MonitorProfileRegistry.Validate(payload) is null, "valid registry remains accepted");
     }
 }

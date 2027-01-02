@@ -262,7 +262,8 @@ app.MapReverseProxy(proxyPipeline =>
     proxyPipeline.Use(async (context, next) =>
     {
         var feature = context.GetReverseProxyFeature();
-        if (feature.Cluster.Config.Metadata?.ContainsKey(ActiveCompoundSettings.ModeKey) == true)
+        if (feature.Cluster.Config.Metadata?.ContainsKey(ActiveCompoundSettings.ModeKey) == true ||
+            HttpResponseMatch.HasCriteria(feature.Cluster.Config.Metadata))
         {
             feature.AvailableDestinations = feature.AvailableDestinations
                 .Where(d => CompoundReadinessEvidence.Eligible(feature.Cluster, d)).ToArray();

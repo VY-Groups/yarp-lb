@@ -61,6 +61,38 @@ internal static class ActiveCompoundHealthTests
         Check(CompoundReadinessEvidence.IsReady(generation, destination), "fresh successful evidence");
         Check(!CompoundReadinessEvidence.IsReady(nextGeneration, destination), "changed cluster generation invalidates evidence");
         Check(!CompoundReadinessEvidence.IsReady(generation, changedDestination), "changed destination generation invalidates evidence");
+        var matchMetadata = new Dictionary<string,string> { [HttpResponseMatch.StatusKey] = "200",
+            [HttpResponseMatch.PrefixKey] = "UkVBRFk=" };
+        Check(HttpResponseMatch.TryRead(matchMetadata, out var match) && match is not null, "valid status and canonical prefix");
+        foreach (var value in new[] {"199","300"," 200","0200","200 "})
+            Check(!HttpResponseMatch.TryRead(new Dictionary<string,string>{{HttpResponseMatch.StatusKey,value}},out _),
+                "invalid status refused: " + value);
+        foreach (var value in new[] {"", "UkVBRFk= ", "!!!", Convert.ToBase64String(new byte[513])})
+            Check(!HttpResponseMatch.TryRead(new Dictionary<string,string>{{HttpResponseMatch.PrefixKey,value}},out _),
+                "invalid or oversized prefix refused");
+        Check(!HttpResponseMatch.TryRead(new Dictionary<string,string>{{HttpResponseMatch.StatusKey.ToLowerInvariant(),"200"}},out _),
+            "case alias refused");
+        foreach (var (status, body, expected) in new[] {
+            (HttpStatusCode.OK,"READY-extra",true), (HttpStatusCode.Accepted,"READY",false),
+            (HttpStatusCode.OK,"WRONG",false), (HttpStatusCode.OK,"REA",false),
+            (HttpStatusCode.ServiceUnavailable,"READY",false) })
+        {
+            using var response = new HttpResponseMessage(status) { Content = new StringContent(body) };
+            Check(await match!.MatchesAsync(response,CancellationToken.None) == expected,
+                $"response match: {(int)status} / {body}");
+        }
+        using (var compressed = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("READY") })
+        {
+            compressed.Content.Headers.ContentEncoding.Add("gzip");
+            Check(!await match!.MatchesAsync(compressed,CancellationToken.None), "encoded body refused");
+        }
+        using (var aborted = new CancellationTokenSource())
+        using (var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("READY") })
+        {
+            aborted.Cancel();
+            try { await match!.MatchesAsync(response,aborted.Token); throw new Exception("canceled match accepted"); }
+            catch(OperationCanceledException) { Check(true,"canceled body match cannot be healthy"); }
+        }
         var listener = new TcpListener(IPAddress.Loopback, 0);
         listener.Start();
         try

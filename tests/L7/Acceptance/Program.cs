@@ -101,7 +101,7 @@ async Task<int> InFlight(string url)
     return json.RootElement.GetProperty("count").GetInt32();
 }
 
-void Configure(string policy, int aWeight, int bWeight, bool drainA = false, int slowStartA = 0, bool drainKillA = false, bool riseFall = false, bool backupB = false, bool activeHealth = true, bool passiveHealth = false, string? compoundMode = null)
+void Configure(string policy, int aWeight, int bWeight, bool drainA = false, int slowStartA = 0, bool drainKillA = false, bool riseFall = false, bool backupB = false, bool activeHealth = true, bool passiveHealth = false, string? compoundMode = null, bool responseMatch = false)
 {
     var config = new {
         ReverseProxy = new {
@@ -147,6 +147,13 @@ void Configure(string policy, int aWeight, int bWeight, bool drainA = false, int
         var metadata = json["ReverseProxy"]!["Clusters"]!["api"]!["Metadata"]!;
         metadata["ADC.Health.CompoundMode"] = compoundMode;
         metadata["ADC.Health.SecondaryPath"] = "/health/secondary";
+    }
+    if (responseMatch)
+    {
+        var pool = json["ReverseProxy"]!["Clusters"]!["api"]!;
+        pool["HealthCheck"]!["Active"]!["Path"] = "/health/match";
+        pool["Metadata"]!["ADC.Health.ExpectedStatus"] = "200";
+        pool["Metadata"]!["ADC.Health.ExpectedBodyPrefixBase64"] = "UkVBRFk=";
     }
     File.WriteAllText(staged, json.ToJsonString(options), Encoding.UTF8);
     if (File.Exists(path)) File.Move(staged, path, overwrite: true);
@@ -358,6 +365,35 @@ try
         return result.Success == 40 && result.Nodes.ContainsKey("A") && result.Nodes.ContainsKey("B");
     });
     Record("compound-active-health", new { andFailover = true, allDown503 = true, orRecovery = true, generationRecovery = true });
+
+    Configure("RoundRobin", 1, 1, responseMatch: true);
+    await WaitFor("HTTP response match admits both origins", async () =>
+    {
+        var result = await Sample(40, 1);
+        return result.Success == 40 && result.Nodes.ContainsKey("A") && result.Nodes.ContainsKey("B");
+    });
+    async Task SetMatch(string url,string mode)
+    {
+        using var response = await client.PostAsync(url + "/lab/match/" + mode,null);
+        response.EnsureSuccessStatusCode();
+    }
+    await SetMatch(aUrl,"wrong-status");
+    await WaitFor("HTTP exact 200 excludes otherwise successful 202", () => RoutesOnly("B"));
+    await SetMatch(bUrl,"wrong-body");
+    await WaitFor("HTTP 200 with wrong prefix fails closed", () => IsStatus(proxy + "/api/identity",HttpStatusCode.ServiceUnavailable));
+    await SetMatch(aUrl,"short-body");
+    // Repeated probe cycles must not interpret a truncated prefix as a success.
+    await Task.Delay(2500);
+    Require(await IsStatus(proxy + "/api/identity",HttpStatusCode.ServiceUnavailable),"short response prefix refused");
+    await SetMatch(aUrl,"ready");
+    await WaitFor("HTTP response matching recovers A", () => RoutesOnly("A"));
+    await SetMatch(bUrl,"ready");
+    await WaitFor("HTTP response matching recovers both", async () =>
+    {
+        var result = await Sample(40, 1);
+        return result.Success == 40 && result.Nodes.ContainsKey("A") && result.Nodes.ContainsKey("B");
+    });
+    Record("http-response-matching",new { exactStatus = true, wrongPrefixRefused = true, shortPrefixRefused = true, recovery = true });
 
     Configure("WeightedRoundRobin", 3, 1);
     await Task.Delay(2500);

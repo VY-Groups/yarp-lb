@@ -35,10 +35,11 @@ public sealed class ActiveCompoundConfigFilter : IProxyConfigFilter
     public ValueTask<ClusterConfig> ConfigureClusterAsync(ClusterConfig cluster, CancellationToken cancel)
     {
         if (!ActiveCompoundSettings.TryRead(cluster.Metadata, out var settings) ||
-            (settings is not null &&
+            !HttpResponseMatch.TryRead(cluster.Metadata, out var match) ||
+            ((settings is not null || match is not null) &&
              (cluster.HealthCheck?.Active?.Enabled != true ||
               !CompoundProbeSettings.ValidPath(cluster.HealthCheck.Active.Path) ||
-              cluster.HealthCheck.Active.Path == settings.SecondaryPath ||
+              (settings is not null && cluster.HealthCheck.Active.Path == settings.SecondaryPath) ||
               cluster.HealthCheck.AvailableDestinationsPolicy != "HealthyAndUnknown" ||
               cluster.HttpClient?.WebProxy is not null ||
               (cluster.Destinations?.Values.Any(d => !string.IsNullOrEmpty(d.Health)) ?? false))))
@@ -118,14 +119,16 @@ public sealed class CompoundProbingRequestFactory(IProbingRequestFactory inner) 
     public HttpRequestMessage CreateRequest(ClusterModel cluster, DestinationModel destination)
     {
         var request = inner.CreateRequest(cluster, destination);
-        if (!ActiveCompoundSettings.TryRead(cluster.Config.Metadata, out var settings))
+        if (!ActiveCompoundSettings.TryRead(cluster.Config.Metadata, out var settings) ||
+            !HttpResponseMatch.TryRead(cluster.Config.Metadata, out var match))
         {
             request.Dispose();
             throw new InvalidOperationException("Invalid active compound health settings.");
         }
-        if (settings is not null)
+        if (settings is not null || match is not null)
         {
-            request.Options.Set(ActiveCompoundSettings.ProbeKey, settings);
+            if (settings is not null) request.Options.Set(ActiveCompoundSettings.ProbeKey, settings);
+            if (match is not null) request.Options.Set(HttpResponseMatch.ProbeKey, match);
             request.Options.Set(CompoundReadinessEvidence.EvidenceKey, CompoundReadinessEvidence.Begin(cluster, destination));
         }
         return request;
@@ -169,7 +172,8 @@ public sealed class CompoundForwarderFactory(ILogger<ForwarderHttpClientFactory>
     }
 
     protected override HttpMessageHandler WrapHandler(ForwarderHttpClientContext context, HttpMessageHandler handler) =>
-        ActiveCompoundSettings.TryRead(context.NewMetadata, out var settings) && settings is not null
+        (ActiveCompoundSettings.TryRead(context.NewMetadata, out var settings) && settings is not null ||
+         HttpResponseMatch.HasCriteria(context.NewMetadata))
             ? new CompoundProbeHandler(handler) : handler;
 }
 
@@ -178,15 +182,24 @@ public sealed class CompoundProbeHandler(HttpMessageHandler inner) : DelegatingH
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
     {
         // All ordinary requests retain exactly the original forwarding behavior.
-        if (!request.Options.TryGetValue(ActiveCompoundSettings.ProbeKey, out var settings))
+        request.Options.TryGetValue(ActiveCompoundSettings.ProbeKey, out var settings);
+        request.Options.TryGetValue(HttpResponseMatch.ProbeKey, out var match);
+        if (settings is null && match is null)
             return await base.SendAsync(request, token);
 
         request.Options.TryGetValue(CompoundReadinessEvidence.EvidenceKey, out var evidence);
         var ready = false;
         try
         {
+        if (request.Method != HttpMethod.Get) return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+        if (settings is null)
+        {
+            ready = await HttpAsync(request, match, token);
+            token.ThrowIfCancellationRequested();
+            return new HttpResponseMessage(ready ? HttpStatusCode.OK : HttpStatusCode.ServiceUnavailable);
+        }
         var primary = request.RequestUri;
-        if (primary is null || request.Method != HttpMethod.Get ||
+        if (primary is null ||
             !CompoundProbeSettings.TryTarget(primary, settings.SecondaryPath, out var secondary))
             return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
 
@@ -197,8 +210,8 @@ public sealed class CompoundProbeHandler(HttpMessageHandler inner) : DelegatingH
         };
         additional.Headers.Host = request.Headers.Host;
         var tcpTask = TcpAsync(primary, token);
-        var primaryTask = HttpAsync(request, token);
-        var secondaryTask = HttpAsync(additional, token);
+        var primaryTask = HttpAsync(request, match, token);
+        var secondaryTask = HttpAsync(additional, match, token);
         var outcomes = await Task.WhenAll(tcpTask, primaryTask, secondaryTask);
         token.ThrowIfCancellationRequested();
         ready = outcomes[0] && (settings.Mode == "AND"
@@ -209,14 +222,15 @@ public sealed class CompoundProbeHandler(HttpMessageHandler inner) : DelegatingH
         finally { evidence?.Complete(ready && !token.IsCancellationRequested); }
     }
 
-    private async Task<bool> HttpAsync(HttpRequestMessage request, CancellationToken token)
+    private async Task<bool> HttpAsync(HttpRequestMessage request, HttpResponseMatch? match, CancellationToken token)
     {
         try
         {
             using var response = await base.SendAsync(request, token);
-            return response.IsSuccessStatusCode;
+            return match is null ? response.IsSuccessStatusCode : await match.MatchesAsync(response, token);
         }
         catch (HttpRequestException) { return false; }
+        catch (IOException) { return false; }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { return false; }
     }
 
