@@ -4,6 +4,7 @@ set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted && $EUID == 0 && $# == 3 ]]
 root=/var/lib/gatewaycore-adc
 fixture=/opt/gatewaycore-identity-ci
+pins="$root/controller/ci-approval-pins"
 [[ ! -e "$fixture" && ! -L "$fixture" && ! -e "$root" && ! -L "$root" ]]
 dotnet_bin="$(command -v dotnet)"
 mkdir -m 0755 "$fixture"
@@ -12,6 +13,8 @@ cp -r -- "$2" "$fixture/l4"
 chown -R root:root "$fixture"
 chmod -R a+rX,go-w "$fixture"
 bash ops/adc/provision-identities.sh
+# Keep approval inputs away from hosted executable/cache directory ancestors.
+mkdir -m 0700 -- "$pins"
 
 identity() {
     local role=$1
@@ -51,6 +54,7 @@ challenge=$(openssl rand -hex 32 | tr '[:lower:]' '[:upper:]')
 approval="$root/controller/deployment-identity/approval.in"
 (umask 077; printf 'GCDI1.%s.hosted-node.%s.%s.%s' "$deployment" "${key[controller]}" "${key[gateway]}" "${key[l4]}" > "$approval")
 pin=$(sha256sum "$approval" | cut -d ' ' -f 1 | tr '[:lower:]' '[:upper:]')
+(umask 077; set -o noclobber; printf '%s' "$pin" > "$pins/deployment-approval.pin")
 for role in gateway l4; do
     account="gateway-$role"
     install -o "$account" -g "$account" -m 0600 "$approval" "${directory[$role]}/approval.in"

@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using GatewayCore.Licensing;
+using GatewayCore.Gslb.Contracts;
 
 // Test-only ephemeral signing keys; no issuer or reusable private key ships.
 using var signer = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -12,6 +13,64 @@ var binding = Convert.ToHexString(SHA256.HashData(installation.ExportSubjectPubl
 var now = DateTimeOffset.FromUnixTimeSeconds(1800000000);
 var keys = new Dictionary<string, byte[]> { ["test-1"] = signer.ExportSubjectPublicKeyInfo() };
 var verifier = new OfflineLicenseVerifier(keys);
+if(args is ["--ci-protected-deployment-fence",var operation,var transaction,var minimum])
+{
+    if(!OperatingSystem.IsLinux()||Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true"||
+        Environment.GetEnvironmentVariable("RUNNER_ENVIRONMENT")!="github-hosted"||!long.TryParse(minimum,out var epoch))
+        throw new InvalidOperationException("Disposable hosted controller fence fixture only.");
+    const string controllerPath="/var/lib/gatewaycore-adc/controller";
+    var phase="protected-store";
+    try
+    {
+        void Private(string path)=>PrivateKeyFileSecurity.ValidateLinuxPrivateStateDirectory(path,"Disposable controller state");
+        byte[] Read(string dir,string name,int max)
+        {
+            Private(dir);
+            return PrivateKeyFileSecurity.ReadPrivateFileBytes(Path.Combine(dir,name),"Disposable controller authority",max,requireSingleLink:true);
+        }
+        Private(controllerPath);
+        string Pin(string name)=>AdcDeploymentFixturePins.Read(controllerPath,name);
+        var commissioning=new AdcDeploymentQuorumCommissioning(controllerPath,
+            pin=>AdcDeploymentIdentityFiles.RequireApprovedIdentity("controller",Path.Combine(controllerPath,"deployment-identity"),pin,Private),
+            _=>throw new InvalidOperationException("Fixture must not create protected state."),Read,
+            (_,_,_)=>throw new InvalidOperationException("Fixture must not write protected state."),true);
+        using var timeout=new CancellationTokenSource(TimeSpan.FromSeconds(75));
+        phase="approval-pin";
+        var approvedPin=Pin("deployment-approval.pin");
+        phase="manifest-pin";
+        var manifestPin=Pin("deployment-quorum-authority-manifest.pin");
+        phase="open-writer";
+        using var quorum=await commissioning.OpenWritable(approvedPin,manifestPin,timeout.Token);
+        phase="quorum-operation";
+        switch(operation)
+        {
+            case "verify":await quorum.VerifyAvailability(timeout.Token);break;
+            case "acquire":Console.WriteLine((await quorum.Acquire(transaction,epoch,timeout.Token)).Epoch);break;
+            case "assert":await quorum.Assert(transaction,epoch,timeout.Token);break;
+            case "recover":Console.WriteLine(await quorum.RecoverOwnEpoch(transaction,timeout.Token));break;
+            case "release":await quorum.Release(transaction,epoch,"rolled-back",timeout.Token);break;
+            case "wrong-outcome":await quorum.Release(transaction,epoch,"activated",timeout.Token);break;
+            default:throw new InvalidDataException("Unknown hosted fence operation.");
+        }
+    }
+    catch(Exception e)
+    {
+        // Safe fixed classifications only: never emit file paths, secrets or raw HTTP response.
+        var reason=e.Message switch
+        {
+            "Etcd request refused."=>"etcd-request-refused",
+            "No consistent authenticated Raft majority."=>"majority-not-consistent",
+            "Unconfirmed quorum acquisition response."=>"unconfirmed-cas",
+            "Quorum epoch not above durable node high-water; preserve fence for reconciliation."=>"epoch-unconfirmed",
+            "Exact independent authority commissioning marker required."=>"commissioning-marker",
+            "Unexpected deployment quorum permission."=>"unexpected-permission",
+            _=>"classified-type-only"
+        };
+        Console.Error.WriteLine("Deployment authority refused: "+e.GetType().Name+" "+phase+" "+reason);
+        Environment.ExitCode=1;
+    }
+    return;
+}
 if(args is ["--ci-deployment-role-proof",var approvalPath,var approvalPin,var role,var challenge,var proofPath])
 {
     if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true" ||

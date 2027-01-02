@@ -9,6 +9,11 @@ ADC authority migration are separate work; do not equate their acceptance.
 
 # GatewayCore — Codex handoff, verified repository snapshot
 
+
+## 2026-12-29 — license-free commissioning continuation
+- Independent reviewer merged #682 at `93f137441f196b4af33c38c7e7306065f5f7e99d` after 37/37 workflows passed. #683 previously passed 29/29 stacked workflows and is synchronized with main at `a34e134bfd5b35a6dc91b1e00f872366b8b58775`, preserving the reviewed tree exactly; fresh CI and independent review remain required.
+- Next #681 increment adds schema-2 independently scoped etcd authentication, exact reader/writer grants, protected controller opening and persistent fence tests. Shipping mutation commands are not exposed; signed configuration/role proof runtime, managed installers, recovery/rollback, Redis lifecycle and physical #36 remain separate. Production NO-GO.
+
 ## 2026-12-28 — Phase 3 merged; reconcile Phase 4 and license-free packages
 
 - Independent reviewer merged #675 into `main` at `3c0b2ba70edff5aa0e21c069b2ebb9ceffe3218d`. At reconciliation, the exact merge commit had 20 passing and eight running push workflows; do not equate merge with completed post-merge acceptance.

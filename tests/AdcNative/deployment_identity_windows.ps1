@@ -474,6 +474,20 @@ try{
     Must (-not (Test-Path -LiteralPath $quorumInstalled)) 'Refused controller quorum operation published installed state'
     Must (-not (Test-Path -LiteralPath (Join-Path $root 'controller\quorum'))) 'Unexpected legacy quorum state'
     Write-Host 'ADC_WINDOWS_DEPLOYMENT_QUORUM_STAGING_REFUSALS_VERIFIED'
+    # Schema-2 authority staging is deliberately independent of the
+    # existing mTLS-only store and uses the same privileged DACL checks.
+    $authorityStage=Join-Path $root 'controller\deployment-quorum-authority-import'
+    $authorityInstalled=Join-Path $root 'controller\deployment-quorum-authority'
+    Refuse-ControllerQuorum @('quorum-authority-prepare',('0'*64))
+    Must (-not (Test-Path -LiteralPath $authorityStage)) 'Wrong approval created authority staging'
+    Must ((Invoke-Controller @('quorum-authority-prepare',$pin)) -ceq 'ADC_DEPLOYMENT_QUORUM_STAGING_READY') 'Controller scoped authority staging not created'
+    Must ((Get-Acl -LiteralPath $authorityStage).AreAccessRulesProtected) 'Scoped authority staging must use protected DACL'
+    Refuse-ControllerQuorum @('quorum-authority-prepare',$pin)
+    Refuse-ControllerQuorum @('quorum-authority-import',$pin,('0'*64))
+    Refuse-ControllerQuorum @('quorum-authority-verify',$pin,('0'*64))
+    Must (-not (Test-Path -LiteralPath $authorityInstalled)) 'Refused authority operation published installed state'
+    Must (-not (Test-Path -LiteralPath $quorumInstalled)) 'Scoped authority staging mutated schema-1 store'
+    Write-Host 'ADC_WINDOWS_DEPLOYMENT_AUTHORITY_STAGING_REFUSALS_VERIFIED'
     Must ((Invoke-Controller @('verify',$pin)) -ceq $scope) 'Controller scope changed'
     $challenge=Random-Hex
     Verify-Proof 'controller' (Invoke-Controller @('proof',$pin,$challenge)) $approval $pin $challenge

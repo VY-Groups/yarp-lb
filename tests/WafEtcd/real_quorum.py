@@ -44,7 +44,7 @@ def checked(args, timeout=30):
     return result.stdout.decode("utf-8", "strict").strip()
 
 
-def certs(folder, extra_client_subjects=()):
+def certs(folder, extra_client_subjects=(), no_cn=()):
     folder.mkdir(mode=0o700)
     ca = folder / "ca.pem"
     ca_key = folder / "ca.key"
@@ -72,7 +72,7 @@ def certs(folder, extra_client_subjects=()):
             ("subjectAltName=IP:127.0.0.1,DNS:" + subject + "\n" if server else ""),
             encoding="ascii")
         checked(["openssl", "req", "-new", "-nodes", "-newkey", "rsa:2048",
-                 "-subj", "/CN=" + subject, "-keyout", str(key),
+                 "-subj", ("/OU=" if subject in no_cn else "/CN=") + subject, "-keyout", str(key),
                  "-out", str(csr)])
         checked(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca),
                  "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(crt),
@@ -87,7 +87,36 @@ def certs(folder, extra_client_subjects=()):
     return str(ca), identities
 
 
-def post(url, body, ca, certificate, key):
+class EtcdHttpError(RuntimeError):
+    # Only source-owned classifications; never emit an arbitrary response
+    # string, credentials, bearer token or private data in test logs.
+    def __init__(self, status, raw):
+        self.status = status
+        self.reason = "unclassified"
+        self.grpc_code = None
+        if raw == b"CommonName of client sending a request against gateway will be ignored and not used as expected\n":
+            self.reason = "gateway-client-cn-rejected"
+            super().__init__("etcd-http-" + str(status))
+            return
+        try:
+            doc = json.loads(raw) if len(raw) <= 65536 else {}
+            message = doc.get("message", doc.get("error"))
+            self.grpc_code = doc.get("code") if isinstance(doc.get("code"), int) else None
+            self.reason = {
+                "etcdserver: authentication is not enabled": "auth-not-enabled",
+                "etcdserver: authentication failed, invalid user ID or password": "credentials-rejected",
+                "etcdserver: invalid auth token": "token-rejected",
+                "etcdserver: permission denied": "permission-denied",
+                "etcdserver: user name is empty": "user-missing",
+                "etcdserver: revision of auth store is old": "auth-revision-old",
+                "etcdserver: invalid auth management": "invalid-auth-management",
+            }.get(message, "unclassified")
+        except (ValueError, TypeError, AttributeError):
+            self.grpc_code = None
+        super().__init__("etcd-http-" + str(status))
+
+
+def post(url, body, ca, certificate, key, token=None):
     host, port = url
     ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca)
     ctx.check_hostname = True
@@ -96,9 +125,11 @@ def post(url, body, ca, certificate, key):
     conn = http.client.HTTPSConnection(host, port, timeout=3, context=ctx)
     try:
         resource, payload = body
-        conn.request("POST", resource, json.dumps(payload).encode("ascii"),
-                     {"Content-Type": "application/json",
-                      "Accept": "application/json", "Connection": "close"})
+        headers = {"Content-Type": "application/json",
+                   "Accept": "application/json", "Connection": "close"}
+        if token is not None:
+            headers["Authorization"] = token
+        conn.request("POST", resource, json.dumps(payload).encode("ascii"), headers)
         response = conn.getresponse()
         raw = response.read(65537)
         if response.status != 200:
@@ -106,7 +137,7 @@ def post(url, body, ca, certificate, key):
             # response body, certificate, headers or private etcd values.
             code = response.status if response.status in (
                 400, 401, 403, 404, 408, 429, 500, 502, 503, 504) else 999
-            raise RuntimeError("etcd-http-" + str(code))
+            raise EtcdHttpError(code, raw)
         if len(raw) > 65536:
             raise RuntimeError("etcd-http-oversized")
         return json.loads(raw)
