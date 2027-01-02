@@ -21,4 +21,5 @@
   <Import Project="../../src/CommercialEngine/CommercialEngine.props" />
   <ItemGroup><Compile Include="../../control-center/L4DnsMonitor.cs" Link="L4DnsMonitor.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../../control-center/L4TcpApplicationMonitor.cs" Link="L4TcpApplicationMonitor.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../control-center/L4MonitorProfileRegistry.cs" Link="L4MonitorProfileRegistry.cs" /></ItemGroup>
 </Project>

@@ -196,6 +196,7 @@ public static class EngineConfigContract
             }
             return true;
         }
+        if (!L4MonitorProfileRegistry.Validate(JsonSerializer.SerializeToElement(config))) return false;
         if (config["Tcp"] is not JsonArray tcp || config["Udp"] is not JsonArray udp ||
             tcp.Count+udp.Count is < 1 or > 20) return false;
         var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);

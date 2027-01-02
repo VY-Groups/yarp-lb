@@ -92,8 +92,14 @@ internal static class L4DnsMonitorAcceptance
         {
             Tcp = Array.Empty<object>(),
             Udp = new[] { new { Name = "dns-monitor", ListenHost = "127.0.0.1", ListenPort = port,
-                UdpDnsProbe = new { Name = "health.example.test", ExpectedAddress = "192.0.2.1" },
-                UdpProbeIntervalSeconds = 1, Backends = new[] { new { Host = "127.0.0.1", Port = backendPort } } } }
+                MonitorProfile = "dns-ready", UdpDnsProbe = new { Name = "health.example.test", ExpectedAddress = "192.0.2.1" },
+                UdpProbeIntervalSeconds = 1, Backends = new[] { new { Host = "127.0.0.1", Port = backendPort } } } },
+            MonitorProfiles = new Dictionary<string,object> { ["dns-ready"] = new {
+                Protocol = "UDP", Settings = new {
+                    UdpDnsProbe = new { Name = "health.example.test", ExpectedAddress = "192.0.2.1" },
+                    UdpProbeIntervalSeconds = 1
+                }
+            }}
         }), ct);
         var start = new ProcessStartInfo("dotnet") { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true };
         start.ArgumentList.Add(dll);

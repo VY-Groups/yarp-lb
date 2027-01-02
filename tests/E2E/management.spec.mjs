@@ -284,6 +284,27 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await expect(page.locator('#native-tcp-probe-prefix')).toHaveValue('UE9ORw0K');
     expect(JSON.parse(await page.locator('#native-engine-candidate').inputValue()).Tcp[0].BalancingPolicy).toBe('SourceIpHash');
     expect(JSON.parse(await page.locator('#native-engine-candidate').inputValue()).Tcp[0].RequireSharedPersistence).toBe(true);
+    await page.locator('#native-profile-id').fill('tcp-ready');
+    await page.locator('#native-profile-save').click();
+    await page.locator('#native-profile-link').click();
+    let nativeProfileDraft=JSON.parse(await page.locator('#native-engine-candidate').inputValue());
+    expect(nativeProfileDraft.Tcp[0].MonitorProfile).toBe('tcp-ready');
+    expect(nativeProfileDraft.MonitorProfiles['tcp-ready'].Settings.TcpApplicationProbe).toEqual({RequestBase64:'UElORw0K',ExpectedPrefixBase64:'UE9ORw0K'});
+    await page.locator('#native-profile-delete').click();
+    await expect(page.locator('#listener-candidate-result')).toContainText('Unlink all referenced listeners');
+    const preservedBackends=nativeProfileDraft.Tcp[0].Backends;
+    nativeProfileDraft.MonitorProfiles['tcp-ready'].Settings.ProbeIntervalSeconds=3;
+    await page.locator('#native-engine-candidate').fill(JSON.stringify(nativeProfileDraft));
+    page.once('dialog', dialog=>dialog.accept());
+    await page.locator('#native-profile-sync').click();
+    nativeProfileDraft=JSON.parse(await page.locator('#native-engine-candidate').inputValue());
+    expect(nativeProfileDraft.Tcp[0].ProbeIntervalSeconds).toBe(3);
+    expect(nativeProfileDraft.Tcp[0].Backends).toEqual(preservedBackends);
+    await page.locator('#native-profile-unlink').click();
+    nativeProfileDraft=JSON.parse(await page.locator('#native-engine-candidate').inputValue());
+    expect(nativeProfileDraft.Tcp[0].MonitorProfile).toBeUndefined();
+    expect(nativeProfileDraft.Tcp[0].TcpApplicationProbe).toEqual({RequestBase64:'UElORw0K',ExpectedPrefixBase64:'UE9ORw0K'});
+
     await page.locator('#confirm').click();
     await expect(page.locator('#listener-candidate-result')).toContainText('Candidate validated. No configuration changed');
     draftPlan.listeners.push({id:'native-dns-udp',ip:'127.0.0.1',port:19004,protocol:'UDP'});

@@ -186,3 +186,21 @@ new-flow refusal, established-flow preservation and recovery. This does not
 implement HTTP-aware status/body matching, TLS probes, a unified cross-engine
 profile registry or deployment. Hosted exact-head CI and independent review
 remain required.
+
+### Phase 4 — reusable native monitor snapshots (candidate)
+
+Native configurations may add at most 100 exact-ID `MonitorProfiles` entries.
+Each is a protocol and a bounded `Settings` snapshot of the existing TCP
+application-prefix, UDP text, or direct authoritative UDP DNS probe fields
+(including the respective explicit interval). A listener may set
+`MonitorProfile` to link its inline monitor fields to an exact profile ID.
+The signed agent validator and native startup share one validation contract.
+Editing a referenced profile without explicitly synchronizing all linked
+snapshots fails; removing the link retains the inline settings independently.
+Deleting a still-referenced profile or crossing TCP/UDP is refused. A profile
+does not implicitly change forwarding or native persistence scope: the
+existing inline monitor policy remains authoritative after validation.
+The native draft editor can save, apply linked or independent snapshots,
+synchronize, unlink and delete unused profiles. All operations remain unsigned
+drafts until complete validation and reviewed deployment. A single combined
+L4/L7 catalog remains pending. No change to deployment approval or physical gate #36.
