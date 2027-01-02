@@ -102,7 +102,16 @@ if mode == "commission":
     config = json.loads(source.read_bytes())
     files = {}
     if authorized:
-        files["auth.json"] = Path(config.pop("authFile")).read_bytes()
+        # No duplicate clear-text credential file in the unprivileged
+        # fixture directory. Only the exact root-owned approved staging
+        # input is written, using the existing exclusive 0600 creation.
+        raw = sys.stdin.buffer.read(1025)
+        assert 0 < len(raw) <= 1024, "Invalid bounded authority input"
+        credential = json.loads(raw)
+        assert set(credential) == {"access", "password"} and credential["access"] == "writer"
+        assert isinstance(credential["password"], str) and len(credential["password"]) == 64
+        assert all(c in "0123456789ABCDEF" for c in credential["password"])
+        files["auth.json"] = raw
     for name, field in (("ca.pem", "caFile"), ("client.pem", "certFile"), ("client.key", "keyFile")):
         files[name] = Path(config[field]).read_bytes()
         config[field] = str(installed / name)
