@@ -691,6 +691,9 @@ sealed record L4Listener(string Name, string ListenHost, int ListenPort, L4Backe
     public int TcpIdleTimeoutSeconds { get; init; } = 300;
     public int UdpIdleTimeoutSeconds { get; init; } = 30;
     public int ProbeIntervalSeconds { get; init; } = 2;
+    // Preserve native-v1 persistence scope for existing listeners. Only an
+    // explicitly configured DNS probe becomes part of the serialized policy.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public JsonObject? UdpDnsProbe { get; init; }
     public string? UdpProbePayload { get; init; }
     public string? UdpProbeExpectedResponse { get; init; }
