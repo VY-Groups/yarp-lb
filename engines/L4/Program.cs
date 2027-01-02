@@ -5,6 +5,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 #if GATEWAYCORE_RELEASE_PACKAGE
 if(CommercialReleaseIntegrity.VerifyOrExit(args,out var releaseExit))return releaseExit;
@@ -88,6 +89,10 @@ foreach (var listener in listeners)
             !IPAddress.TryParse(b.Host, out var ip) ||
             ip.AddressFamily != AddressFamily.InterNetwork))
         throw new InvalidDataException($"Invalid listener {listener.Name}; addresses must be IPv4 literals and public binds require explicit opt-in.");
+    if (listener.UdpDnsProbe is not null &&
+        (!config.Udp.Contains(listener) || listener.UdpProbePayload is not null ||
+         listener.UdpProbeExpectedResponse is not null || !L4DnsMonitor.TryCreate(listener.UdpDnsProbe, out _)))
+        throw new InvalidDataException("Invalid or conflicting UDP DNS probe.");
     if (((listener.BalancingPolicy is "SourceIpHash" or "PrimaryBackup" or "FastestResponse" or "Adaptive") ||
          listener.Backends.Any(b=>b.MaxActiveFlows>0)) &&
         listener.Backends.Select(b => new IPEndPoint(IPAddress.Parse(b.Host), b.Port)).Distinct().Count() != listener.Backends.Length)
@@ -102,7 +107,7 @@ foreach (var listener in listeners)
         throw new InvalidDataException("Required shared persistence requires SourceIpHash.");
     if ((listener.RequireSharedPersistence || listener.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(listener.BalancingPolicy)) &&
         config.Udp.Contains(listener) &&
-        (string.IsNullOrWhiteSpace(listener.UdpProbePayload) || string.IsNullOrWhiteSpace(listener.UdpProbeExpectedResponse)))
+        (listener.UdpDnsProbe is null && (string.IsNullOrWhiteSpace(listener.UdpProbePayload) || string.IsNullOrWhiteSpace(listener.UdpProbeExpectedResponse))))
         throw new InvalidDataException("UDP priority and latency policies require application probes.");
 }
 var plan = AdcListenerPlan.ReadFromEnvironment();
@@ -462,7 +467,7 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
     Console.WriteLine($"L4_UDP_READY {cfg.Name} {cfg.ListenHost}:{cfg.ListenPort}");
     var sessions = new Dictionary<string, UdpSession>();
     var targets = cfg.Backends.Select(b => new UdpTarget(b)
-        { Healthy = sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
+        { Healthy = cfg.UdpDnsProbe is not null || sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy) ? 0 : 1 }).ToArray();
     long cursor = -1;
     var buffer = new byte[65_535];
     var idleMs = cfg.UdpIdleTimeoutSeconds * 1000L;
@@ -516,9 +521,9 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
             }
             var eligibleBackends = targets.Where(t => !t.Backend.DrainNewConnections).ToArray();
             var healthyBackends = eligibleBackends.Where(t => Volatile.Read(ref t.Healthy) == 1).ToArray();
-            // Keep the same availability-first contract as TCP: if every probe fails,
-            // try configured non-draining targets rather than creating a probe-only outage.
-            var candidates = (sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy)
+            // Legacy policies retain availability-first fallback; opt-in DNS,
+            // shared persistence, priority and latency require validated health.
+            var candidates = (cfg.UdpDnsProbe is not null || sharedPersistence?.Applies(cfg) == true || cfg.BalancingPolicy == "PrimaryBackup" || L4LatencySample.Uses(cfg.BalancingPolicy)
                 ? healthyBackends : healthyBackends.Length > 0 ? healthyBackends : eligibleBackends)
                 .Where(t=>L4FlowCapacity.HasCapacity(ref t.ActiveSessions,t.Backend.MaxActiveFlows)).ToArray();
             if(cfg.BalancingPolicy=="PrimaryBackup")
@@ -618,9 +623,10 @@ async Task RunUdp(L4Listener cfg, Socket listener, CancellationToken token)
 }
 async Task ProbeUdpTargets(L4Listener cfg, UdpTarget[] targets, CancellationToken token)
 {
-    if (cfg.UdpProbePayload is null || cfg.UdpProbeExpectedResponse is null) return;
-    var payload = Encoding.UTF8.GetBytes(cfg.UdpProbePayload);
-    var expected = Encoding.UTF8.GetBytes(cfg.UdpProbeExpectedResponse);
+    L4DnsMonitor.TryCreate(cfg.UdpDnsProbe, out var dns);
+    if (dns is null && (cfg.UdpProbePayload is null || cfg.UdpProbeExpectedResponse is null)) return;
+    var payload = Encoding.UTF8.GetBytes(cfg.UdpProbePayload ?? "");
+    var expected = Encoding.UTF8.GetBytes(cfg.UdpProbeExpectedResponse ?? "");
     try
     {
         while (!token.IsCancellationRequested)
@@ -637,9 +643,10 @@ async Task ProbeUdpTargets(L4Listener cfg, UdpTarget[] targets, CancellationToke
                     using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
                     timeout.CancelAfter(TimeSpan.FromMilliseconds(500));
                     probeStarted = Stopwatch.GetTimestamp();
-                    await probe.SendAsync(payload, timeout.Token);
+                    var request = dns?.CreateQuery() ?? payload;
+                    await probe.SendAsync(request, timeout.Token);
                     var response = await probe.ReceiveAsync(timeout.Token);
-                    healthy = !timeout.IsCancellationRequested && response.Buffer.AsSpan().SequenceEqual(expected);
+                    healthy = !timeout.IsCancellationRequested && (dns is null ? response.Buffer.AsSpan().SequenceEqual(expected) : dns.Matches(request, response.Buffer));
                 }
                 catch (Exception ex) when (ex is SocketException or OperationCanceledException or ObjectDisposedException) { }
                 if (L4LatencySample.Uses(cfg.BalancingPolicy))
@@ -684,6 +691,10 @@ sealed record L4Listener(string Name, string ListenHost, int ListenPort, L4Backe
     public int TcpIdleTimeoutSeconds { get; init; } = 300;
     public int UdpIdleTimeoutSeconds { get; init; } = 30;
     public int ProbeIntervalSeconds { get; init; } = 2;
+    // Preserve native-v1 persistence scope for existing listeners. Only an
+    // explicitly configured DNS probe becomes part of the serialized policy.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public JsonObject? UdpDnsProbe { get; init; }
     public string? UdpProbePayload { get; init; }
     public string? UdpProbeExpectedResponse { get; init; }
     public int UdpProbeIntervalSeconds { get; init; } = 2;
@@ -719,7 +730,7 @@ sealed class L4ProbeEvidence
                 {
                     var backend = listener.Backends[index];
                     var status = backend.DrainNewConnections ? "draining" :
-                        protocol == "UDP" && listener.UdpProbePayload is null ? "not-configured" : "unknown";
+                        protocol == "UDP" && listener.UdpProbePayload is null && listener.UdpDnsProbe is null ? "not-configured" : "unknown";
                     rows[(protocol, listener.Name, index)] = new(protocol, listener.Name, index,
                         backend.Host, backend.Port, backend.Weight, status, null);
                 }

@@ -19,4 +19,5 @@
     <Compile Include="../../src/CommercialEngine/AdcDeploymentIdentityFiles.cs" Link="AdcDeploymentIdentityFiles.cs" />
   </ItemGroup>
   <Import Project="../../src/CommercialEngine/CommercialEngine.props" />
+  <ItemGroup><Compile Include="../../control-center/L4DnsMonitor.cs" Link="L4DnsMonitor.cs" /></ItemGroup>
 </Project>

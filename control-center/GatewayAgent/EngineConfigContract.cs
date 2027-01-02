@@ -237,13 +237,27 @@ public static class EngineConfigContract
                 backends.Any(b=>b is JsonObject backendRow && Num(backendRow["MaxActiveFlows"],1,4096));
             if (listener.TryGetPropertyValue("SlowStartSeconds", out var slowStart) &&
                 !Num(slowStart,0,latencyPolicy ? 600 : 0)) return false;
-            if ((primaryBackup || latencyPolicy || sharedRequired) && ReferenceEquals(section, udp) &&
-                (!Str(listener["UdpProbePayload"], out var request) ||
-                 !Str(listener["UdpProbeExpectedResponse"], out var response) ||
-                 System.Text.Encoding.UTF8.GetByteCount(request) > 512 ||
-                 System.Text.Encoding.UTF8.GetByteCount(response) > 512 ||
-                 (listener.TryGetPropertyValue("UdpProbeIntervalSeconds", out var interval) &&
-                  !Num(interval,1,60)))) return false;
+            // Typed L4 settings are case-insensitive; never allow aliases of
+            // the new protocol field to escape the signed validation path.
+            if (listener.Any(p => p.Key != "UdpDnsProbe" && p.Key.Equals("UdpDnsProbe", StringComparison.OrdinalIgnoreCase)))
+                return false;
+            var hasDns = listener.TryGetPropertyValue("UdpDnsProbe", out var dnsProbe);
+            if (hasDns && (!ReferenceEquals(section, udp) ||
+                listener.Any(p => p.Key.Equals("UdpProbePayload", StringComparison.OrdinalIgnoreCase) ||
+                    p.Key.Equals("UdpProbeExpectedResponse", StringComparison.OrdinalIgnoreCase)) ||
+                !L4DnsMonitor.TryCreate(dnsProbe, out _))) return false;
+            if (ReferenceEquals(section, udp))
+            {
+                var hasRequest = listener.TryGetPropertyValue("UdpProbePayload", out var requestNode);
+                var hasResponse = listener.TryGetPropertyValue("UdpProbeExpectedResponse", out var responseNode);
+                if (hasRequest != hasResponse ||
+                    (hasRequest && (!Str(requestNode, out var request) || !Str(responseNode, out var response) ||
+                        System.Text.Encoding.UTF8.GetByteCount(request) > 512 ||
+                        System.Text.Encoding.UTF8.GetByteCount(response) > 512)) ||
+                    (listener.TryGetPropertyValue("UdpProbeIntervalSeconds", out var interval) &&
+                        (!hasRequest && !hasDns || !Num(interval,1,60))) ||
+                    ((primaryBackup || latencyPolicy || sharedRequired) && !hasRequest && !hasDns)) return false;
+            }
             foreach(var b in backends)
             {
                 if (b is not JsonObject backend || !Ip(backend["Host"],out var backendIp) ||

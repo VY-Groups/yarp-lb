@@ -146,3 +146,23 @@ result through the existing two-person approval flow. Backend and signed
 fleet validation still reject divergent linked snapshots. Browser regression
 covers cancellation, synchronization and snapshot isolation. Exact-head CI
 and independent review remain required.
+
+### Phase 4 — native authoritative DNS monitoring (candidate)
+
+Native UDP listeners can opt into an application-aware DNS A/AAAA probe
+through `UdpDnsProbe: { "Name": "health.example.test", "ExpectedAddress": "192.0.2.1" }`.
+The address must be a canonical IPv4/IPv6 literal, the query name an ASCII
+hostname without a trailing dot. The native editor and signed agent validator
+reject mixed text/DNS probes; the existing 1–60 second interval and 500 ms
+per-backend deadline apply. The query is non-recursive, with a fresh random
+transaction ID and a connected UDP socket. Only bounded direct authoritative
+answers for the exact question, class, type and expected address are accepted;
+aliases, delegated/recursive answers and additional sections are unsupported.
+New sessions are suppressed when no DNS-validated backend is healthy. Existing
+UDP sessions keep their existing lifecycle; legacy text probes retain their
+previous availability behavior. Protected health evidence uses the existing
+observed status, not the probe query or response contents.
+
+This is a native monitor increment, not a unified reusable L4/L7 profile
+lifecycle. Exact-head Windows/Linux and browser CI plus independent review
+are required. No signed rollout, production or physical HA acceptance claim.

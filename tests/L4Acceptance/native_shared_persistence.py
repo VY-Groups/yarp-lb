@@ -139,6 +139,26 @@ def sha(raw):
     # stored separately and verified with a salted PBKDF2 binding.
     return hashlib.sha256(raw).hexdigest().upper()
 
+def legacy_scope(protocol, targets):
+    # Frozen native-v1 policy shape before optional protocol monitor fields.
+    # This is independent of the candidate engine serializer: real Redis keys
+    # must match it exactly when no new monitor is configured.
+    udp = protocol == "UDP"
+    policy = {"Name": "shared-" + protocol.lower(), "ListenHost": "", "ListenPort": 0,
+              "Backends": [{"Host": "127.0.0.1", "Port": target, "Weight": 1,
+                            "Priority": 0, "MaxActiveFlows": 0, "DrainNewConnections": False}
+                           for target in targets],
+              "BalancingPolicy": "SourceIpHash", "RequireSharedPersistence": True,
+              "SlowStartSeconds": 0, "TcpMaxConnections": 1024, "UdpMaxSessions": 1024,
+              "TcpIdleTimeoutSeconds": 300, "UdpIdleTimeoutSeconds": 3 if udp else 30,
+              "ProbeIntervalSeconds": 2 if udp else 1,
+              "UdpProbePayload": "probe" if udp else None,
+              "UdpProbeExpectedResponse": "probe-ok" if udp else None,
+              "UdpProbeIntervalSeconds": 1 if udp else 2, "SendProxyProtocolV1": False}
+    serialized = json.dumps(policy, separators=(",", ":"))
+    return sha(("native-v1\ndisposable-native\n" + protocol + "\n" + serialized + "\n16\n45").encode("ascii"))
+
+
 def private_create(path, raw):
     # Owner-only permissions exist from creation, not after a chmod window.
     # Do not follow links, replace a prior file, or expose data via argv.
@@ -293,6 +313,12 @@ def main():
             eventually(lambda: udp_once(udp_peer,a_udp,b"A"))
             keys = cli("KEYS", "gatewaycore:persistence:v1:*:expiry").splitlines()
             check(len(keys)==2 and all(cli("ZCARD", k)=="1" for k in keys), "Expected real shared bindings")
+            expected_scopes = [legacy_scope("TCP", [ta, tb]), legacy_scope("UDP", [ua, ub])]
+            expected_keys = {"gatewaycore:persistence:v1:{" + scope + "}:" + kind
+                             for scope in expected_scopes for kind in ("bindings", "expiry")}
+            check(set(cli("KEYS", "gatewaycore:persistence:v1:*").splitlines()) == expected_keys,
+                  "Optional monitor changed legacy native-v1 persistence scope")
+            print("ADC_NATIVE_LEGACY_PERSISTENCE_SCOPE_COMPATIBILITY_PASS")
             initial_scores = [int(cli("ZRANGE", k, "0", "0", "WITHSCORES").splitlines()[1]) for k in keys]
             check(len(initial_scores)==2, "Initial expiry evidence absent")
 

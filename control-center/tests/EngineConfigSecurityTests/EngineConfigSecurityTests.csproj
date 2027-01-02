@@ -28,4 +28,5 @@
     <PackageReference Include="OpenTelemetry.Instrumentation.AspNetCore" Version="1.21.0" />
     <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.21.0" />
   </ItemGroup>
+  <ItemGroup><Compile Include="../../L4DnsMonitor.cs" Link="L4DnsMonitor.cs" /></ItemGroup>
 </Project>

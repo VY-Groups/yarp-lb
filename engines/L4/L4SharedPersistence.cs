@@ -147,7 +147,7 @@ internal sealed class L4SharedPersistence : IDisposable
                     listener.Backends.Select(EndpointId).Distinct(StringComparer.Ordinal).Count() != listener.Backends.Length)
                     throw new InvalidDataException();
                 bool udp = config.Udp.Contains(listener);
-                if (udp && (string.IsNullOrWhiteSpace(listener.UdpProbePayload) || string.IsNullOrWhiteSpace(listener.UdpProbeExpectedResponse)))
+                if (udp && listener.UdpDnsProbe is null && (string.IsNullOrWhiteSpace(listener.UdpProbePayload) || string.IsNullOrWhiteSpace(listener.UdpProbeExpectedResponse)))
                     throw new InvalidDataException();
                 selected.Add(name, Scope(options, listener, udp ? "UDP" : "TCP"));
             }
