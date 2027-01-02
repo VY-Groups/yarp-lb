@@ -283,6 +283,13 @@ internal static class L4LatencyAcceptance
             {
                 StartTcp(i);
                 var backend=new UdpClient(new IPEndPoint(IPAddress.Loopback,udpBase+i));
+                // Unconnected Windows UDP servers can receive an ICMP
+                // port-unreachable from a retired ephemeral health probe.
+                // Disable that asynchronous notification for the disposable
+                // backend socket only; no application datagram retry, deadline
+                // increase, or shipping health/admission policy change.
+                if(OperatingSystem.IsWindows())
+                    backend.Client.IOControl(unchecked((int)0x9800000C),new byte[4],null);
                 udpBackends[i]=backend;udpTasks[i]=ServeUdp(backend,i);
             }
             var config=Path.Combine(scratch,"l4-latency.json");

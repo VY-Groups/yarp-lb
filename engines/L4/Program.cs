@@ -718,6 +718,9 @@ sealed record L4Listener(string Name, string ListenHost, int ListenPort, L4Backe
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public JsonElement TcpApplicationProbe { get; init; }
     internal bool HasTcpApplicationProbe => TcpApplicationProbe.ValueKind != JsonValueKind.Undefined;
+    // Preserve native-v1 persistence scope for existing listeners. Only an
+    // explicitly configured DNS probe becomes part of the serialized policy.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public JsonObject? UdpDnsProbe { get; init; }
     public string? UdpProbePayload { get; init; }
     public string? UdpProbeExpectedResponse { get; init; }
