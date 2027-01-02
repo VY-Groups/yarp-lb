@@ -7,13 +7,18 @@ using System.Text;
 using System.Text.Json;
 
 var dnsOnly = args.Length == 2 && args[0] == "--dns-monitor-only";
-var repo = dnsOnly ? Path.GetFullPath(args[1]) : args.Length == 1 ? Path.GetFullPath(args[0]) : Directory.GetCurrentDirectory();
+var tcpMonitorOnly = args.Length == 2 && args[0] == "--tcp-monitor-only";
+var repo = (dnsOnly || tcpMonitorOnly) ? Path.GetFullPath(args[1]) : args.Length == 1 ? Path.GetFullPath(args[0]) : Directory.GetCurrentDirectory();
 var dll = Path.Combine(repo, "engines", "L4", "bin", "Release", "net10.0", "L4Proxy.dll");
 if (!File.Exists(dll)) throw new FileNotFoundException("Build L4 engine first", dll);
-if (dnsOnly)
+if (dnsOnly || tcpMonitorOnly)
 {
-    var directory = Directory.CreateTempSubdirectory("l4-dns-monitor-");
-    try { await L4DnsMonitorAcceptance.RunAsync(dll, directory.FullName, CancellationToken.None); }
+    var directory = Directory.CreateTempSubdirectory("l4-monitor-");
+    try
+    {
+        if (dnsOnly) await L4DnsMonitorAcceptance.RunAsync(dll, directory.FullName, CancellationToken.None);
+        else await L4TcpApplicationMonitorAcceptance.RunAsync(dll, directory.FullName, CancellationToken.None);
+    }
     finally { directory.Delete(recursive: true); }
     return 0;
 }
@@ -333,6 +338,7 @@ try
     await L4LatencyAcceptance.RunAsync(dll, scratch, stop.Token);
     await L4BackendCapacityAcceptance.RunAsync(dll,scratch,stop.Token);
     await L4DnsMonitorAcceptance.RunAsync(dll,scratch,stop.Token);
+    await L4TcpApplicationMonitorAcceptance.RunAsync(dll,scratch,stop.Token);
     // Verify active health rejects down nodes rather than repeatedly relying on connect exceptions.
     tcpA.Stop();
     await Task.Delay(2600);

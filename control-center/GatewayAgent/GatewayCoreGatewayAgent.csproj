@@ -21,4 +21,5 @@
   </ItemGroup>
   <ItemGroup><Compile Include="../ApplicationAccessPolicy.cs" Link="ApplicationAccessPolicy.cs" /></ItemGroup>
   <ItemGroup><Compile Include="../L4DnsMonitor.cs" Link="L4DnsMonitor.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../L4TcpApplicationMonitor.cs" Link="L4TcpApplicationMonitor.cs" /></ItemGroup>
 </Project>

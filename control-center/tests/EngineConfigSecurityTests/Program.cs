@@ -299,6 +299,60 @@ Must(EngineConfigContract.Validate("l4",l4,false), "loopback L4 candidate is val
     priorityUdp["UdpProbeExpectedResponse"] = "healthy";
     priorityUdp["UdpProbeIntervalSeconds"] = 1;
     Must(EngineConfigContract.Validate("l4",weightedConfig,false), "signed UDP priority with application probes accepted");
+    var tcpAppConfig = weightedConfig.DeepClone().AsObject();
+    var tcpApp = tcpAppConfig["Udp"]![0]!.DeepClone().AsObject();
+    tcpAppConfig["Tcp"] = new JsonArray(tcpApp);
+    tcpAppConfig["Udp"] = new JsonArray();
+    tcpApp.Remove("UdpProbePayload");
+    tcpApp.Remove("UdpProbeExpectedResponse");
+    tcpApp.Remove("UdpProbeIntervalSeconds");
+    tcpApp["TcpApplicationProbe"] = new JsonObject { ["RequestBase64"]="UElORw0K", ["ExpectedPrefixBase64"]="UE9ORw0K" };
+    Must(EngineConfigContract.Validate("l4",tcpAppConfig,false),"signed TCP application prefix probe accepted");
+    var originalProbe = tcpApp["TcpApplicationProbe"]!.DeepClone();
+    tcpApp["TcpApplicationProbe"]!["RequestBase64"] = "";
+    Must(EngineConfigContract.Validate("l4",tcpAppConfig,false),"signed server-first TCP banner probe accepted");
+    foreach (var badTcpProbe in new JsonNode?[]
+    {
+        null, new JsonArray(), new JsonObject(), new JsonObject { ["RequestBase64"]="" },
+        new JsonObject { ["RequestBase64"]="", ["ExpectedPrefixBase64"]="" },
+        new JsonObject { ["RequestBase64"]="!", ["ExpectedPrefixBase64"]="WA==" },
+        new JsonObject { ["RequestBase64"]="", ["ExpectedPrefixBase64"]="WA== " },
+        new JsonObject { ["RequestBase64"]="", ["ExpectedPrefixBase64"]="WB==" },
+        new JsonObject { ["RequestBase64"]=Convert.ToBase64String(new byte[513]), ["ExpectedPrefixBase64"]="WA==" },
+        new JsonObject { ["RequestBase64"]="", ["ExpectedPrefixBase64"]=Convert.ToBase64String(new byte[513]) },
+        new JsonObject { ["RequestBase64"]="", ["expectedPrefixBase64"]="WA==" },
+        new JsonObject { ["RequestBase64"]="", ["ExpectedPrefixBase64"]="WA==", ["Extra"]=1 }
+    })
+    {
+        tcpApp["TcpApplicationProbe"] = badTcpProbe;
+        Must(!EngineConfigContract.Validate("l4",tcpAppConfig,false),"invalid TCP application probe refused");
+    }
+    tcpApp["TcpApplicationProbe"] = originalProbe.DeepClone();
+    tcpApp["SendProxyProtocolV1"] = true;
+    Must(!EngineConfigContract.Validate("l4",tcpAppConfig,false),"TCP application probe conflicts with PROXY protocol");
+    tcpApp.Remove("SendProxyProtocolV1");
+    tcpApp["sendProxyProtocolV1"] = true;
+    Must(!EngineConfigContract.Validate("l4",tcpAppConfig,false),"case alias cannot conceal PROXY protocol conflict");
+    tcpApp.Remove("sendProxyProtocolV1");
+    tcpApp["tcpApplicationProbe"] = originalProbe.DeepClone();
+    Must(!EngineConfigContract.Validate("l4",tcpAppConfig,false),"TCP probe case alias refused");
+    tcpApp.Remove("tcpApplicationProbe");
+    tcpApp["probeIntervalSeconds"] = 1;
+    Must(!EngineConfigContract.Validate("l4",tcpAppConfig,false),"TCP probe interval alias refused");
+    tcpApp.Remove("probeIntervalSeconds");
+    tcpApp["ProbeIntervalSeconds"] = null;
+    Must(!EngineConfigContract.Validate("l4",tcpAppConfig,false),"TCP probe null interval refused");
+    tcpApp.Remove("ProbeIntervalSeconds");
+    tcpApp["UdpProbePayload"] = "mixed";
+    Must(!EngineConfigContract.Validate("l4",tcpAppConfig,false),"TCP application probe cannot mix UDP payload fields");
+    tcpApp.Remove("UdpProbePayload");
+    tcpApp["TcpApplicationProbe"]!["ExpectedPrefixBase64"] = Convert.ToBase64String(new byte[512]);
+    tcpApp["TcpApplicationProbe"]!["RequestBase64"] = Convert.ToBase64String(new byte[512]);
+    Must(EngineConfigContract.Validate("l4",tcpAppConfig,false),"512-byte TCP probe request and expected prefix accepted");
+    tcpApp["TcpApplicationProbe"] = originalProbe.DeepClone();
+    tcpAppConfig["Udp"] = new JsonArray(tcpApp.DeepClone());
+    tcpAppConfig["Tcp"] = new JsonArray();
+    Must(!EngineConfigContract.Validate("l4",tcpAppConfig,false),"TCP application probe on UDP refused");
     var dnsConfig = weightedConfig.DeepClone().AsObject();
     var dnsListener = dnsConfig["Udp"]![0]!.AsObject();
     dnsListener.Remove("UdpProbePayload");

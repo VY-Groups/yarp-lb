@@ -29,4 +29,5 @@
     <PackageReference Include="OpenTelemetry.Instrumentation.Runtime" Version="1.21.0" />
   </ItemGroup>
   <ItemGroup><Compile Include="../../L4DnsMonitor.cs" Link="L4DnsMonitor.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../../L4TcpApplicationMonitor.cs" Link="L4TcpApplicationMonitor.cs" /></ItemGroup>
 </Project>
