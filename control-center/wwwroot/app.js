@@ -925,14 +925,20 @@ function addApplicationFromTemplate() {
     const templates = keys(data.serviceGroups || {});
     if (!templates.length)
         return show('Create a service group template first.', true);
-    modal('Add application from template', 'Create a route and linked backend group in the draft. The existing template supplies its members, policy and monitor. A different administrator must approve the resulting configuration.', [
+    modal('Add application from template', 'Create a route and backend group in the draft using the selected service group. Linked groups must stay synchronized; independent snapshots retain the copied settings. Method and HTTPS policies apply to the selected route, not user authentication. A different administrator must approve the draft.', [
         { name: 'id', label: 'Application ID (up to 64 letters, digits, - or _)', value: '' },
         { name: 'template', label: 'Service group template', value: templates[0], options: templates },
+        { name: 'linkMode', label: 'Service group lifecycle', value: 'linked', options: ['linked', 'snapshot'] },
+        { name: 'trafficProfile', label: 'Application traffic profile', value: 'website (all methods)', options: ['website (all methods)', 'API (GET/HEAD only)', 'API (standard methods)'] },
+        { name: 'requireHttps', label: 'Require HTTPS on client route', value: 'false', options: ['false', 'true'] },
         { name: 'hostname', label: 'Client hostname (FQDN)', value: '' },
         { name: 'path', label: 'Route path', value: '/{**catch-all}' }
     ], v => {
         const id = String(v.id).trim(), host = String(v.hostname).trim().toLowerCase();
         const path = String(v.path).trim(), templateId = String(v.template);
+        if (!['linked', 'snapshot'].includes(v.linkMode) || !['false', 'true'].includes(v.requireHttps) ||
+            !['website (all methods)', 'API (GET/HEAD only)', 'API (standard methods)'].includes(v.trafficProfile))
+            throw Error('Choose a supported application profile and lifecycle.');
         if (!validId(id) || id.length > 64)
             throw Error('Enter a valid application ID up to 64 characters.');
         if (host.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host))
@@ -964,16 +970,27 @@ function addApplicationFromTemplate() {
         }
         if (!keys(destinations).length)
             throw Error('The service group template has no members.');
-        const group = { LoadBalancingPolicy: template.Policy, Destinations: destinations,
-            Metadata: { 'ADC.ServiceGroupTemplate': templateId } };
+        const group = { LoadBalancingPolicy: template.Policy, Destinations: destinations };
+        if (v.linkMode === 'linked')
+            group.Metadata = { 'ADC.ServiceGroupTemplate': templateId };
         if (template.MonitorProfile) {
             const profile = data.monitorProfiles?.[template.MonitorProfile];
             if (!profile)
                 throw Error('Referenced monitor profile is missing.');
             applyMonitorSnapshot({ HealthCheck: { Active: profile.Active }, Metadata: profile.Metadata }, group);
         }
+        const route = { ClusterId: clusterId, Match: { Hosts: [host], Path: path } };
+        const metadata = {};
+        if (v.trafficProfile === 'API (GET/HEAD only)')
+            metadata['ADC.Traffic.AllowedMethods'] = 'GET,HEAD';
+        else if (v.trafficProfile === 'API (standard methods)')
+            metadata['ADC.Traffic.AllowedMethods'] = 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS';
+        if (v.requireHttps === 'true')
+            metadata['ADC.Access.RequireHttps'] = 'true';
+        if (keys(metadata).length)
+            route.Metadata = metadata;
         data.clusters = { ...data.clusters, [clusterId]: group };
-        data.routes = { ...data.routes, [routeId]: { ClusterId: clusterId, Match: { Hosts: [host], Path: path } } };
+        data.routes = { ...data.routes, [routeId]: route };
         view = 'routes';
         edit();
         show('Application added to draft. Submit it for independent approval when ready.');
@@ -1139,9 +1156,12 @@ function crossEnginePanel() {
         return `<tr><td>${esc(id)}</td><td>${esc(row.Protocol)}</td><td>${esc(row.Cluster)}</td><td>${esc(row.ServiceGroup)}</td><td><span class="subtle">See controller snapshot below</span></td></tr>`;
     }).join('');
     const editor = currentRole === 'Viewer' ? '' : `<form id="cross-engine-draft"><p class="subtle">Create, update or unlink listener bindings in this unsigned draft. Import the matching L4 snapshot from the authorized host. Only loopback drafts are supported; do not import secrets.</p><label>Existing draft binding<select id="cross-engine-existing"></select></label><label>Listener ID<input id="cross-engine-id" maxlength="64"></label><label>Protocol<select id="cross-engine-protocol"><option>TCP</option><option>UDP</option></select></label><label>Linked HTTP backend group<select id="cross-engine-cluster"><option value="">Choose group</option>${keys(data.clusters).filter((key) => data.clusters[key].Metadata?.['ADC.ServiceGroupTemplate']).map((key) => `<option value="${esc(key)}">${esc(key)}</option>`).join('')}</select></label><button type="button" id="cross-engine-upsert" class="small-btn">Add / update binding</button> <button type="button" id="cross-engine-unlink" class="ghost">Unlink selected binding</button><p id="cross-engine-draft-rows" class="subtle"></p><textarea id="cross-engine-bindings" hidden></textarea><label>Import L4 snapshot<input id="cross-engine-file" type="file" accept=".json,application/json"></label><details><summary>Advanced: inspect or paste L4 snapshot</summary><label>Matching L4 configuration JSON<textarea id="cross-engine-l4" rows="10" spellcheck="false"></textarea></label></details><button type="submit" class="small-btn">Validate and export shared-object draft</button><div id="cross-engine-result" role="status"></div></form>`;
-    return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div><p><button type="button" class="small-btn" id="cross-engine-health-refresh">Refresh verified controller health</button></p><pre id="cross-engine-health-output" role="status" class="subtle">No runtime snapshot loaded.</pre>${editor}</div>`;
+    return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div>${unifiedRuntimeHealthPanel()}${editor}</div>`;
 }
-function wireCrossEnginePanel() {
+function unifiedRuntimeHealthPanel() {
+    return `<section class="card"><h3>Live L4 and L7 monitor evidence</h3><p class="subtle">Read-only local observations. TCP/UDP results and YARP active/passive states are separate; unknown and unconfigured states are not healthy. Native rows show their last probe timestamp. No new probes are triggered.</p><p><button type="button" class="small-btn" id="cross-engine-health-refresh">Refresh live monitor evidence</button></p><pre id="cross-engine-health-output" role="status" class="subtle">No runtime snapshot loaded.</pre></section>`;
+}
+function wireUnifiedRuntimeHealth() {
     const healthButton = document.getElementById('cross-engine-health-refresh');
     const healthOutput = document.getElementById('cross-engine-health-output');
     if (healthButton && healthOutput) {
@@ -1155,17 +1175,37 @@ function wireCrossEnginePanel() {
                 const reply = await api('/admin/api/adc-runtime-health');
                 if (generation !== authGeneration || !healthOutput.isConnected)
                     return;
-                if (!reply.available || !reply.snapshot) {
-                    healthOutput.textContent = String(reply.reason || 'Controller health unavailable.');
-                    return;
+                let l7, l7ObservedUtc;
+                const lines = [];
+                if (reply.available && reply.snapshot) {
+                    const snapshot = reply.snapshot;
+                    const l4 = Array.isArray(snapshot.members) ? snapshot.members : [];
+                    lines.push('L4 controller snapshot: ' + String(snapshot.observedUtc), ...l4.map((row) => [row.protocol, row.listener, row.host + ':' + row.port,
+                        row.status, row.observedUtc || 'no probe observation'].join(' · ')), ...(l4.length ? [] : ['No L4 members.']));
+                    l7 = Array.isArray(reply.l7Members) ? reply.l7Members : [];
+                    l7ObservedUtc = reply.l7ObservedUtc;
                 }
-                const snapshot = reply.snapshot;
-                const members = Array.isArray(reply.sharedMembers) ? reply.sharedMembers : [];
-                healthOutput.textContent = ['L4 controller snapshot: ' + String(snapshot.observedUtc), 'L7 runtime snapshot: ' + String(reply.l7ObservedUtc || 'unknown'), 'Shared member states (independent probes):', ...members.map((row) => [row.protocol, row.listener, row.host + ':' + row.port, 'L4: ' + row.l4Status, 'L7 active: ' + row.l7ActiveHealth, 'L7 passive: ' + row.l7PassiveHealth, row.l4ObservedUtc || 'no L4 observation'].join(' · ')), ...(members.length ? [] : ['No linked member evidence.'])].join('\n');
+                else {
+                    lines.push('L4 unavailable: ' + String(reply.reason || 'Verified controller snapshot unavailable.'));
+                    const local = await api('/admin/api/runtime/destinations');
+                    if (generation !== authGeneration || !healthOutput.isConnected)
+                        return;
+                    l7 = (Array.isArray(local.clusters) ? local.clusters : []).flatMap((cluster) => (Array.isArray(cluster.destinations) ? cluster.destinations : []).map((row) => ({ ...row, clusterId: cluster.clusterId })));
+                    l7ObservedUtc = local.timestampUtc;
+                }
+                lines.push('L7 local runtime snapshot: ' + String(l7ObservedUtc || 'unknown'), ...l7.map(row => [row.clusterId, row.destinationId, 'active: ' + row.activeHealth,
+                    'passive: ' + row.passiveHealth].join(' · ')), ...(l7.length ? [] : ['No L7 destinations.']));
+                if (reply.available && reply.snapshot) {
+                    const members = Array.isArray(reply.sharedMembers) ? reply.sharedMembers : [];
+                    lines.push('Shared member states (independent probes):', ...members.map((row) => [row.protocol, row.listener, row.host + ':' + row.port,
+                        'L4: ' + row.l4Status, 'L7 active: ' + row.l7ActiveHealth,
+                        'L7 passive: ' + row.l7PassiveHealth, row.l4ObservedUtc || 'no L4 observation'].join(' · ')), ...(members.length ? [] : ['No linked member evidence.']));
+                }
+                healthOutput.textContent = lines.join('\n');
             }
             catch {
                 if (generation === authGeneration && healthOutput.isConnected)
-                    healthOutput.textContent = 'Verified controller health unavailable.';
+                    healthOutput.textContent = 'Live monitor evidence unavailable.';
             }
             finally {
                 busy = false;
@@ -1182,6 +1222,9 @@ function wireCrossEnginePanel() {
         };
         poll();
     }
+}
+function wireCrossEnginePanel() {
+    wireUnifiedRuntimeHealth();
     const form = document.getElementById('cross-engine-draft');
     if (!form)
         return;
@@ -1386,7 +1429,7 @@ async function refreshDestinationRuntime() { try {
 catch (e) {
     show('Could not inspect live local YARP health: ' + String(e), true);
 } }
-function health() { const p = probes.map(d => `<tr><td>${esc(d.cluster)} / ${esc(d.destination)}</td><td class="mono">${esc(d.address)}</td><td><span class="chip ${d.status === 'reachable' ? 'good' : 'bad'}">${esc(d.status)}</span></td><td>${esc(d.httpStatus ?? '—')}</td></tr>`).join(''); return `<div class="toolbar"><div><h2>On-demand backend probes</h2><p class="subtle">Sends GET to the configured health-check path with a 3-second timeout.</p></div>${actionBtn('Run probes now', 'probe', '')}</div><div class="healthbanner">This is an on-demand HTTP connectivity check, NOT YARP's internal destination health state, and not transaction readiness validation. Use HTTPS with trusted certificates for CA services.</div><div class="tablewrap table-spaced"><table><thead><tr><th>Backend</th><th>Destination URL</th><th>Probe</th><th>HTTP</th></tr></thead><tbody>${p || '<tr><td colspan="4" class="empty">No probes run yet. Select Run probes now to check saved backend endpoints.</td></tr>'}</tbody></table></div>`; }
+function health() { const p = probes.map(d => `<tr><td>${esc(d.cluster)} / ${esc(d.destination)}</td><td class="mono">${esc(d.address)}</td><td><span class="chip ${d.status === 'reachable' ? 'good' : 'bad'}">${esc(d.status)}</span></td><td>${esc(d.httpStatus ?? '—')}</td></tr>`).join(''); return `<div class="toolbar"><div><h2>On-demand backend probes</h2><p class="subtle">Sends GET to the configured health-check path with a 3-second timeout.</p></div>${actionBtn('Run probes now', 'probe', '')}</div><div class="healthbanner">This is an on-demand HTTP connectivity check, NOT YARP's internal destination health state, and not transaction readiness validation. Use HTTPS with trusted certificates for CA services.</div><div class="tablewrap table-spaced"><table><thead><tr><th>Backend</th><th>Destination URL</th><th>Probe</th><th>HTTP</th></tr></thead><tbody>${p || '<tr><td colspan="4" class="empty">No probes run yet. Select Run probes now to check saved backend endpoints.</td></tr>'}</tbody></table></div>${unifiedRuntimeHealthPanel()}`; }
 async function backups() { try {
     const [b, a] = await Promise.all([api('/admin/api/backups'), api('/admin/api/audit')]);
     const bs = b.map((name) => `<div class="rowline"><span class="mono">${esc(name)}</span>${actionBtn('Restore', 'restore', name)}</div>`).join('') || '<div class="empty">No saved backups yet. Review the installation backup and recovery guide before changing configuration.</div>';
@@ -2115,6 +2158,8 @@ function render() {
             wireGuide();
         if (view === 'clusters')
             wireCrossEnginePanel();
+        if (view === 'health')
+            wireUnifiedRuntimeHealth();
         if (view === 'adcmap' || view === 'overview')
             wireAdcMap();
     }

@@ -165,3 +165,27 @@ and independent review remain required.
 - Browser, signed config and real L7 traffic acceptance are required on the
   exact candidate. Manual diagnostic probes and unified L4/L7 monitor
   lifecycle remain separate; physical release gate #36 is unchanged.
+
+### Phase 4 — unified local live monitor diagnostics (candidate)
+
+The protected Health and diagnostics page shows every native TCP/UDP member
+from the verified controller snapshot and every local YARP destination's
+active/passive status. Shared group joins use the same captured L7 states
+as the inventory. A missing/stale controller snapshot removes L4 evidence
+and displays only independently fetched local YARP state; it is never
+replaced by a successful HTTP probe. Each native row includes its own last
+probe timestamp. No health probe, configuration mutation, forwarding change
+or fleet-wide health claim is made by refreshing the view. Exact-head
+hosted browser, managed ADC, and independent review remain required.
+
+### Phase 4 — application template profiles and lifecycle (candidate)
+
+Existing application templates can explicitly choose a persistent linked
+service-group lifecycle or an independent copied snapshot. The default stays
+linked. Route profiles can preserve all methods, allow GET/HEAD only, or
+allow the seven supported standard HTTP methods; optionally require client
+HTTPS. The reviewed draft uses the existing validated route access metadata,
+not method-based routing fallback, and still needs independent approval.
+Browser acceptance covers independent snapshots, the previewed TLS/method
+policy, and actual GET forwarding plus POST rejection after independent
+approval. No new TCP/UDP service template registry is implied.

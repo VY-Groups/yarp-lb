@@ -823,14 +823,20 @@ function addApplicationFromTemplate() {
     const templates = keys(data.serviceGroups || {});
     if (!templates.length)
         return show('Create a service group template first.', true);
-    modal('Add application from template', 'Create a route and linked backend group in the draft. The existing template supplies its members, policy and monitor. A different administrator must approve the resulting configuration.', [
+    modal('Add application from template', 'Create a route and backend group in the draft using the selected service group. Linked groups must stay synchronized; independent snapshots retain the copied settings. Method and HTTPS policies apply to the selected route, not user authentication. A different administrator must approve the draft.', [
         { name: 'id', label: 'Application ID (up to 64 letters, digits, - or _)', value: '' },
         { name: 'template', label: 'Service group template', value: templates[0], options: templates },
+        { name: 'linkMode', label: 'Service group lifecycle', value: 'linked', options: ['linked', 'snapshot'] },
+        { name: 'trafficProfile', label: 'Application traffic profile', value: 'website (all methods)', options: ['website (all methods)', 'API (GET/HEAD only)', 'API (standard methods)'] },
+        { name: 'requireHttps', label: 'Require HTTPS on client route', value: 'false', options: ['false', 'true'] },
         { name: 'hostname', label: 'Client hostname (FQDN)', value: '' },
         { name: 'path', label: 'Route path', value: '/{**catch-all}' }
     ], v => {
         const id = String(v.id).trim(), host = String(v.hostname).trim().toLowerCase();
         const path = String(v.path).trim(), templateId = String(v.template);
+        if (!['linked', 'snapshot'].includes(v.linkMode) || !['false', 'true'].includes(v.requireHttps) ||
+            !['website (all methods)', 'API (GET/HEAD only)', 'API (standard methods)'].includes(v.trafficProfile))
+            throw Error('Choose a supported application profile and lifecycle.');
         if (!validId(id) || id.length > 64)
             throw Error('Enter a valid application ID up to 64 characters.');
         if (host.length > 253 || !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/.test(host))
@@ -862,16 +868,27 @@ function addApplicationFromTemplate() {
         }
         if (!keys(destinations).length)
             throw Error('The service group template has no members.');
-        const group: Obj = { LoadBalancingPolicy: template.Policy, Destinations: destinations,
-            Metadata: { 'ADC.ServiceGroupTemplate': templateId } };
+        const group: Obj = { LoadBalancingPolicy: template.Policy, Destinations: destinations };
+        if (v.linkMode === 'linked')
+            group.Metadata = { 'ADC.ServiceGroupTemplate': templateId };
         if (template.MonitorProfile) {
             const profile = data.monitorProfiles?.[template.MonitorProfile];
             if (!profile)
                 throw Error('Referenced monitor profile is missing.');
             applyMonitorSnapshot({ HealthCheck: { Active: profile.Active }, Metadata: profile.Metadata }, group);
         }
+        const route: Obj = { ClusterId: clusterId, Match: { Hosts: [host], Path: path } };
+        const metadata: Obj = {};
+        if (v.trafficProfile === 'API (GET/HEAD only)')
+            metadata['ADC.Traffic.AllowedMethods'] = 'GET,HEAD';
+        else if (v.trafficProfile === 'API (standard methods)')
+            metadata['ADC.Traffic.AllowedMethods'] = 'GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS';
+        if (v.requireHttps === 'true')
+            metadata['ADC.Access.RequireHttps'] = 'true';
+        if (keys(metadata).length)
+            route.Metadata = metadata;
         data.clusters = { ...data.clusters, [clusterId]: group };
-        data.routes = { ...data.routes, [routeId]: { ClusterId: clusterId, Match: { Hosts: [host], Path: path } } };
+        data.routes = { ...data.routes, [routeId]: route };
         view = 'routes';
         edit();
         show('Application added to draft. Submit it for independent approval when ready.');
@@ -1038,9 +1055,12 @@ function crossEnginePanel() {
         return `<tr><td>${esc(id)}</td><td>${esc(row.Protocol)}</td><td>${esc(row.Cluster)}</td><td>${esc(row.ServiceGroup)}</td><td><span class="subtle">See controller snapshot below</span></td></tr>`;
     }).join('');
     const editor = currentRole === 'Viewer' ? '' : `<form id="cross-engine-draft"><p class="subtle">Create, update or unlink listener bindings in this unsigned draft. Import the matching L4 snapshot from the authorized host. Only loopback drafts are supported; do not import secrets.</p><label>Existing draft binding<select id="cross-engine-existing"></select></label><label>Listener ID<input id="cross-engine-id" maxlength="64"></label><label>Protocol<select id="cross-engine-protocol"><option>TCP</option><option>UDP</option></select></label><label>Linked HTTP backend group<select id="cross-engine-cluster"><option value="">Choose group</option>${keys(data.clusters).filter((key) => data.clusters[key].Metadata?.['ADC.ServiceGroupTemplate']).map((key) => `<option value="${esc(key)}">${esc(key)}</option>`).join('')}</select></label><button type="button" id="cross-engine-upsert" class="small-btn">Add / update binding</button> <button type="button" id="cross-engine-unlink" class="ghost">Unlink selected binding</button><p id="cross-engine-draft-rows" class="subtle"></p><textarea id="cross-engine-bindings" hidden></textarea><label>Import L4 snapshot<input id="cross-engine-file" type="file" accept=".json,application/json"></label><details><summary>Advanced: inspect or paste L4 snapshot</summary><label>Matching L4 configuration JSON<textarea id="cross-engine-l4" rows="10" spellcheck="false"></textarea></label></details><button type="submit" class="small-btn">Validate and export shared-object draft</button><div id="cross-engine-result" role="status"></div></form>`;
-    return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div><p><button type="button" class="small-btn" id="cross-engine-health-refresh">Refresh verified controller health</button></p><pre id="cross-engine-health-output" role="status" class="subtle">No runtime snapshot loaded.</pre>${editor}</div>`;
+    return `<div class="card"><h2>Cross-engine reusable objects</h2><p class="subtle">Shared HTTP and TCP/UDP group bindings. Changes require independently signed coordinated deployment; local Save cannot apply them.</p><div class="tablewrap"><table><thead><tr><th>Listener</th><th>Protocol</th><th>HTTP cluster</th><th>Template</th><th>Evidence</th></tr></thead><tbody>${rows || '<tr><td colspan="5">No cross-engine bindings configured</td></tr>'}</tbody></table></div>${unifiedRuntimeHealthPanel()}${editor}</div>`;
 }
-function wireCrossEnginePanel() {
+function unifiedRuntimeHealthPanel() {
+    return `<section class="card"><h3>Live L4 and L7 monitor evidence</h3><p class="subtle">Read-only local observations. TCP/UDP results and YARP active/passive states are separate; unknown and unconfigured states are not healthy. Native rows show their last probe timestamp. No new probes are triggered.</p><p><button type="button" class="small-btn" id="cross-engine-health-refresh">Refresh live monitor evidence</button></p><pre id="cross-engine-health-output" role="status" class="subtle">No runtime snapshot loaded.</pre></section>`;
+}
+function wireUnifiedRuntimeHealth() {
     const healthButton = document.getElementById('cross-engine-health-refresh');
     const healthOutput = document.getElementById('cross-engine-health-output');
     if (healthButton && healthOutput) {
@@ -1054,17 +1074,46 @@ function wireCrossEnginePanel() {
                 const reply = await api('/admin/api/adc-runtime-health');
                 if (generation !== authGeneration || !healthOutput.isConnected)
                     return;
-                if (!reply.available || !reply.snapshot) {
-                    healthOutput.textContent = String(reply.reason || 'Controller health unavailable.');
-                    return;
+                let l7: Obj[], l7ObservedUtc: unknown;
+                const lines: string[] = [];
+                if (reply.available && reply.snapshot) {
+                    const snapshot = reply.snapshot;
+                    const l4 = Array.isArray(snapshot.members) ? snapshot.members : [];
+                    lines.push('L4 controller snapshot: ' + String(snapshot.observedUtc),
+                        ...l4.map((row: Obj) => [row.protocol, row.listener, row.host + ':' + row.port,
+                            row.status, row.observedUtc || 'no probe observation'].join(' · ')),
+                        ...(l4.length ? [] : ['No L4 members.']));
+                    l7 = Array.isArray(reply.l7Members) ? reply.l7Members : [];
+                    l7ObservedUtc = reply.l7ObservedUtc;
+                } else {
+                    // Standalone or stale controller: display independently read
+                    // local YARP state, never keep the previous L4 observation.
+                    lines.push('L4 unavailable: ' + String(reply.reason || 'Verified controller snapshot unavailable.'));
+                    const local = await api('/admin/api/runtime/destinations');
+                    if (generation !== authGeneration || !healthOutput.isConnected)
+                        return;
+                    l7 = (Array.isArray(local.clusters) ? local.clusters : []).flatMap((cluster: Obj) =>
+                        (Array.isArray(cluster.destinations) ? cluster.destinations : []).map((row: Obj) =>
+                            ({ ...row, clusterId: cluster.clusterId })));
+                    l7ObservedUtc = local.timestampUtc;
                 }
-                const snapshot = reply.snapshot;
-                const members = Array.isArray(reply.sharedMembers) ? reply.sharedMembers : [];
-                healthOutput.textContent = ['L4 controller snapshot: ' + String(snapshot.observedUtc), 'L7 runtime snapshot: ' + String(reply.l7ObservedUtc || 'unknown'), 'Shared member states (independent probes):', ...members.map((row: Obj) => [row.protocol, row.listener, row.host + ':' + row.port, 'L4: ' + row.l4Status, 'L7 active: ' + row.l7ActiveHealth, 'L7 passive: ' + row.l7PassiveHealth, row.l4ObservedUtc || 'no L4 observation'].join(' · ')), ...(members.length ? [] : ['No linked member evidence.'])].join('\n');
+                lines.push('L7 local runtime snapshot: ' + String(l7ObservedUtc || 'unknown'),
+                    ...l7.map(row => [row.clusterId, row.destinationId, 'active: ' + row.activeHealth,
+                        'passive: ' + row.passiveHealth].join(' · ')),
+                    ...(l7.length ? [] : ['No L7 destinations.']));
+                if (reply.available && reply.snapshot) {
+                    const members = Array.isArray(reply.sharedMembers) ? reply.sharedMembers : [];
+                    lines.push('Shared member states (independent probes):',
+                        ...members.map((row: Obj) => [row.protocol, row.listener, row.host + ':' + row.port,
+                            'L4: ' + row.l4Status, 'L7 active: ' + row.l7ActiveHealth,
+                            'L7 passive: ' + row.l7PassiveHealth, row.l4ObservedUtc || 'no L4 observation'].join(' · ')),
+                        ...(members.length ? [] : ['No linked member evidence.']));
+                }
+                healthOutput.textContent = lines.join('\n');
             }
             catch {
                 if (generation === authGeneration && healthOutput.isConnected)
-                    healthOutput.textContent = 'Verified controller health unavailable.';
+                    healthOutput.textContent = 'Live monitor evidence unavailable.';
             }
             finally {
                 busy = false;
@@ -1081,6 +1130,9 @@ function wireCrossEnginePanel() {
         };
         poll();
     }
+}
+function wireCrossEnginePanel() {
+    wireUnifiedRuntimeHealth();
     const form = document.getElementById('cross-engine-draft') as HTMLFormElement | null;
     if (!form)
         return;
@@ -1274,7 +1326,7 @@ function realServerPanel() {
 }
 function backends(){const rows=destinationRows().map(d=>{const live=liveDestinationHealth?.find(x=>x.clusterId===d.cid&&x.destinationId===d.did);const configuredState=!d.enabled?'Disabled':d.trafficState==='draining'?'Draining':'Active';const stateClass=configuredState==='Active'?'good':configuredState==='Draining'?'warn':'bad';const runtime=live?`<span class="chip">A: ${esc(live.activeHealth||'Unknown')}</span> <span class="chip">P: ${esc(live.passiveHealth||'Unknown')}</span><div class="subtle">In-flight: ${esc(String(live.concurrentRequests??'—'))}</div>`:'<span class="subtle">Not inspected</span>';const drainButton=d.enabled?actionBtn(d.trafficState==='draining'?'Restore traffic':'Drain new traffic','dest-drain',d.cid+'::'+d.did):'';return `<tr><td><b>${esc(d.did)}</b><div class="subtle">${esc(d.cid)} · weight ${esc(d.weight)} · ${esc(d.trafficRole)}</div></td><td class="mono">${esc(d.address)}</td><td><span class="chip ${stateClass}">${configuredState}</span><div class="subtle">Configured draft state; runtime health shown separately</div></td><td>${runtime}<div>${drainButton} ${actionBtn(d.enabled?'Disable':'Enable','dest-toggle',d.cid+'::'+d.did)} ${actionBtn('Edit','dest-edit',d.cid+'::'+d.did)} ${actionBtn('Advanced','dest-advanced',d.cid+'::'+d.did)} ${actionBtn('Delete','dest-delete',d.cid+'::'+d.did,'danger-btn mini')}</div></td></tr>`}).join('');const liveNote=liveDestinationHealth?`<p class="subtle">Live YARP snapshot checked ${esc(liveDestinationHealthAt)} · single local process. Unsaved changes do not affect this runtime snapshot.</p>`:'<p class="subtle">Runtime health has not been inspected in this session.</p>';return `<div class="toolbar"><div><h2>Backend servers (destinations)</h2><p class="subtle">Each application route points to its own cluster. Runtime health is per gateway; draining is a reviewed configuration change.</p></div>${actionBtn('Inspect live health','runtime-health','')} ${actionBtn('+ Add backend','dest-add','')}</div>${liveNote}<div class="tablewrap"><table><thead><tr><th>Destination / pool</th><th>Address</th><th>Traffic state</th><th>Runtime health and actions</th></tr></thead><tbody>${rows||'<tr><td colspan="4" class="empty">No backend servers. Add a website first, or add a server to an existing backend group.</td></tr>'}</tbody></table></div><div class="healthbanner">Drain removes a destination from new-request selection after an approved config rollout; in-flight requests continue. A host match separates routes, but private API access still requires a restricted listener and firewall policy. Runtime health is an authenticated, point-in-time view of this process only.</div>${realServerPanel()}`}
 async function refreshDestinationRuntime(){try{const r=await api('/admin/api/runtime/destinations');const clusters=Array.isArray(r.clusters)?r.clusters as Obj[]:[];liveDestinationHealth=clusters.flatMap((cluster:Obj)=>Array.isArray(cluster.destinations)?(cluster.destinations as Obj[]).map(destination=>({...destination,clusterId:String(cluster.clusterId||'')})):[]);liveDestinationHealthAt=String(r.timestampUtc||'unknown');if(view==='backends')render();show('Live local YARP health snapshot loaded. Unknown remains distinct from healthy.')}catch(e){show('Could not inspect live local YARP health: '+String(e),true)}}
-function health(){const p=probes.map(d=>`<tr><td>${esc(d.cluster)} / ${esc(d.destination)}</td><td class="mono">${esc(d.address)}</td><td><span class="chip ${d.status==='reachable'?'good':'bad'}">${esc(d.status)}</span></td><td>${esc(d.httpStatus??'—')}</td></tr>`).join('');return `<div class="toolbar"><div><h2>On-demand backend probes</h2><p class="subtle">Sends GET to the configured health-check path with a 3-second timeout.</p></div>${actionBtn('Run probes now','probe','')}</div><div class="healthbanner">This is an on-demand HTTP connectivity check, NOT YARP's internal destination health state, and not transaction readiness validation. Use HTTPS with trusted certificates for CA services.</div><div class="tablewrap table-spaced"><table><thead><tr><th>Backend</th><th>Destination URL</th><th>Probe</th><th>HTTP</th></tr></thead><tbody>${p||'<tr><td colspan="4" class="empty">No probes run yet. Select Run probes now to check saved backend endpoints.</td></tr>'}</tbody></table></div>`}
+function health(){const p=probes.map(d=>`<tr><td>${esc(d.cluster)} / ${esc(d.destination)}</td><td class="mono">${esc(d.address)}</td><td><span class="chip ${d.status==='reachable'?'good':'bad'}">${esc(d.status)}</span></td><td>${esc(d.httpStatus??'—')}</td></tr>`).join('');return `<div class="toolbar"><div><h2>On-demand backend probes</h2><p class="subtle">Sends GET to the configured health-check path with a 3-second timeout.</p></div>${actionBtn('Run probes now','probe','')}</div><div class="healthbanner">This is an on-demand HTTP connectivity check, NOT YARP's internal destination health state, and not transaction readiness validation. Use HTTPS with trusted certificates for CA services.</div><div class="tablewrap table-spaced"><table><thead><tr><th>Backend</th><th>Destination URL</th><th>Probe</th><th>HTTP</th></tr></thead><tbody>${p||'<tr><td colspan="4" class="empty">No probes run yet. Select Run probes now to check saved backend endpoints.</td></tr>'}</tbody></table></div>${unifiedRuntimeHealthPanel()}`}
 async function backups(){try{const [b,a]=await Promise.all([api('/admin/api/backups'),api('/admin/api/audit')]);const bs=b.map((name:string)=>`<div class="rowline"><span class="mono">${esc(name)}</span>${actionBtn('Restore','restore',name)}</div>`).join('')||'<div class="empty">No saved backups yet. Review the installation backup and recovery guide before changing configuration.</div>';const audit=a.map((o:Obj)=>`<div class="rowline"><div><b>${esc(o.action)}</b><div class="subtle">${esc(o.timeUtc)}</div></div><span class="chip">${esc(o.backup||o.restored||'—')}</span></div>`).join('')||'<div class="empty">No audit entries</div>';$('content').innerHTML=`<div class="grid2"><div class="card"><h2 class="section-title">Configuration backups</h2>${bs}</div><div class="card"><h2 class="section-title">Recent local audit events</h2>${audit}</div></div>`}catch(e){show(String(e),true)}}
 
 function changeReview(r: Obj) {
@@ -1857,7 +1909,7 @@ function render(){
  restoringNavigation=false;
  $('page-back').hidden=view==='setup'&&viewHistory.length===0;
  const names:Obj={guide:'User guide',organization:'Organization profile',setup:'Setup Center · 0.1',onboarding:'Architecture & setup',overview:'Overview',adcmap:'ADC service map',routes:'Routing rules',clusters:'Backend clusters',backends:'Backend management',health:'Health and diagnostics',backups:'Backups and audit',inventory:'Infrastructure inventory',users:'Administrators and roles',mail:'Mail & OTP',directory:'Active Directory (LDAPS)',approvals:'Change approvals',metrics:'Gateway metrics',fleet:'Gateway fleet',capabilities:'YARP capabilities',featurematrix:'Traffic Engine & platform modules',peers:'Peer synchronization',tls:'Certificates & TLS',waf:'WAF policy workflow',gslb:'DNS & GSLB workflow'};$('page-title').textContent=names[view];contextualHelp();$('page-subtitle').textContent=dirty?'Unsaved configuration changes — submit for approval':'Choose a task or open the user guide';$('gateway-pill').textContent=gatewayReadyLabel;$('gateway-pill').className=gatewayReadyWarn?'pill warn':'pill';$('save').textContent=dirty?'Submit for approval':'Submit for approval';document.querySelectorAll<HTMLButtonElement>('.nav').forEach(n=>{const selected=n.dataset.view===view;n.classList.toggle('active',selected);if(selected)n.setAttribute('aria-current','page');else n.removeAttribute('aria-current')});const pages:Obj={overview,adcmap:adcServiceMap,routes,clusters,backends,health,capabilities,guide};updateTopologyNavigation();if(view==='organization')void organizationPage();else if(view==='featurematrix')void featureMatrix();else if(view==='tls')void certificatePage();else if(view==='waf'||view==='gslb'){$('content').innerHTML=modulePage(view);wireSpecialistDraft(view)}else if(view==='setup')void setupPage();else if(view==='onboarding')$('content').innerHTML=topologyPage();else if(view==='approvals')void approvals();else if(view==='metrics')void metrics();
-    else if (view === 'peers') void peerSyncPage();else if(view==='backups')void backups();else if(view==='inventory')void inventory();else if(view==='fleet')void fleet();else if(view==='users')void users();else if(view==='mail')void mailPage();else if(view==='directory')void directoryPage();else {$('content').innerHTML=pages[view]();if(view==='guide')wireGuide();if(view==='clusters')wireCrossEnginePanel();if(view==='adcmap'||view==='overview')wireAdcMap();}}
+    else if (view === 'peers') void peerSyncPage();else if(view==='backups')void backups();else if(view==='inventory')void inventory();else if(view==='fleet')void fleet();else if(view==='users')void users();else if(view==='mail')void mailPage();else if(view==='directory')void directoryPage();else {$('content').innerHTML=pages[view]();if(view==='guide')wireGuide();if(view==='clusters')wireCrossEnginePanel();if(view==='health')wireUnifiedRuntimeHealth();if(view==='adcmap'||view==='overview')wireAdcMap();}}
 type Field={name:string;label:string;value:string;kind?:string;options?:string[];optional?:boolean;minLength?:number};
 function modal(title:string,help:string,fields:Field[],cb:(vals:Obj)=>void,confirmLabel='Apply to draft'){$('confirm').textContent=confirmLabel;$('modal-title').textContent=title;$('modal-help').textContent=help;$('modal-fields').innerHTML=fields.map(f=>`<div class="field"><label for="f-${esc(f.name)}">${esc(f.label)}</label>${f.options?`<select id="f-${esc(f.name)}">${f.options.map(o=>`<option value="${esc(o)}" ${o===f.value?'selected':''}>${esc(o)}</option>`).join('')}</select>`:`<input id="f-${esc(f.name)}" value="${esc(f.value)}" type="${f.kind||'text'}" autocomplete="off" ${f.optional?'':'required'} ${f.minLength?`minlength="${f.minLength}"`:''}>`}</div>`).join('');const dlg=$('modal') as HTMLDialogElement;const form=$('editor') as HTMLFormElement;form.onsubmit=e=>{if((e as SubmitEvent).submitter?.getAttribute('value')==='cancel')return; e.preventDefault();const vals:Obj={};for(const f of fields)vals[f.name]=($('f-'+f.name) as HTMLInputElement).value;try{cb(vals);dlg.close()}catch(err){show(String(err),true)}};dlg.showModal()}
 function validId(s:string){return /^[A-Za-z0-9_-]{1,80}$/.test(s)}

@@ -1,5 +1,5 @@
 import {test, expect} from '@playwright/test';
-import {get as httpGet} from 'node:http';
+import {get as httpGet, request as httpRequest} from 'node:http';
 
 // Real Chromium against the real, separate GatewayCore Kestrel process.
 // No HTML mocks, no page.route(), no mocked /admin/api responses.
@@ -24,6 +24,7 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
   await page.goto('/dashboard', {waitUntil:'domcontentloaded'});
   await expect(page.locator('#auth-screen')).toBeVisible();
   expect(await page.evaluate(async()=> (await fetch('/admin/api/adc-deployment-readiness')).status)).toBe(401);
+  expect(await page.evaluate(async()=> (await fetch('/admin/api/adc-runtime-health')).status)).toBe(401);
   await expect(page.locator('#auth-title')).toContainText('Create initial administrator');
   await page.locator('#auth-username').fill('browseradmin');
   await page.locator('#auth-email').fill('browseradmin@example.invalid');
@@ -53,6 +54,17 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
   expect(await page.evaluate(async()=> (await fetch('/admin/api/state')).status)).toBe(428);
   await page.context().addCookies([receipt]);
   expect(await page.evaluate(async()=> (await fetch('/admin/api/state')).status)).toBe(200);
+
+  await test.step('Unified live diagnostics show real local L7 and unavailable L4 in standalone',async()=>{
+    await openNav('health');
+    const output=page.locator('#cross-engine-health-output');
+    await expect(output).toContainText('L4 unavailable: Managed ADC runtime required.');
+    await expect(output).toContainText('L7 local runtime snapshot:');
+    await expect(output).toContainText('fixture · origin · active:');
+    expect(await page.evaluate(async()=> (await (await fetch('/admin/api/adc-runtime-health')).json()).available)).toBe(false);
+    await page.locator('#cross-engine-health-refresh').click();
+    await expect(output).toContainText('fixture · origin · active:');
+  });
 
   await test.step('Setup Center page shows live setup state',async()=>{
     await openNav('setup');
@@ -497,6 +509,25 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await expect(page.locator('[data-action="group-sync"][data-id="browser-app-pool"]')).toBeVisible();
     page.once('dialog', dialog => dialog.accept());
     await page.locator('[data-action="cluster-delete"][data-id="browser-app-pool"]').click();
+    await openNav('routes');
+    await page.locator('[data-action="application-from-template"]').click();
+    await page.locator('#f-id').fill('browser-app-snapshot');
+    await page.locator('#f-template').selectOption('browser-template');
+    await page.locator('#f-linkMode').selectOption('snapshot');
+    await page.locator('#f-trafficProfile').selectOption('API (standard methods)');
+    await page.locator('#f-requireHttps').selectOption('true');
+    await page.locator('#f-hostname').fill('snapshot.example.invalid');
+    await page.locator('#confirm').click();
+    await page.locator('[data-action="route-access"][data-id="browser-app-snapshot-route"]').click();
+    await expect(page.locator('#f-methods')).toHaveValue('GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS');
+    await expect(page.locator('#f-tls')).toHaveValue('true');
+    await page.locator('#editor button[value="cancel"]').click();
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('[data-action="route-delete"][data-id="browser-app-snapshot-route"]').click();
+    await openNav('clusters');
+    await expect(page.locator('[data-action="group-sync"][data-id="browser-app-snapshot-pool"]')).toHaveCount(0);
+    page.once('dialog', dialog => dialog.accept());
+    await page.locator('[data-action="cluster-delete"][data-id="browser-app-snapshot-pool"]').click();
     await page.locator('[data-action="service-group-delete"][data-id="browser-template"]').click();
     await expect(page.locator('#notice')).toContainText('Unlink dependent runtime groups first');
     await page.locator('[data-action="service-group-members"][data-id="browser-template"]').click();
@@ -918,6 +949,7 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await page.locator('[data-action="application-from-template"]').click();
     await page.locator('#f-id').fill('approved-app');
     await page.locator('#f-template').selectOption('approved-template');
+    await page.locator('#f-trafficProfile').selectOption('API (GET/HEAD only)');
     await page.locator('#f-hostname').fill('app.template.example.invalid');
     await page.locator('#f-path').fill('/template-test/{**catch-all}');
     await page.locator('#confirm').click();
@@ -946,6 +978,7 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
     await expect(page.locator('#app-shell')).toBeVisible();
     const reloaded=await page.evaluate(async()=>await (await fetch('/admin/api/state')).json());
     expect(reloaded.routes['approved-app-route'].ClusterId).toBe('approved-app-pool');
+    expect(reloaded.routes['approved-app-route'].Metadata['ADC.Traffic.AllowedMethods']).toBe('GET,HEAD');
     expect(reloaded.clusters['approved-app-pool'].Metadata['ADC.ServiceGroupTemplate']).toBe('approved-template');
     expect(reloaded.clusters['approved-app-pool'].Destinations['approved-origin'].Address).toBe(browserFixtureOrigin);
     // Use node:http so the selected route sees the explicit application Host.
@@ -963,6 +996,15 @@ test('browser: bootstrap, navigation, onboarding, websites, route edit, users an
       req.on('error',reject);
     });
     await expect.poll(requestTemplateRoute,{timeout:10000}).toEqual({status:200,body:'e2e-origin:/template-test/proof'});
+    const rejected=await new Promise((resolve,reject)=>{
+      const req=httpRequest({hostname:'127.0.0.1',port:18889,path:'/template-test/proof',
+        method:'POST',headers:{Host:'app.template.example.invalid'},timeout:3000},res=>{
+        res.resume();res.on('end',()=>resolve({status:res.statusCode,allow:res.headers.allow}));res.on('error',reject);
+      });
+      req.on('timeout',()=>req.destroy(new Error('Template route POST timed out')));
+      req.on('error',reject);req.end();
+    });
+    expect(rejected).toEqual({status:405,allow:'GET, HEAD'});
     await page.locator('#logout').click();
     await expect(page.locator('#auth-screen')).toBeVisible();
     await page.locator('#auth-username').fill('browser_viewer');

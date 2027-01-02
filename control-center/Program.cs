@@ -2843,7 +2843,14 @@ app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx,IProxyStateLookup l
         var proxy=ParseConfigSnapshot(configBytes)["ReverseProxy"] as JsonObject
             ??throw new InvalidDataException("Missing active reverse proxy.");
         var bindings=proxy[FleetAdcContract.CrossEngineStorageKey] as JsonObject??new JsonObject();
-        var clusters=lookup.GetClusters().ToDictionary(c=>c.ClusterId,StringComparer.Ordinal);
+        // Capture every local HTTP destination once, including those without a
+        // cross-engine binding. A shared row must use the very same observations.
+        var l7ObservedUtc=DateTimeOffset.UtcNow;
+        var l7Members=lookup.GetClusters().SelectMany(c=>c.Destinations.Values.Select(d=>new{
+            clusterId=c.ClusterId,destinationId=d.DestinationId,
+            activeHealth=d.Health.Active.ToString(),passiveHealth=d.Health.Passive.ToString()
+        })).OrderBy(d=>d.clusterId,StringComparer.Ordinal).ThenBy(d=>d.destinationId,StringComparer.Ordinal).ToArray();
+        var l7ById=l7Members.ToDictionary(d=>(d.clusterId,d.destinationId));
         var shared=new List<object>();
         foreach(var member in row.GetProperty("members").EnumerateArray())
         {
@@ -2860,11 +2867,10 @@ app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx,IProxyStateLookup l
                 UriKind.Absolute,out var endpoint)&&endpoint.Host==host&&endpoint.Port==port).ToArray();
             var destinationId=matches is {Length:1}?matches[0].Key:null;
             var active="Unknown";var passive="Unknown";
-            if(destinationId is not null&&clusters.TryGetValue(clusterId,out var cluster)&&
-                cluster.Destinations.TryGetValue(destinationId,out var destination))
+            if(destinationId is not null&&l7ById.TryGetValue((clusterId,destinationId),out var destination))
             {
-                active=destination.Health.Active.ToString();
-                passive=destination.Health.Passive.ToString();
+                active=destination.activeHealth;
+                passive=destination.passiveHealth;
             }
             shared.Add(new{listener,protocol,clusterId,serviceGroup=group,destinationId,host,port,
                 l4Status=member.GetProperty("status").GetString(),l4ObservedUtc=member.GetProperty("observedUtc").Clone(),
@@ -2873,7 +2879,7 @@ app.MapGet("/admin/api/adc-runtime-health", (HttpContext ctx,IProxyStateLookup l
         if(!File.ReadAllBytes(configPath).AsSpan().SequenceEqual(configBytes)||
             deploymentConfigSource?.Provider?.VerifiedStartupHash(builder.Configuration,configBytes)!=loaded)
             return Results.Ok(new{available=false,reason="Gateway configuration changed during health inspection."});
-        return Results.Ok(new{available=true,snapshot=row.Clone(),sharedMembers=shared,l7ObservedUtc=DateTimeOffset.UtcNow});
+        return Results.Ok(new{available=true,snapshot=row.Clone(),sharedMembers=shared,l7Members,l7ObservedUtc});
     }
     catch(Exception e) when(e is IOException or UnauthorizedAccessException or InvalidDataException or
         InvalidOperationException or JsonException or ArgumentException or KeyNotFoundException or FormatException or
